@@ -28,6 +28,7 @@ packaging==26.3
 pygments==2.21.0
 tqdm==4.70.0
 typing-inspection==0.4.4
+urllib3>=2.8.0
 
 # ML inference (sentiment, preprocessing)
 onnxruntime==1.28.0
