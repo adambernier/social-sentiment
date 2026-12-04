@@ -21,8 +21,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: adambernier/aegis-ci@affb398e841c15649d6f281e46f7f941debc1cc4 # v0.1.3
         with:
-          version: v0.1.3
+          fetch-depth: 0 # Full history so PR diff mode can resolve the merge-base
+      - uses: adambernier/aegis-ci@9d7e6aab201817fdb7334e946abf05f6a0118f4f # v0.5.0
+        with:
           fail-on: high
           upload-sarif: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}

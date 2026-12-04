@@ -391,7 +391,10 @@ GitHub Actions runs `.github/workflows/tests.yml` on every push and pull request
 - **`frontend`**: Next.js tests, TypeScript type-check, lint, audit, and build.
 - **`rust`**: `cargo fmt`, `cargo clippy --locked -D warnings`, `cargo test --workspace --locked`, provider fixture parity, and Compose validation.
 - **`kani`** (`.github/workflows/kani.yml`): Formal verification of `crates/social-sentiment-math` using `kani-verifier 0.68.0`.
+- **`security`** (`.github/workflows/aegis-ci.yml`): Runs [`adambernier/aegis-ci`](https://github.com/adambernier/aegis-ci) (`fail-on: high`) on pull requests (diff-only scan + PR metadata guard), pushes to `main`, and a daily 06:00 UTC CVE/KEV watchdog schedule, uploading SARIF results to GitHub Code Scanning for same-repo runs.
 - **`worker-qualification-smoke`**: Live Docker smoke qualification for the Rust pipeline workers.
+
+All workflow `uses:` references are pinned to immutable 40-character commit SHAs rather than floating tags so `aegis-ci` stays at zero `actions/unpinned-tag` alerts. To keep action pins (including `aegis-ci`) current without manual churn, `.github/dependabot.yml` opens weekly update PRs for `github-actions`, and `aegis-ci.yml` intentionally omits the `version` input (defaulting to `auto`) so Dependabot SHA bumps don't require editing a second version field.
 
 ### Worker Qualification & Fixture Harnesses
 
