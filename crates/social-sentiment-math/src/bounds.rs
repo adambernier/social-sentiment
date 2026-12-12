@@ -52,6 +52,32 @@ pub struct ConfidenceInterval {
     pub significant_nonzero: bool,
 }
 
+/// Kish's effective sample size `N_eff = (sum w)^2 / sum(w^2)`.
+///
+/// Measures how many equal-weight posts a weighted bucket represents (e.g., 1
+/// high-engagement post dominating 10 quiet posts yields `N_eff` near `1.0`).
+/// Returns `0.0` on invalid/empty inputs and clamps to `<= sample_count`.
+pub fn effective_sample_size(weight_sum: f64, weight_sq_sum: f64, sample_count: u64) -> f64 {
+    if sample_count == 0
+        || !weight_sum.is_finite()
+        || !weight_sq_sum.is_finite()
+        || weight_sum <= 0.0
+        || weight_sq_sum <= 0.0
+    {
+        return 0.0;
+    }
+    let num = weight_sum * weight_sum;
+    let max_n = sample_count as f64;
+    if !num.is_finite() {
+        return max_n;
+    }
+    let n_eff = num / weight_sq_sum;
+    if !n_eff.is_finite() || n_eff < 0.0 {
+        return 0.0;
+    }
+    n_eff.min(max_n)
+}
+
 /// Natural logarithm restricted to finite inputs strictly greater than `1.0`
 /// (guaranteeing a strictly positive finite result).
 #[inline]
@@ -242,6 +268,19 @@ mod tests {
     }
 
     #[test]
+    fn effective_sample_size_detects_single_post_dominance() {
+        // 10 equal-weight posts (w = 1.0) -> N_eff = 10.0
+        assert!((effective_sample_size(10.0, 10.0, 10) - 10.0).abs() < 1e-12);
+        // 1 whale (w = 10) + 9 small posts (w = 0.5) -> sum = 14.5, sq_sum = 102.25 -> N_eff ~ 2.05
+        let n_eff = effective_sample_size(14.5, 102.25, 10);
+        assert!(n_eff > 2.0 && n_eff < 2.2);
+        // Invalid inputs fail closed to 0.0
+        assert_eq!(effective_sample_size(0.0, 0.0, 0), 0.0);
+        assert_eq!(effective_sample_size(f64::NAN, 1.0, 5), 0.0);
+        assert_eq!(effective_sample_size(5.0, -1.0, 5), 0.0);
+    }
+
+    #[test]
     fn ln_gt_one_satisfies_kani_stub_contract() {
         for x in [1.0001_f64, 2.0, 40.0, 80.0, 1e6, 1e100] {
             let y = ln_gt_one(x);
@@ -326,6 +365,27 @@ mod kani_proofs {
         if let Some(var) = res {
             assert!(var.is_finite());
             assert!((0.0..=MAX_BOUNDED_SAMPLE_VARIANCE).contains(&var));
+        }
+    }
+
+    #[kani::proof]
+    fn verify_effective_sample_size_bounds() {
+        let w_sum_f32: f32 = kani::any();
+        let w_sq_f32: f32 = kani::any();
+        let n: u64 = kani::any();
+        kani::assume(n <= 1_000_000);
+
+        let n_eff = effective_sample_size(f64::from(w_sum_f32), f64::from(w_sq_f32), n);
+        assert!(n_eff.is_finite());
+        assert!(n_eff >= 0.0);
+        assert!(n_eff <= n as f64);
+        if n == 0
+            || !w_sum_f32.is_finite()
+            || !w_sq_f32.is_finite()
+            || w_sum_f32 <= 0.0
+            || w_sq_f32 <= 0.0
+        {
+            assert_eq!(n_eff, 0.0);
         }
     }
 

@@ -58,6 +58,9 @@ export interface CorrelationBucket {
   sentimentCiLow?: number | null; sentimentCiHigh?: number | null;
   sentimentHalfWidth?: number | null; sentimentSignificant?: boolean | null;
   sentimentBoundMethod?: "hoeffding" | "empirical_bernstein" | null;
+  signalReturnPct?: number | null; signalBarrierPct?: number | null;
+  signalHorizonBars?: number | null; effectiveSampleSize?: number | null;
+  sentimentZScore?: number | null;
 }
 export interface ClosedRegion { start: string; end: string; }
 export interface LagSweepValue { lag: number; r: number; }

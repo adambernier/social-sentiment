@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use social_sentiment_core::{
+    cleaner::{distinct_cashtag_count, hash_canonical_url},
     producer::{AdapterOutcome, ProviderStatus},
     symbols::SymbolConfig,
 };
@@ -61,8 +62,26 @@ pub fn parse(
         if text.trim().is_empty() {
             continue;
         }
+        let source_publisher = article
+            .get("source")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let canonical_url_hash = article
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(hash_canonical_url);
+        let sym_array_len = article
+            .get("symbols")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
         let posts = if matcher.matches(&text) {
-            vec![raw_post(
+            let matched_symbol_count = sym_array_len
+                .max(distinct_cashtag_count(&text))
+                .clamp(1, 255) as u8;
+            let mut rp = raw_post(
                 post_id.clone(),
                 &symbol.symbol,
                 "alpaca",
@@ -70,7 +89,12 @@ pub fn parse(
                 parse_timestamp(article.get("created_at").and_then(Value::as_str), now),
                 1,
                 now,
-            )]
+            );
+            rp.source_publisher = source_publisher;
+            rp.canonical_url_hash = canonical_url_hash;
+            rp.headline = (!headline.is_empty()).then(|| headline.to_owned());
+            rp.matched_symbol_count = matched_symbol_count;
+            vec![rp]
         } else {
             Vec::new()
         };

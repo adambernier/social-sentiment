@@ -162,7 +162,15 @@ ROLLUP_AND_PRUNE_POSTS_SQL = """
             probabilities.negative_probability,
             probabilities.positive_probability
                 - probabilities.negative_probability AS signal,
-            LN(GREATEST(p.engagement, 0) + 1.0) AS weight
+            CASE
+                WHEN p.platform IN ('finnhub', 'alpaca') THEN
+                    CASE p.source_tier
+                        WHEN 1 THEN 3.0
+                        WHEN 2 THEN 1.8
+                        ELSE 1.0
+                    END
+                ELSE LEAST(LN(GREATEST(p.engagement, 0) + 1.0), LN(501.0))
+            END AS weight
         FROM posts AS p
         CROSS JOIN LATERAL (
             SELECT
@@ -289,6 +297,7 @@ ROLLUP_AND_PRUNE_POSTS_SQL = """
             SUM(signal * signal) AS signal_sq_sum,
             SUM(GREATEST(engagement, 0)) AS engagement_sum,
             SUM(weight) AS weight_sum,
+            SUM(weight * weight) AS weight_sq_sum,
             SUM(weight) FILTER (WHERE sentiment = 'positive')
                 AS positive_weight_sum,
             SUM(weight) FILTER (WHERE sentiment = 'neutral')
@@ -396,7 +405,7 @@ ROLLUP_AND_PRUNE_POSTS_SQL = """
             weighted_signal_sq_sum, first_event_at, last_event_at,
             first_ingested_at, last_ingested_at, first_scored_at,
             last_scored_at, input_watermark, computed_at, finalized_at,
-            topic_label
+            topic_label, weight_sq_sum
         )
         SELECT
             a.bucket_hour, a.symbol, a.platform, a.topic_id,
@@ -413,7 +422,8 @@ ROLLUP_AND_PRUNE_POSTS_SQL = """
             a.weighted_signal_sum, a.weighted_signal_sq_sum,
             a.first_event_at, a.last_event_at, a.first_ingested_at,
             a.last_ingested_at, a.first_scored_at, a.last_scored_at,
-            a.input_watermark, m.as_of, m.as_of, a.topic_label
+            a.input_watermark, m.as_of, m.as_of, a.topic_label,
+            COALESCE(a.weight_sq_sum, 0)
         FROM aggregated_posts AS a
         CROSS JOIN maintenance_run AS m
         ORDER BY
@@ -460,6 +470,8 @@ ROLLUP_AND_PRUNE_POSTS_SQL = """
                 + EXCLUDED.engagement_sum,
             weight_sum = hourly_sentiment_facts.weight_sum
                 + EXCLUDED.weight_sum,
+            weight_sq_sum = hourly_sentiment_facts.weight_sq_sum
+                + EXCLUDED.weight_sq_sum,
             positive_weight_sum = hourly_sentiment_facts.positive_weight_sum
                 + EXCLUDED.positive_weight_sum,
             neutral_weight_sum = hourly_sentiment_facts.neutral_weight_sum

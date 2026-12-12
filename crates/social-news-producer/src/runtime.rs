@@ -203,7 +203,16 @@ async fn run_session(
             if let Some(detail) = &outcome.detail {
                 warn!(provider = provider.name(), %detail, "provider response rejected");
             }
-            for unit in outcome.items {
+            for mut unit in outcome.items {
+                for post in &mut unit.posts {
+                    let tracked_matches = symbols
+                        .iter()
+                        .filter(|s| s.matcher().matches(&post.text))
+                        .count();
+                    post.matched_symbol_count = tracked_matches
+                        .max(usize::from(post.matched_symbol_count))
+                        .clamp(1, 255) as u8;
+                }
                 let labels = unit
                     .posts
                     .iter()

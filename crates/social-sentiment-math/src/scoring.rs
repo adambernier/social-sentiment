@@ -1,6 +1,7 @@
 //! Opportunity scoring, options strategy classification, and forward signal evaluation.
 
 use crate::market::SectorRelativeScore;
+use crate::timeseries::sqrt_nonneg;
 
 /// Support proximity band around the support price (`±2.5%`).
 pub const SUPPORT_NEAR_BAND: f64 = 0.025;
@@ -8,8 +9,38 @@ pub const SUPPORT_NEAR_BAND: f64 = 0.025;
 /// Upper approach band above support (`(2.5%, 5.0%]`).
 pub const SUPPORT_APPROACH_MAX: f64 = 0.05;
 
-/// Forward return threshold (`+0.2%`) required for a buy signal to be marked `Good`.
+/// Resistance proximity band (`>= resistance * (1 - 2.5%)`) that penalizes buy setups.
+pub const RESISTANCE_NEAR_BAND: f64 = 0.025;
+
+/// Minimum hourly posts required before sentiment crossover/divergence rules can fire.
+pub const MIN_SENTIMENT_POSTS: u64 = 5;
+
+/// Minimum Kish effective sample size (`(sum w)^2 / sum(w^2)`) required for sentiment rules.
+pub const MIN_EFFECTIVE_SAMPLE_SIZE: f64 = 3.0;
+
+/// Minimum spread (`sentiment - sentiment_sma`) required to trigger a sentiment crossover.
+pub const MIN_CROSSOVER_SPREAD: f64 = 0.05;
+
+/// Forward return threshold (`+0.2%`) required by the legacy fixed-threshold evaluator.
 pub const SIGNAL_GOOD_RETURN_MULTIPLIER: f64 = 1.002;
+
+/// Minimum volatility-scaled triple-barrier move (`0.4%`) so flat regimes don't trigger on noise.
+pub const TRIPLE_BARRIER_MIN_MOVE: f64 = 0.004;
+
+/// Maximum triple-barrier move cap (`50%`) to stay bounded under extreme outliers.
+pub const TRIPLE_BARRIER_MAX_MOVE: f64 = 0.50;
+
+/// Default upper-barrier volatility multiplier (`1.0 * sigma_horizon`).
+pub const TRIPLE_BARRIER_UP_MULT: f64 = 1.0;
+
+/// Default lower-barrier volatility multiplier (`1.0 * sigma_horizon`).
+pub const TRIPLE_BARRIER_DOWN_MULT: f64 = 1.0;
+
+/// Default triple-barrier horizon in regular-session hours (`6` trading hours ~ 1 session).
+pub const TRIPLE_BARRIER_HORIZON_OPEN_BARS: usize = 6;
+
+/// Default minimum spacing in regular-session hours between emitted buy arrows.
+pub const SIGNAL_COOLDOWN_OPEN_BARS: usize = 4;
 
 /// Discrete opportunity classification tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +142,7 @@ impl OpportunityStrategy {
 pub enum ChecklistItem {
     PriceNearSupport,
     PriceApproachingSupport,
+    PriceNearResistance,
     BullishSentimentCrossoverPositiveSma,
     BullishSentimentCrossoverNegativeSma,
     BullishSentimentDivergence,
@@ -125,6 +157,7 @@ impl ChecklistItem {
             Self::PriceApproachingSupport | Self::BullishSentimentCrossoverNegativeSma => 1.5,
             Self::BullishSentimentDivergence | Self::UndervaluedRelativeToSector => 2.0,
             Self::FairlyValuedRelativeToSector => 1.0,
+            Self::PriceNearResistance => -2.0,
         }
     }
 
@@ -132,6 +165,7 @@ impl ChecklistItem {
         match self {
             Self::PriceNearSupport => "Price near support level",
             Self::PriceApproachingSupport => "Price approaching support level",
+            Self::PriceNearResistance => "Price near resistance level (penalty)",
             Self::BullishSentimentCrossoverPositiveSma => {
                 "Bullish sentiment crossover (above positive SMA)"
             }
@@ -344,6 +378,354 @@ pub fn compute_opportunity(
     }
 }
 
+/// Inputs for the CI/sample-size gated, resistance-aware opportunity scorer.
+#[derive(Debug, Clone, Copy)]
+pub struct OpportunityInputs<'a> {
+    pub price: Option<f64>,
+    pub support: Option<f64>,
+    pub resistance: Option<f64>,
+    pub sentiment: f64,
+    pub sentiment_sma: f64,
+    pub sample_count: u64,
+    pub effective_sample_size: f64,
+    pub sample_variance: Option<f64>,
+    pub vix_price: Option<f64>,
+    pub pe_relative: Option<SectorRelativeScore>,
+    pub prev_prices: &'a [f64],
+    pub prev_sentiments: &'a [f64],
+}
+
+/// Compute the standard error `sqrt(V_n / n)` for a bounded sentiment bucket,
+/// returning `0.0` if inputs are missing or invalid.
+#[inline]
+pub fn sentiment_standard_error(sample_count: u64, sample_variance: Option<f64>) -> f64 {
+    if sample_count == 0 {
+        return 0.0;
+    }
+    let Some(var) = sample_variance.filter(|v| v.is_finite() && *v >= 0.0) else {
+        return 0.0;
+    };
+    let ratio = var / (sample_count as f64);
+    if !ratio.is_finite() || ratio < 0.0 {
+        return 0.0;
+    }
+    let se = sqrt_nonneg(ratio);
+    if se.is_finite() && se >= 0.0 {
+        se
+    } else {
+        0.0
+    }
+}
+
+/// Pure resistance-penalty classifier: returns `Some(PriceNearResistance)` when
+/// `price` is within `RESISTANCE_NEAR_BAND` (`2.5%`) below or above `resistance`
+/// (and `resistance` strictly exceeds `support` when support is present so tight
+/// flat bands do not double-penalize support setups).
+#[inline]
+pub fn classify_resistance_penalty(
+    p: f64,
+    support: Option<f64>,
+    resistance: Option<f64>,
+) -> Option<ChecklistItem> {
+    let res = resistance.filter(|r| r.is_finite() && *r > 0.0)?;
+    if !p.is_finite() || p <= 0.0 {
+        return None;
+    }
+    if let Some(sup) = support.filter(|s| s.is_finite() && *s > 0.0) {
+        if res <= sup * (1.0 + SUPPORT_NEAR_BAND) {
+            return None;
+        }
+    }
+    let threshold = res * (1.0 - RESISTANCE_NEAR_BAND);
+    if threshold.is_finite() && p >= threshold {
+        Some(ChecklistItem::PriceNearResistance)
+    } else {
+        None
+    }
+}
+
+/// CI/sample-size gated and resistance-aware opportunity scorer (`v2`).
+///
+/// Compared to legacy [`compute_opportunity`]:
+/// - Requires `sample_count >= MIN_SENTIMENT_POSTS` and
+///   `effective_sample_size >= MIN_EFFECTIVE_SAMPLE_SIZE` before Rules 2 & 3 can fire,
+///   eliminating 0-post and single-post false triggers.
+/// - Requires `sentiment - sentiment_sma > max(MIN_CROSSOVER_SPREAD, SE)` for Rule 2
+///   and `sentiment_trend > max(0.1, 1.5 * SE)` for Rule 3.
+/// - Applies `PriceNearResistance` (`-2.0` pts) when price is at or within `2.5%`
+///   of trailing resistance.
+pub fn compute_opportunity_v2(inputs: &OpportunityInputs<'_>) -> OpportunityResult {
+    let mut score: f64 = 0.0;
+    let mut items = Vec::with_capacity(5);
+
+    // 1. Price near trailing regular-session support (bounded [-2.5%, +2.5%] / (2.5%, +5.0%])
+    if let (Some(p), Some(sup)) = (inputs.price, inputs.support) {
+        let near_limit = sup * SUPPORT_NEAR_BAND;
+        if let Some(item) = classify_support_band(p, sup, near_limit) {
+            score += item.points();
+            items.push(item);
+        }
+    }
+
+    // 1b. Resistance proximity penalty (-2.0 pts when buying right into resistance)
+    if let Some(p) = inputs.price {
+        if let Some(item) = classify_resistance_penalty(p, inputs.support, inputs.resistance) {
+            score += item.points();
+            items.push(item);
+        }
+    }
+
+    let sentiment_sample_ok = inputs.sample_count >= MIN_SENTIMENT_POSTS
+        && inputs.effective_sample_size.is_finite()
+        && inputs.effective_sample_size >= MIN_EFFECTIVE_SAMPLE_SIZE;
+    let se = sentiment_standard_error(inputs.sample_count, inputs.sample_variance);
+
+    // 2. Variance-aware sentiment crossover
+    if sentiment_sample_ok && inputs.sentiment.is_finite() && inputs.sentiment_sma.is_finite() {
+        let margin = MIN_CROSSOVER_SPREAD.max(se);
+        let spread = inputs.sentiment - inputs.sentiment_sma;
+        if spread.is_finite() && spread > margin {
+            let item = if inputs.sentiment_sma > 0.0 {
+                ChecklistItem::BullishSentimentCrossoverPositiveSma
+            } else {
+                ChecklistItem::BullishSentimentCrossoverNegativeSma
+            };
+            score += item.points();
+            items.push(item);
+        }
+    }
+
+    // 3. Variance-aware sentiment-price divergence
+    if sentiment_sample_ok && inputs.prev_prices.len() >= 3 && inputs.prev_sentiments.len() >= 3 {
+        let first_p = inputs.prev_prices[0];
+        let last_p = inputs.prev_prices[inputs.prev_prices.len() - 1];
+        let first_s = inputs.prev_sentiments[0];
+        let last_s = inputs.prev_sentiments[inputs.prev_sentiments.len() - 1];
+        if first_p.is_finite() && last_p.is_finite() && first_s.is_finite() && last_s.is_finite() {
+            let price_trend = last_p - first_p;
+            let sentiment_trend = last_s - first_s;
+            let div_margin = 0.1_f64.max(1.5 * se);
+            if price_trend < 0.0 && sentiment_trend > div_margin {
+                let item = ChecklistItem::BullishSentimentDivergence;
+                score += item.points();
+                items.push(item);
+            }
+        }
+    }
+
+    // 4. Point-in-time sector-relative valuation
+    if let Some(pe_rel) = inputs.pe_relative {
+        let v = pe_rel.value();
+        if v.is_finite() {
+            if v > 0.0 {
+                let item = ChecklistItem::UndervaluedRelativeToSector;
+                score += item.points();
+                items.push(item);
+            } else if v == 0.0 {
+                let item = ChecklistItem::FairlyValuedRelativeToSector;
+                score += item.points();
+                items.push(item);
+            }
+        }
+    }
+
+    let opportunity_pct = (score * 10.0).clamp(0.0, 100.0);
+
+    let class = if opportunity_pct >= 75.0 {
+        OpportunityClass::StrongBuy
+    } else if opportunity_pct >= 50.0 {
+        OpportunityClass::Accumulate
+    } else if opportunity_pct >= 30.0 {
+        OpportunityClass::HoldNeutral
+    } else {
+        OpportunityClass::CautionOverbought
+    };
+
+    let vix = inputs.vix_price.filter(|v| v.is_finite()).unwrap_or(15.0);
+    let strategy_kind = match class {
+        OpportunityClass::StrongBuy | OpportunityClass::Accumulate => {
+            if vix < 15.0 {
+                OpportunityStrategy::LongCallOption
+            } else if vix <= 22.0 {
+                OpportunityStrategy::LongSharesOrBullCallSpread
+            } else {
+                OpportunityStrategy::SellPutCreditSpreads
+            }
+        }
+        OpportunityClass::HoldNeutral => OpportunityStrategy::HoldOrSellCoveredCalls,
+        OpportunityClass::CautionOverbought => {
+            if vix > 22.0 {
+                OpportunityStrategy::SellCallCreditSpreads
+            } else {
+                OpportunityStrategy::ProtectLongsOrBuyPuts
+            }
+        }
+    };
+
+    OpportunityResult {
+        score: opportunity_pct,
+        class,
+        strategy_kind,
+        classification: class.as_str(),
+        color: class.color(),
+        strategy: strategy_kind.as_str(),
+        description: strategy_kind.description(),
+        items,
+    }
+}
+
+/// Filter raw buy signals so arrows only emit during regular market sessions
+/// (`is_open[i] == true`) with at least `cooldown_open_bars` regular-session bars
+/// separating consecutive emitted signals.
+pub fn apply_signal_cooldown(
+    raw_signals: &[bool],
+    is_open: &[bool],
+    cooldown_open_bars: usize,
+) -> Vec<bool> {
+    let n = raw_signals.len().min(is_open.len());
+    let mut emitted = Vec::with_capacity(n);
+    let mut open_since_last: Option<usize> = None;
+
+    for i in 0..n {
+        if !is_open[i] {
+            emitted.push(false);
+            continue;
+        }
+        if let Some(ref mut count) = open_since_last {
+            *count = count.saturating_add(1);
+        }
+        let cooldown_ready = open_since_last.is_none_or(|c| c >= cooldown_open_bars);
+        if raw_signals[i] && cooldown_ready {
+            emitted.push(true);
+            open_since_last = Some(0);
+        } else {
+            emitted.push(false);
+        }
+    }
+    emitted
+}
+
+/// Outcome of a volatility-scaled triple-barrier forward signal evaluation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarrierEvaluation {
+    pub quality: SignalQuality,
+    /// Realized percentage return (`(exit - entry) / entry * 100`) at barrier hit or expiry.
+    pub realized_return_pct: Option<f64>,
+    /// Symmetric/upper target move percentage (`up_move * 100`) used for the upper barrier.
+    pub barrier_pct: Option<f64>,
+    /// Number of forward regular-session bars inspected (up to `horizon_bars`).
+    pub bars_observed: usize,
+}
+
+/// Evaluate ex-post quality of a buy signal using a path-aware, volatility-scaled
+/// triple-barrier rule over strictly forward regular-session prices.
+///
+/// - Upper barrier: `curr * (1 + up_move)`, where `up_move = clamp(k_up * sigma_1h * sqrt(horizon), min_move, TRIPLE_BARRIER_MAX_MOVE)`.
+/// - Lower barrier: `curr * (1 - down_move)`, where `down_move = clamp(k_down * sigma_1h * sqrt(horizon), min_move, TRIPLE_BARRIER_MAX_MOVE)`.
+/// - Returns `Good` if the upper barrier is reached before the lower barrier within `horizon_bars`;
+///   `Bad` if the lower barrier is hit first or `horizon_bars` expire without hitting target;
+///   `Pending` if fewer than `horizon_bars` forward prices exist and neither barrier has triggered.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_triple_barrier(
+    buy_signal: bool,
+    curr_price: Option<f64>,
+    hourly_volatility: Option<f64>,
+    horizon_bars: usize,
+    k_up: f64,
+    k_down: f64,
+    min_move: f64,
+    forward_open_prices: &[f64],
+) -> BarrierEvaluation {
+    let pending_empty = BarrierEvaluation {
+        quality: SignalQuality::Pending,
+        realized_return_pct: None,
+        barrier_pct: None,
+        bars_observed: 0,
+    };
+    if !buy_signal || horizon_bars == 0 {
+        return pending_empty;
+    }
+    let Some(curr) = curr_price.filter(|p| p.is_finite() && *p > 0.0) else {
+        return pending_empty;
+    };
+
+    let floor_move = if min_move.is_finite() && min_move > 0.0 {
+        min_move.clamp(1e-6, TRIPLE_BARRIER_MAX_MOVE)
+    } else {
+        TRIPLE_BARRIER_MIN_MOVE
+    };
+    let sigma_1h = hourly_volatility
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0);
+    let sigma_h = sigma_1h * sqrt_nonneg(horizon_bars as f64);
+
+    let up_move = if k_up.is_finite() && k_up > 0.0 && sigma_h.is_finite() {
+        (k_up * sigma_h).clamp(floor_move, TRIPLE_BARRIER_MAX_MOVE)
+    } else {
+        floor_move
+    };
+    let down_move = if k_down.is_finite() && k_down > 0.0 && sigma_h.is_finite() {
+        (k_down * sigma_h).clamp(floor_move, TRIPLE_BARRIER_MAX_MOVE)
+    } else {
+        floor_move
+    };
+
+    let upper_price = curr * (1.0 + up_move);
+    let lower_price = curr * (1.0 - down_move);
+    if !upper_price.is_finite() || !lower_price.is_finite() {
+        return pending_empty;
+    }
+
+    let barrier_pct = Some(up_move * 100.0);
+    let mut observed = 0usize;
+    let mut last_price: Option<f64> = None;
+
+    for &fp in forward_open_prices {
+        if !fp.is_finite() || fp <= 0.0 {
+            continue;
+        }
+        observed += 1;
+        last_price = Some(fp);
+        let ret_pct = ((fp - curr) / curr) * 100.0;
+        let ret_opt = ret_pct.is_finite().then_some(ret_pct);
+
+        if fp >= upper_price {
+            return BarrierEvaluation {
+                quality: SignalQuality::Good,
+                realized_return_pct: ret_opt,
+                barrier_pct,
+                bars_observed: observed,
+            };
+        }
+        if fp <= lower_price {
+            return BarrierEvaluation {
+                quality: SignalQuality::Bad,
+                realized_return_pct: ret_opt,
+                barrier_pct,
+                bars_observed: observed,
+            };
+        }
+        if observed >= horizon_bars {
+            return BarrierEvaluation {
+                quality: SignalQuality::Bad,
+                realized_return_pct: ret_opt,
+                barrier_pct,
+                bars_observed: observed,
+            };
+        }
+    }
+
+    let mtm_ret = last_price
+        .map(|p| ((p - curr) / curr) * 100.0)
+        .filter(|r| r.is_finite());
+    BarrierEvaluation {
+        quality: SignalQuality::Pending,
+        realized_return_pct: mtm_ret,
+        barrier_pct,
+        bars_observed: observed,
+    }
+}
+
 /// Evaluate ex-post quality of a buy signal against strictly forward prices using
 /// an explicit target threshold.
 pub fn evaluate_signal_quality_with_threshold(
@@ -457,6 +839,135 @@ mod tests {
             compute_opportunity(Some(104.0), 100.0, 120.0, 0.0, 0.0, None, None, &[], &[]);
         assert_eq!(approach.score, 15.0);
         assert_eq!(approach.items, vec![ChecklistItem::PriceApproachingSupport]);
+    }
+
+    #[test]
+    fn v2_blocks_zero_and_low_sample_crossovers_and_penalizes_resistance() {
+        // 0 posts -> crossover & divergence must be gated off
+        let empty = compute_opportunity_v2(&OpportunityInputs {
+            price: Some(101.0),
+            support: Some(100.0),
+            resistance: Some(120.0),
+            sentiment: 0.5,
+            sentiment_sma: 0.1,
+            sample_count: 0,
+            effective_sample_size: 0.0,
+            sample_variance: None,
+            vix_price: Some(14.0),
+            pe_relative: None,
+            prev_prices: &[105.0, 103.0, 101.0],
+            prev_sentiments: &[0.0, 0.2, 0.5],
+        });
+        assert_eq!(empty.score, 30.0); // only PriceNearSupport
+        assert_eq!(empty.items, vec![ChecklistItem::PriceNearSupport]);
+
+        // High-consensus sufficient sample passes crossover + divergence
+        let valid = compute_opportunity_v2(&OpportunityInputs {
+            price: Some(101.0),
+            support: Some(100.0),
+            resistance: Some(120.0),
+            sentiment: 0.5,
+            sentiment_sma: 0.1,
+            sample_count: 20,
+            effective_sample_size: 12.0,
+            sample_variance: Some(0.08),
+            vix_price: Some(14.0),
+            pe_relative: None,
+            prev_prices: &[105.0, 103.0, 101.0],
+            prev_sentiments: &[0.0, 0.2, 0.5],
+        });
+        assert_eq!(valid.score, 80.0);
+        assert!(valid.class.is_buy_signal());
+
+        // Buying directly into resistance receives the -20 pt penalty
+        let at_resistance = compute_opportunity_v2(&OpportunityInputs {
+            price: Some(119.0),
+            support: Some(100.0),
+            resistance: Some(120.0),
+            sentiment: 0.5,
+            sentiment_sma: 0.1,
+            sample_count: 20,
+            effective_sample_size: 12.0,
+            sample_variance: Some(0.08),
+            vix_price: Some(14.0),
+            pe_relative: SectorRelativeScore::from_stored(0.5),
+            prev_prices: &[121.0, 120.0, 119.0],
+            prev_sentiments: &[0.0, 0.2, 0.5],
+        });
+        assert!(at_resistance
+            .items
+            .contains(&ChecklistItem::PriceNearResistance));
+        // 30 (crossover) + 20 (divergence) + 20 (PE) - 20 (resistance) = 50
+        assert_eq!(at_resistance.score, 50.0);
+    }
+
+    #[test]
+    fn cooldown_enforces_open_session_and_spacing() {
+        // Closed bar at index 0 ignored; emits at open bar index 1, suppresses next 3 open bars, emits again at index 6
+        let raw = [true, true, true, true, true, true, true];
+        let open = [false, true, true, false, true, true, true];
+        let emitted = apply_signal_cooldown(&raw, &open, 4);
+        assert_eq!(emitted, vec![false, true, false, false, false, false, true]);
+    }
+
+    #[test]
+    fn triple_barrier_is_path_aware_and_volatility_scaled() {
+        // 1% hourly vol over 4 bars => sigma_h = 2%, barriers at 102 and 98.
+        // Path drops to 97.5 first, then bounces to 105 -> stopped out -> Bad!
+        let stopped = evaluate_triple_barrier(
+            true,
+            Some(100.0),
+            Some(0.01),
+            4,
+            1.0,
+            1.0,
+            TRIPLE_BARRIER_MIN_MOVE,
+            &[97.5, 105.0],
+        );
+        assert_eq!(stopped.quality, SignalQuality::Bad);
+        assert_eq!(stopped.bars_observed, 1);
+
+        // Path rises to 102.5 first -> Good!
+        let hit = evaluate_triple_barrier(
+            true,
+            Some(100.0),
+            Some(0.01),
+            4,
+            1.0,
+            1.0,
+            TRIPLE_BARRIER_MIN_MOVE,
+            &[101.0, 102.5, 97.0],
+        );
+        assert_eq!(hit.quality, SignalQuality::Good);
+        assert_eq!(hit.bars_observed, 2);
+
+        // Only 2 of 4 bars observed, neither barrier touched -> Pending
+        let pending = evaluate_triple_barrier(
+            true,
+            Some(100.0),
+            Some(0.01),
+            4,
+            1.0,
+            1.0,
+            TRIPLE_BARRIER_MIN_MOVE,
+            &[100.5, 99.5],
+        );
+        assert_eq!(pending.quality, SignalQuality::Pending);
+        assert_eq!(pending.bars_observed, 2);
+
+        // All 4 bars observed inside band -> time expiry -> Bad
+        let expired = evaluate_triple_barrier(
+            true,
+            Some(100.0),
+            Some(0.01),
+            4,
+            1.0,
+            1.0,
+            TRIPLE_BARRIER_MIN_MOVE,
+            &[100.5, 99.5, 100.8, 101.0],
+        );
+        assert_eq!(expired.quality, SignalQuality::Bad);
+        assert_eq!(expired.bars_observed, 4);
     }
 
     #[test]
@@ -812,6 +1323,176 @@ mod kani_proofs {
                 (fp1.is_finite() && fp1 > curr) || (fp2.is_finite() && fp2 > curr),
                 "Good signal must have a forward price strictly above entry"
             );
+        }
+    }
+
+    #[allow(dead_code)]
+    fn stub_sqrt_nonneg(x: f64) -> f64 {
+        assert!(
+            x.is_finite() && x >= 0.0,
+            "sqrt_nonneg requires finite non-negative input"
+        );
+        if x == 0.0 {
+            0.0
+        } else {
+            let y: f64 = kani::any();
+            kani::assume(y.is_finite() && y > 0.0);
+            y
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::stub(sqrt_nonneg, stub_sqrt_nonneg)]
+    fn verify_opportunity_v2_bounds_accounting_and_zero_post_gating() {
+        let price = if kani::any() { Some(kani::any()) } else { None };
+        let support = if kani::any() { Some(kani::any()) } else { None };
+        let resistance = if kani::any() { Some(kani::any()) } else { None };
+        let sentiment: f64 = kani::any();
+        let sentiment_sma: f64 = kani::any();
+        let sample_count: u64 = kani::any();
+        let eff_n_f32: f32 = kani::any();
+        let var_opt = if kani::any() {
+            Some(f64::from(kani::any::<f32>()))
+        } else {
+            None
+        };
+        let vix = if kani::any() { Some(kani::any()) } else { None };
+        let pe_rel = if kani::any() {
+            SectorRelativeScore::from_stored(kani::any())
+        } else {
+            None
+        };
+        let prev_prices: [f64; 3] = [kani::any(), kani::any(), kani::any()];
+        let prev_sentiments: [f64; 3] = [kani::any(), kani::any(), kani::any()];
+
+        let res = compute_opportunity_v2(&OpportunityInputs {
+            price,
+            support,
+            resistance,
+            sentiment,
+            sentiment_sma,
+            sample_count,
+            effective_sample_size: f64::from(eff_n_f32),
+            sample_variance: var_opt,
+            vix_price: vix,
+            pe_relative: pe_rel,
+            prev_prices: &prev_prices,
+            prev_sentiments: &prev_sentiments,
+        });
+
+        assert!(res.score.is_finite());
+        assert!(res.score >= 0.0 && res.score <= 100.0);
+        assert!(res.items.len() <= 5);
+        assert_eq!(res.class.is_buy_signal(), res.score >= 50.0);
+
+        // Exact score <-> clamped checklist accounting invariant.
+        let mut pts = 0.0;
+        for &item in &res.items {
+            pts += item.points();
+        }
+        assert_eq!(res.score, (pts * 10.0).clamp(0.0, 100.0));
+
+        // Zero-post / low-sample invariant: neither crossover nor divergence can fire.
+        if sample_count < MIN_SENTIMENT_POSTS {
+            for &item in &res.items {
+                assert!(item != ChecklistItem::BullishSentimentCrossoverPositiveSma);
+                assert!(item != ChecklistItem::BullishSentimentCrossoverNegativeSma);
+                assert!(item != ChecklistItem::BullishSentimentDivergence);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn verify_apply_signal_cooldown_enforces_open_and_spacing() {
+        let raw: [bool; 6] = [
+            kani::any(),
+            kani::any(),
+            kani::any(),
+            kani::any(),
+            kani::any(),
+            kani::any(),
+        ];
+        let open: [bool; 6] = [
+            kani::any(),
+            kani::any(),
+            kani::any(),
+            kani::any(),
+            kani::any(),
+            kani::any(),
+        ];
+        let cooldown: usize = kani::any();
+        kani::assume(cooldown <= 4);
+
+        let emitted = apply_signal_cooldown(&raw, &open, cooldown);
+        assert_eq!(emitted.len(), 6);
+
+        let mut prev_emit: Option<usize> = None;
+        for i in 0..6 {
+            if emitted[i] {
+                assert!(raw[i] && open[i]);
+                if let Some(prev) = prev_emit {
+                    let mut open_between = 0usize;
+                    for j in (prev + 1)..=i {
+                        if open[j] {
+                            open_between += 1;
+                        }
+                    }
+                    assert!(open_between >= cooldown);
+                }
+                prev_emit = Some(i);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::stub(sqrt_nonneg, stub_sqrt_nonneg)]
+    fn verify_triple_barrier_safety_and_path_awareness() {
+        let buy_signal: bool = kani::any();
+        let curr_opt = if kani::any() {
+            Some(f64::from(kani::any::<f32>()))
+        } else {
+            None
+        };
+        let vol_opt = if kani::any() {
+            Some(f64::from(kani::any::<f32>()))
+        } else {
+            None
+        };
+        let fp1 = f64::from(kani::any::<f32>());
+        let fp2 = f64::from(kani::any::<f32>());
+
+        let eval = evaluate_triple_barrier(
+            buy_signal,
+            curr_opt,
+            vol_opt,
+            2,
+            TRIPLE_BARRIER_UP_MULT,
+            TRIPLE_BARRIER_DOWN_MULT,
+            TRIPLE_BARRIER_MIN_MOVE,
+            &[fp1, fp2],
+        );
+
+        assert!(eval.bars_observed <= 2);
+        if let Some(ret) = eval.realized_return_pct {
+            assert!(ret.is_finite());
+        }
+        if let Some(bp) = eval.barrier_pct {
+            assert!(bp.is_finite() && bp > 0.0);
+        }
+
+        let valid_curr = matches!(curr_opt, Some(p) if p.is_finite() && p > 0.0);
+        if !buy_signal || !valid_curr {
+            assert_eq!(eval.quality, SignalQuality::Pending);
+            assert_eq!(eval.bars_observed, 0);
+            return;
+        }
+        let curr = curr_opt.unwrap();
+        if eval.quality == SignalQuality::Good {
+            // A Good signal must have hit a strictly positive forward price above entry.
+            assert!((fp1.is_finite() && fp1 > curr) || (fp2.is_finite() && fp2 > curr));
         }
     }
 

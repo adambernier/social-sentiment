@@ -248,6 +248,25 @@ struct CorrelationBucket {
     sentiment_significant: Option<bool>,
     #[serde(rename = "sentimentBoundMethod")]
     sentiment_bound_method: Option<String>,
+    #[serde(rename = "signalReturnPct")]
+    signal_return_pct: Option<f64>,
+    #[serde(rename = "signalBarrierPct")]
+    signal_barrier_pct: Option<f64>,
+    #[serde(rename = "signalHorizonBars")]
+    signal_horizon_bars: Option<usize>,
+    #[serde(rename = "effectiveSampleSize")]
+    effective_sample_size: Option<f64>,
+    #[serde(rename = "sentimentZScore")]
+    sentiment_z_score: Option<f64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct CalibrationEntry {
+    platform: String,
+    total_labeled: i64,
+    agreed: i64,
+    disagreed: i64,
+    agreement_rate: Option<f64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1400,11 +1419,240 @@ async fn posts_handler(
 }
 
 use social_sentiment_math::{
-    bounds::{sentiment_confidence_interval, DEFAULT_ALPHA},
+    bounds::{effective_sample_size, sentiment_confidence_interval, DEFAULT_ALPHA},
     market::SectorRelativeScore,
-    scoring::{compute_opportunity, evaluate_signal_quality},
-    timeseries::{compute_sentiment_macd, pearson, percentile},
+    scoring::{
+        apply_signal_cooldown, compute_opportunity_v2, evaluate_triple_barrier, OpportunityInputs,
+        SIGNAL_COOLDOWN_OPEN_BARS, TRIPLE_BARRIER_DOWN_MULT, TRIPLE_BARRIER_HORIZON_OPEN_BARS,
+        TRIPLE_BARRIER_MIN_MOVE, TRIPLE_BARRIER_UP_MULT,
+    },
+    timeseries::{
+        compute_sentiment_macd, decayed_sentiment_series, pearson, percentile,
+        rolling_hourly_volatility, trailing_trading_support_resistance, SENTIMENT_HOURLY_DECAY,
+    },
 };
+
+/// Hours fetched prior to `cutoff` so signal SMA, MACD, trading-hour S/R, volatility,
+/// and cooldown state are warmed up and invariant to the user's selected `hours` window.
+const SIGNAL_WARMUP_HOURS: i64 = 120;
+
+/// Fixed sentiment SMA period (hours) used by both the chart line and opportunity scoring,
+/// preventing historical buy arrows from flipping when switching UI timeframes.
+const SIGNAL_SMA_PERIOD: usize = 12;
+const SIGNAL_MACD_SLOW_PERIOD: usize = 26;
+const SIGNAL_MACD_SIGNAL_PERIOD: usize = 9;
+const SIGNAL_SR_OPEN_BARS: usize = 24;
+const SIGNAL_SR_MIN_OPEN_BARS: usize = 4;
+const SIGNAL_VOL_OPEN_BARS: usize = 24;
+const SIGNAL_VOL_MIN_RETURNS: usize = 4;
+
+fn point_in_time_lookup<T: Copy>(
+    series: &[(DateTime<Utc>, T)],
+    target: DateTime<Utc>,
+) -> Option<T> {
+    let idx = series.partition_point(|(ts, _)| *ts <= target);
+    idx.checked_sub(1).map(|i| series[i].1)
+}
+
+#[derive(Debug, Clone)]
+struct BucketAccum {
+    bucket_time: DateTime<Utc>,
+    total_weighted: f64,
+    total_weight_sq: f64,
+    weighted_signal: f64,
+    unweighted_signal_sum: f64,
+    unweighted_signal_sq_sum: f64,
+}
+
+/// Populate decayed sentiment, fixed-window SMA/MACD, trailing regular-session S/R,
+/// volatility, CI-gated opportunity scores, open-session cooldown, and volatility-scaled
+/// triple-barrier evaluations across `buckets` (warmup + display).
+///
+/// Returns the latest bucket's `OpportunityResponse`.
+fn evaluate_signal_timeline(
+    buckets: &mut [CorrelationBucket],
+    accum: &[BucketAccum],
+    vix_history: &[(DateTime<Utc>, f64)],
+    pe_history: &[(DateTime<Utc>, SectorRelativeScore)],
+) -> Option<OpportunityResponse> {
+    let n = buckets.len();
+    if n == 0 {
+        return None;
+    }
+
+    // 1. Raw per-hour sentiment + finite-sample CIs + Kish effective sample size
+    let mut raw_sentiment: Vec<Option<f64>> = Vec::with_capacity(n);
+    let mut sample_counts: Vec<u64> = Vec::with_capacity(n);
+    let mut eff_sizes: Vec<f64> = Vec::with_capacity(n);
+    let mut sample_vars: Vec<Option<f64>> = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let count = (buckets[i].positive + buckets[i].neutral + buckets[i].negative).max(0) as u64;
+        sample_counts.push(count);
+        let raw_s = (accum[i].total_weighted > 0.0)
+            .then_some(accum[i].weighted_signal / accum[i].total_weighted);
+        raw_sentiment.push(raw_s);
+
+        let n_eff = effective_sample_size(accum[i].total_weighted, accum[i].total_weight_sq, count);
+        eff_sizes.push(n_eff);
+        buckets[i].effective_sample_size = (count > 0).then_some(n_eff);
+
+        if let Some(ci) = sentiment_confidence_interval(
+            count,
+            accum[i].unweighted_signal_sum,
+            accum[i].unweighted_signal_sq_sum,
+            DEFAULT_ALPHA,
+        ) {
+            buckets[i].sentiment_ci_low = Some(ci.lower);
+            buckets[i].sentiment_ci_high = Some(ci.upper);
+            buckets[i].sentiment_half_width = Some(ci.half_width);
+            buckets[i].sentiment_significant = Some(ci.significant_nonzero);
+            buckets[i].sentiment_bound_method = Some(ci.method.as_str().to_string());
+            sample_vars.push(ci.sample_variance);
+        } else {
+            sample_vars.push(None);
+        }
+    }
+
+    // 2. Smooth exponential decay on empty hours (eliminates phantom 0.0 crossovers)
+    let decayed = decayed_sentiment_series(&raw_sentiment, SENTIMENT_HOURLY_DECAY);
+    for i in 0..n {
+        buckets[i].sentiment_index = decayed[i];
+    }
+
+    // 3. Fixed-window SMA & MACD (timeframe-invariant)
+    for i in 0..n {
+        let start_idx = (i + 1).saturating_sub(SIGNAL_SMA_PERIOD);
+        let slice = &decayed[start_idx..=i];
+        buckets[i].sentiment_sma = slice.iter().sum::<f64>() / slice.len() as f64;
+    }
+
+    let macd_series = compute_sentiment_macd(
+        &raw_sentiment,
+        SIGNAL_SMA_PERIOD,
+        SIGNAL_MACD_SLOW_PERIOD,
+        SIGNAL_MACD_SIGNAL_PERIOD,
+    );
+    for (i, m) in macd_series.into_iter().enumerate() {
+        buckets[i].sentiment_macd = m.macd;
+        buckets[i].sentiment_signal = m.signal;
+        buckets[i].sentiment_hist = m.hist;
+    }
+
+    // 4. Strictly trailing regular-session S/R and rolling hourly volatility (zero lookahead)
+    let raw_prices: Vec<Option<f64>> = buckets.iter().map(|b| b.raw_price).collect();
+    let is_open: Vec<bool> = buckets.iter().map(|b| b.is_market_open).collect();
+    let trailing_sr = trailing_trading_support_resistance(
+        &raw_prices,
+        &is_open,
+        SIGNAL_SR_OPEN_BARS,
+        SIGNAL_SR_MIN_OPEN_BARS,
+    );
+    let trailing_vol = rolling_hourly_volatility(
+        &raw_prices,
+        &is_open,
+        SIGNAL_VOL_OPEN_BARS,
+        SIGNAL_VOL_MIN_RETURNS,
+    );
+
+    for i in 0..n {
+        if let Some((sup, res)) = trailing_sr[i] {
+            buckets[i].support_price = Some(sup);
+            buckets[i].resistance_price = Some(res);
+        }
+    }
+
+    // 5. Point-in-time CI-gated & resistance-aware opportunity scoring
+    let mut raw_buy = vec![false; n];
+    let mut last_opp = None;
+    let mut recent_open_prices: Vec<f64> = Vec::with_capacity(n);
+
+    for i in 0..n {
+        if is_open[i] {
+            if let Some(p) = raw_prices[i].filter(|v| v.is_finite() && *v > 0.0) {
+                recent_open_prices.push(p);
+            }
+        }
+        let price_window_start = recent_open_prices.len().saturating_sub(3);
+        let prev_prices = &recent_open_prices[price_window_start..];
+        let sent_start = i.saturating_sub(2);
+        let prev_sentiments = &decayed[sent_start..=i];
+
+        let pit_vix = point_in_time_lookup(vix_history, accum[i].bucket_time);
+        let pit_pe = point_in_time_lookup(pe_history, accum[i].bucket_time);
+        let (bucket_sup, bucket_res) = trailing_sr[i].unzip();
+
+        let opp = compute_opportunity_v2(&OpportunityInputs {
+            price: raw_prices[i],
+            support: bucket_sup,
+            resistance: bucket_res,
+            sentiment: buckets[i].sentiment_index,
+            sentiment_sma: buckets[i].sentiment_sma,
+            sample_count: sample_counts[i],
+            effective_sample_size: eff_sizes[i],
+            sample_variance: sample_vars[i],
+            vix_price: pit_vix,
+            pe_relative: pit_pe,
+            prev_prices,
+            prev_sentiments,
+        });
+
+        buckets[i].buy_score = Some(opp.score);
+        raw_buy[i] = opp.class.is_buy_signal();
+
+        if i + 1 == n {
+            last_opp = Some(OpportunityResponse {
+                score: opp.score,
+                classification: opp.classification.to_string(),
+                color: opp.color.to_string(),
+                strategy: opp.strategy.to_string(),
+                description: opp.description.to_string(),
+                checklist: opp.checklist_strings(),
+            });
+        }
+    }
+
+    // 6. Regular-session gating + refractory cooldown
+    let emitted_buy = apply_signal_cooldown(&raw_buy, &is_open, SIGNAL_COOLDOWN_OPEN_BARS);
+    for i in 0..n {
+        buckets[i].buy_signal = Some(emitted_buy[i]);
+    }
+
+    // 7. Path-aware, volatility-scaled triple-barrier forward evaluation (open-session bars only)
+    for i in 0..n {
+        if !emitted_buy[i] {
+            buckets[i].signal_quality = Some("pending".to_string());
+            continue;
+        }
+        let mut forward_open_prices = Vec::with_capacity(TRIPLE_BARRIER_HORIZON_OPEN_BARS);
+        for j in (i + 1)..n {
+            if is_open[j] {
+                if let Some(rp) = raw_prices[j].filter(|v| v.is_finite() && *v > 0.0) {
+                    forward_open_prices.push(rp);
+                    if forward_open_prices.len() >= TRIPLE_BARRIER_HORIZON_OPEN_BARS {
+                        break;
+                    }
+                }
+            }
+        }
+        let eval = evaluate_triple_barrier(
+            true,
+            raw_prices[i],
+            trailing_vol[i],
+            TRIPLE_BARRIER_HORIZON_OPEN_BARS,
+            TRIPLE_BARRIER_UP_MULT,
+            TRIPLE_BARRIER_DOWN_MULT,
+            TRIPLE_BARRIER_MIN_MOVE,
+            &forward_open_prices,
+        );
+        buckets[i].signal_quality = Some(eval.quality.as_str().to_string());
+        buckets[i].signal_return_pct = eval.realized_return_pct;
+        buckets[i].signal_barrier_pct = eval.barrier_pct;
+        buckets[i].signal_horizon_bars = Some(TRIPLE_BARRIER_HORIZON_OPEN_BARS);
+    }
+
+    last_opp
+}
 
 fn lagged_correlations(buckets: &[CorrelationBucket]) -> (f64, i32, Vec<LagSweepValue>) {
     let mut max_r: f64 = 0.0;
@@ -1449,6 +1697,7 @@ const HOT_POSTS_HOURLY_SQL: &str = r#"
             AS neutral_count,
         COUNT(*) FILTER (WHERE p.sentiment = 'negative')::BIGINT AS negative_count,
         COALESCE(SUM(derived.weight), 0.0)::DOUBLE PRECISION AS total_weighted,
+        COALESCE(SUM(derived.weight * derived.weight), 0.0)::DOUBLE PRECISION AS total_weight_sq,
         COALESCE(SUM(derived.weight * derived.signal), 0.0)::DOUBLE PRECISION
             AS weighted_signal_sum,
         COALESCE(SUM(derived.signal), 0.0)::DOUBLE PRECISION AS signal_sum,
@@ -1456,7 +1705,15 @@ const HOT_POSTS_HOURLY_SQL: &str = r#"
     FROM posts AS p
     CROSS JOIN LATERAL (
         SELECT
-            LN(GREATEST(COALESCE(p.engagement, 1), 0) + 1.0) AS weight,
+            CASE
+                WHEN p.platform IN ('finnhub', 'alpaca') THEN
+                    CASE p.source_tier
+                        WHEN 1 THEN 3.0
+                        WHEN 2 THEN 1.8
+                        ELSE 1.0
+                    END
+                ELSE LEAST(LN(GREATEST(COALESCE(p.engagement, 1), 0) + 1.0), LN(501.0))
+            END AS weight,
             COALESCE(
                 (p.scores ->> 'positive')::DOUBLE PRECISION,
                 CASE WHEN p.sentiment = 'positive' THEN 1.0 ELSE 0.0 END
@@ -1471,6 +1728,130 @@ const HOT_POSTS_HOURLY_SQL: &str = r#"
     GROUP BY date_trunc('hour', p.timestamp, 'UTC')
     ORDER BY bucket_hour
 "#;
+
+const SENTIMENT_BASELINE_28D_SQL: &str = r#"
+    WITH bounds AS (
+        SELECT
+            NOW() - INTERVAL '28 days' AS baseline_start,
+            date_trunc('hour', NOW() - INTERVAL '28 days', 'UTC') AS baseline_start_hour
+    ),
+    cold_hourly AS (
+        SELECT
+            f.bucket_hour,
+            COALESCE(SUM(f.weighted_signal_sum), 0.0)::DOUBLE PRECISION AS ws,
+            COALESCE(SUM(f.weight_sum), 0.0)::DOUBLE PRECISION AS tw
+        FROM hourly_sentiment_facts AS f, bounds
+        WHERE f.symbol = $1
+          AND f.bucket_hour >= bounds.baseline_start_hour
+          AND ($2::TEXT IS NULL OR f.platform = $2)
+          AND ($3::TEXT IS NULL OR f.topic_label = $3)
+        GROUP BY f.bucket_hour
+    ),
+    hot_hourly AS (
+        SELECT
+            date_trunc('hour', p.timestamp, 'UTC') AS bucket_hour,
+            COALESCE(SUM(derived.weight * derived.signal), 0.0)::DOUBLE PRECISION AS ws,
+            COALESCE(SUM(derived.weight), 0.0)::DOUBLE PRECISION AS tw
+        FROM posts AS p, bounds
+        CROSS JOIN LATERAL (
+            SELECT
+                CASE
+                    WHEN p.platform IN ('finnhub', 'alpaca') THEN
+                        CASE p.source_tier
+                            WHEN 1 THEN 3.0
+                            WHEN 2 THEN 1.8
+                            ELSE 1.0
+                        END
+                    ELSE LEAST(LN(GREATEST(COALESCE(p.engagement, 1), 0) + 1.0), LN(501.0))
+                END AS weight,
+                COALESCE(
+                    (p.scores ->> 'positive')::DOUBLE PRECISION,
+                    CASE WHEN p.sentiment = 'positive' THEN 1.0 ELSE 0.0 END
+                ) - COALESCE(
+                    (p.scores ->> 'negative')::DOUBLE PRECISION,
+                    CASE WHEN p.sentiment = 'negative' THEN 1.0 ELSE 0.0 END
+                ) AS signal
+        ) AS derived
+        WHERE p.symbol = $1
+          AND p.timestamp >= bounds.baseline_start
+          AND ($2::TEXT IS NULL OR p.platform = $2)
+          AND ($3::TEXT IS NULL OR p.topic_label = $3)
+        GROUP BY date_trunc('hour', p.timestamp, 'UTC')
+    ),
+    combined AS (
+        SELECT
+            bucket_hour,
+            SUM(ws) / NULLIF(SUM(tw), 0.0) AS sentiment_index
+        FROM (
+            SELECT bucket_hour, ws, tw FROM cold_hourly
+            UNION ALL
+            SELECT bucket_hour, ws, tw FROM hot_hourly
+        ) AS all_hours
+        GROUP BY bucket_hour
+        HAVING SUM(tw) > 0.0
+    )
+    SELECT
+        AVG(sentiment_index)::DOUBLE PRECISION AS mean_sentiment,
+        STDDEV_SAMP(sentiment_index)::DOUBLE PRECISION AS stddev_sentiment,
+        COUNT(*)::BIGINT AS sample_hours
+    FROM combined
+"#;
+
+const CALIBRATION_AGREEMENT_SQL: &str = r#"
+    SELECT
+        platform,
+        COUNT(*)::BIGINT AS total_labeled,
+        COUNT(*) FILTER (WHERE sentiment = native_sentiment)::BIGINT AS agreed,
+        COUNT(*) FILTER (WHERE sentiment <> native_sentiment)::BIGINT AS disagreed
+    FROM posts
+    WHERE timestamp >= NOW() - INTERVAL '14 days'
+      AND native_sentiment IS NOT NULL
+      AND sentiment IN ('positive', 'negative')
+    GROUP BY platform
+    ORDER BY platform
+"#;
+
+async fn calibration_handler(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<CalibrationEntry>>, (StatusCode, String)> {
+    let rows = sqlx::query(CALIBRATION_AGREEMENT_SQL)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal_error)?;
+
+    let entries = rows
+        .into_iter()
+        .map(|row| {
+            let total_labeled: i64 = row.get("total_labeled");
+            let agreed: i64 = row.get("agreed");
+            let disagreed: i64 = row.get("disagreed");
+            let agreement_rate =
+                (total_labeled > 0).then_some(agreed as f64 / total_labeled as f64);
+            CalibrationEntry {
+                platform: row.get("platform"),
+                total_labeled,
+                agreed,
+                disagreed,
+                agreement_rate,
+            }
+        })
+        .collect();
+    Ok(Json(entries))
+}
+
+fn compute_sentiment_z_score(sentiment: f64, baseline: Option<(f64, f64, i64)>) -> Option<f64> {
+    let (mean, stddev, samples) = baseline?;
+    if samples < 8
+        || !mean.is_finite()
+        || !stddev.is_finite()
+        || stddev <= 1e-6
+        || !sentiment.is_finite()
+    {
+        return None;
+    }
+    let z = (sentiment - mean) / stddev;
+    z.is_finite().then_some(z)
+}
 
 async fn correlation_handler(
     State(state): State<AppState>,
@@ -1504,9 +1885,10 @@ async fn correlation_handler(
             )
         })?;
 
-    let db_cutoff = cutoff - chrono::Duration::hours(1);
+    let warmup_cutoff = cutoff - chrono::Duration::hours(SIGNAL_WARMUP_HOURS);
+    let db_cutoff = warmup_cutoff - chrono::Duration::hours(1);
 
-    // Fetch all independent inputs concurrently.
+    // Fetch all independent inputs concurrently (with warmup buffer prior to `cutoff`).
     let market_fut = async {
         let primary_future_symbol = sqlx::query_scalar::<_, Option<String>>(
             "SELECT future FROM tracked_symbols WHERE symbol = $1 AND is_active",
@@ -1609,6 +1991,7 @@ async fn correlation_handler(
                     COALESCE(SUM(negative_weight_sum), 0.0)::double precision AS negative_weighted,
                     COALESCE(SUM(neutral_weight_sum), 0.0)::double precision AS neutral_weighted,
                     COALESCE(SUM(weight_sum), 0.0)::double precision AS total_weighted,
+                    COALESCE(SUM(weight_sq_sum), 0.0)::double precision AS total_weight_sq,
                     COALESCE(SUM(weighted_signal_sum), 0.0)::double precision AS weighted_signal_sum,
                     COALESCE(SUM(signal_sum), 0.0)::double precision AS signal_sum,
                     COALESCE(SUM(signal_sq_sum), 0.0)::double precision AS signal_sq_sum
@@ -1628,6 +2011,7 @@ async fn correlation_handler(
                     legacy.negative_weighted::double precision AS negative_weighted,
                     legacy.neutral_weighted::double precision AS neutral_weighted,
                     legacy.total_weighted::double precision AS total_weighted,
+                    0.0::double precision AS total_weight_sq,
                     (legacy.positive_weighted - legacy.negative_weighted)::double precision
                         AS weighted_signal_sum,
                     (legacy.positive_count - legacy.negative_count)::double precision AS signal_sum,
@@ -1651,6 +2035,7 @@ async fn correlation_handler(
                 negative_weighted,
                 neutral_weighted,
                 total_weighted,
+                total_weight_sq,
                 weighted_signal_sum,
                 signal_sum,
                 signal_sq_sum,
@@ -1666,6 +2051,7 @@ async fn correlation_handler(
                 negative_weighted,
                 neutral_weighted,
                 total_weighted,
+                total_weight_sq,
                 weighted_signal_sum,
                 signal_sum,
                 signal_sq_sum,
@@ -1675,7 +2061,7 @@ async fn correlation_handler(
             "#,
         )
         .bind(&symbol)
-        .bind(cutoff)
+        .bind(warmup_cutoff)
         .bind(platform.as_deref())
         .bind(topic.as_deref())
         .bind(is_filtered)
@@ -1687,7 +2073,7 @@ async fn correlation_handler(
     let hot_posts_fut = async {
         sqlx::query(HOT_POSTS_HOURLY_SQL)
             .bind(&symbol)
-            .bind(cutoff)
+            .bind(warmup_cutoff)
             .bind(platform.as_deref())
             .bind(topic.as_deref())
             .fetch_all(&state.pool)
@@ -1708,31 +2094,89 @@ async fn correlation_handler(
         )
     };
 
-    let pe_relative_fut = async {
-        Ok::<_, (StatusCode, String)>(
-            sqlx::query_scalar::<_, Option<f64>>(
-                "SELECT pe_relative_sector FROM stock_metrics WHERE symbol = $1 ORDER BY updated_at DESC LIMIT 1",
-            )
-            .bind(&symbol)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(internal_error)?
-            .flatten()
-            .and_then(SectorRelativeScore::from_stored),
+    let pe_history_fut = async {
+        let rows = sqlx::query(
+            r#"
+            SELECT observed_at, pe_relative_sector
+            FROM stock_metrics_history
+            WHERE symbol = $1
+              AND pe_relative_sector IS NOT NULL
+            ORDER BY observed_at ASC
+            "#,
         )
+        .bind(&symbol)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal_error)?;
+
+        let history: Vec<(DateTime<Utc>, SectorRelativeScore)> = rows
+            .into_iter()
+            .filter_map(|row| {
+                let ts: DateTime<Utc> = row.get("observed_at");
+                let raw: Option<f64> = row.get("pe_relative_sector");
+                raw.and_then(SectorRelativeScore::from_stored)
+                    .map(|score| (ts, score))
+            })
+            .collect();
+        Ok::<_, (StatusCode, String)>(history)
     };
 
-    let vix_fut = async {
-        Ok::<_, (StatusCode, String)>(
-            sqlx::query_scalar::<_, Option<f64>>(
-                "SELECT price FROM stock_quotes WHERE symbol = $1 ORDER BY timestamp DESC LIMIT 1",
+    let vix_history_fut = async {
+        let rows = sqlx::query(
+            r#"
+            WITH vix_window AS (
+                SELECT
+                    bucket_hour AS observed_at,
+                    close_price AS price
+                FROM market_hourly_facts
+                WHERE symbol = $1 AND bucket_hour >= $2
+
+                UNION ALL
+
+                SELECT
+                    date_trunc('hour', timestamp, 'UTC') AS observed_at,
+                    (array_agg(price ORDER BY timestamp DESC))[1] AS price
+                FROM stock_quotes
+                WHERE symbol = $1 AND timestamp >= $2
+                GROUP BY date_trunc('hour', timestamp, 'UTC')
+
+                UNION ALL
+
+                (
+                    SELECT timestamp AS observed_at, price
+                    FROM stock_quotes
+                    WHERE symbol = $1 AND timestamp < $2
+                    ORDER BY timestamp DESC
+                    LIMIT 1
+                )
+
+                UNION ALL
+
+                (
+                    SELECT bucket_hour AS observed_at, close_price AS price
+                    FROM market_hourly_facts
+                    WHERE symbol = $1 AND bucket_hour < $2
+                    ORDER BY bucket_hour DESC
+                    LIMIT 1
+                )
             )
-            .bind(&state.vix_symbol)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(internal_error)?
-            .flatten(),
+            SELECT observed_at, (array_agg(price ORDER BY observed_at DESC))[1] AS price
+            FROM vix_window
+            GROUP BY observed_at
+            ORDER BY observed_at ASC
+            "#,
         )
+        .bind(&state.vix_symbol)
+        .bind(warmup_cutoff)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal_error)?;
+
+        let history: Vec<(DateTime<Utc>, f64)> = rows
+            .into_iter()
+            .map(|row| (row.get("observed_at"), row.get("price")))
+            .collect();
+        Ok::<_, (StatusCode, String)>(history)
     };
 
     let coverage_fut = async {
@@ -1762,38 +2206,63 @@ async fn correlation_handler(
         .map_err(internal_error)
     };
 
+    let sentiment_baseline_fut = async {
+        let row = sqlx::query(SENTIMENT_BASELINE_28D_SQL)
+            .bind(&symbol)
+            .bind(platform.as_deref())
+            .bind(topic.as_deref())
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal_error)?;
+        Ok::<Option<(f64, f64, i64)>, (StatusCode, String)>(row.and_then(|r| {
+            let mean: Option<f64> = r.get("mean_sentiment");
+            let stddev: Option<f64> = r.get("stddev_sentiment");
+            let samples: i64 = r.get("sample_hours");
+            Some((mean?, stddev?, samples))
+        }))
+    };
+
     let (
         (primary_future_symbol, hourly_market_rows),
         agg_rows,
         hot_post_rows,
         latest_market_session,
-        pe_relative,
-        vix_price_opt,
+        pe_history,
+        vix_history,
         coverage_start,
+        sentiment_baseline,
     ) = tokio::try_join!(
         market_fut,
         agg_fut,
         hot_posts_fut,
         latest_session_fut,
-        pe_relative_fut,
-        vix_fut,
+        pe_history_fut,
+        vix_history_fut,
         coverage_fut,
+        sentiment_baseline_fut,
     )?;
 
-    let mut buckets: Vec<CorrelationBucket> = Vec::with_capacity(hours as usize + 1);
+    let total_hours = hours + SIGNAL_WARMUP_HOURS;
+    let total_len = total_hours as usize + 1;
+    let mut full_buckets: Vec<CorrelationBucket> = Vec::with_capacity(total_len);
+    let mut accum: Vec<BucketAccum> = Vec::with_capacity(total_len);
     let mut bucket_indices: std::collections::HashMap<DateTime<Utc>, usize> =
-        std::collections::HashMap::with_capacity(hours as usize + 1);
-    let mut total_weighted: Vec<f64> = vec![0.0; hours as usize + 1];
-    let mut weighted_signal: Vec<f64> = vec![0.0; hours as usize + 1];
-    let mut unweighted_signal_sum: Vec<f64> = vec![0.0; hours as usize + 1];
-    let mut unweighted_signal_sq_sum: Vec<f64> = vec![0.0; hours as usize + 1];
+        std::collections::HashMap::with_capacity(total_len);
 
-    for offset in (0..=hours).rev() {
+    for offset in (0..=total_hours).rev() {
         let bucket_time = current_hour - chrono::Duration::hours(offset);
         let ts_str = bucket_time.to_rfc3339().replace("+00:00", "Z");
-        let idx = buckets.len();
+        let idx = full_buckets.len();
         bucket_indices.insert(bucket_time, idx);
-        buckets.push(CorrelationBucket {
+        accum.push(BucketAccum {
+            bucket_time,
+            total_weighted: 0.0,
+            total_weight_sq: 0.0,
+            weighted_signal: 0.0,
+            unweighted_signal_sum: 0.0,
+            unweighted_signal_sq_sum: 0.0,
+        });
+        full_buckets.push(CorrelationBucket {
             timestamp: ts_str,
             positive: 0,
             neutral: 0,
@@ -1821,6 +2290,11 @@ async fn correlation_handler(
             sentiment_half_width: None,
             sentiment_significant: None,
             sentiment_bound_method: None,
+            signal_return_pct: None,
+            signal_barrier_pct: None,
+            signal_horizon_bars: None,
+            effective_sample_size: None,
+            sentiment_z_score: None,
         });
     }
 
@@ -1852,9 +2326,9 @@ async fn correlation_handler(
                 .and_then(|v| v.with_nanosecond(0))
                 .unwrap_or(b_hour);
             if let Some(&idx) = bucket_indices.get(&b_hour_aligned) {
-                buckets[idx].price_change = price_change;
-                buckets[idx].raw_price = Some(price);
-                buckets[idx].is_market_open = is_market_open;
+                full_buckets[idx].price_change = price_change;
+                full_buckets[idx].raw_price = Some(price);
+                full_buckets[idx].is_market_open = is_market_open;
             }
         } else if primary_future_symbol.as_deref() == Some(&sym) {
             future_market_data.push(HourlyMarketRow {
@@ -1874,14 +2348,14 @@ async fn correlation_handler(
             .and_then(|v| v.with_nanosecond(0))
             .unwrap_or(row.bucket_hour);
         if let Some(&idx) = bucket_indices.get(&b_hour_aligned) {
-            buckets[idx].future_change = row.price_change;
+            full_buckets[idx].future_change = row.price_change;
             if let Some(lfp) = latest_future_price.filter(|&p| p != 0.0) {
-                buckets[idx].future_pct = Some((row.price - lfp) / lfp * 100.0);
+                full_buckets[idx].future_pct = Some((row.price - lfp) / lfp * 100.0);
             }
         }
     }
 
-    // 2. Apply canonical facts and legacy aggregates
+    // 2. Apply canonical facts and legacy aggregates (cold tier)
     for row in agg_rows {
         let b_hour: DateTime<Utc> = row.get("bucket_hour");
         let b_hour_aligned = b_hour
@@ -1890,17 +2364,29 @@ async fn correlation_handler(
             .and_then(|v| v.with_nanosecond(0))
             .unwrap_or(b_hour);
         if let Some(&idx) = bucket_indices.get(&b_hour_aligned) {
-            buckets[idx].positive = row.get::<i64, _>("positive_count");
-            buckets[idx].neutral = row.get::<i64, _>("neutral_count");
-            buckets[idx].negative = row.get::<i64, _>("negative_count");
+            let pos = row.get::<i64, _>("positive_count");
+            let neu = row.get::<i64, _>("neutral_count");
+            let neg = row.get::<i64, _>("negative_count");
+            let cold_n = (pos + neu + neg).max(0) as f64;
             let tw: f64 = row.get("total_weighted");
+            let tw_sq: f64 = row.get("total_weight_sq");
             let ws: f64 = row.get("weighted_signal_sum");
-            total_weighted[idx] = tw;
-            weighted_signal[idx] = ws;
-            unweighted_signal_sum[idx] = row.get("signal_sum");
-            unweighted_signal_sq_sum[idx] = row.get("signal_sq_sum");
-            buckets[idx].sentiment_index =
-                row.get::<Option<f64>, _>("sentiment_index").unwrap_or(0.0);
+            full_buckets[idx].positive = pos;
+            full_buckets[idx].neutral = neu;
+            full_buckets[idx].negative = neg;
+            accum[idx].total_weighted = tw;
+            // Use persisted exact weight_sq_sum when present (migration 0010+),
+            // falling back to uniform-weight approximation for legacy pre-0010 rows.
+            accum[idx].total_weight_sq = if tw_sq > 0.0 {
+                tw_sq
+            } else if cold_n > 0.0 {
+                (tw * tw) / cold_n
+            } else {
+                0.0
+            };
+            accum[idx].weighted_signal = ws;
+            accum[idx].unweighted_signal_sum = row.get("signal_sum");
+            accum[idx].unweighted_signal_sq_sum = row.get("signal_sq_sum");
         }
     }
 
@@ -1913,87 +2399,73 @@ async fn correlation_handler(
             .and_then(|v| v.with_nanosecond(0))
             .unwrap_or(b_hour);
         if let Some(&idx) = bucket_indices.get(&b_hour_aligned) {
-            buckets[idx].positive += row.get::<i64, _>("positive_count");
-            buckets[idx].neutral += row.get::<i64, _>("neutral_count");
-            buckets[idx].negative += row.get::<i64, _>("negative_count");
-            total_weighted[idx] += row.get::<f64, _>("total_weighted");
-            weighted_signal[idx] += row.get::<f64, _>("weighted_signal_sum");
-            unweighted_signal_sum[idx] += row.get::<f64, _>("signal_sum");
-            unweighted_signal_sq_sum[idx] += row.get::<f64, _>("signal_sq_sum");
+            full_buckets[idx].positive += row.get::<i64, _>("positive_count");
+            full_buckets[idx].neutral += row.get::<i64, _>("neutral_count");
+            full_buckets[idx].negative += row.get::<i64, _>("negative_count");
+            accum[idx].total_weighted += row.get::<f64, _>("total_weighted");
+            accum[idx].total_weight_sq += row.get::<f64, _>("total_weight_sq");
+            accum[idx].weighted_signal += row.get::<f64, _>("weighted_signal_sum");
+            accum[idx].unweighted_signal_sum += row.get::<f64, _>("signal_sum");
+            accum[idx].unweighted_signal_sq_sum += row.get::<f64, _>("signal_sq_sum");
         }
     }
 
-    // Post-process sentiment indices and finite-sample confidence intervals
-    for i in 0..buckets.len() {
-        if total_weighted[i] > 0.0 {
-            buckets[i].sentiment_index = weighted_signal[i] / total_weighted[i];
-        } else {
-            buckets[i].sentiment_index = 0.0;
-        }
-        let n = (buckets[i].positive + buckets[i].neutral + buckets[i].negative).max(0) as u64;
-        if let Some(ci) = sentiment_confidence_interval(
-            n,
-            unweighted_signal_sum[i],
-            unweighted_signal_sq_sum[i],
-            DEFAULT_ALPHA,
-        ) {
-            buckets[i].sentiment_ci_low = Some(ci.lower);
-            buckets[i].sentiment_ci_high = Some(ci.upper);
-            buckets[i].sentiment_half_width = Some(ci.half_width);
-            buckets[i].sentiment_significant = Some(ci.significant_nonzero);
-            buckets[i].sentiment_bound_method = Some(ci.method.as_str().to_string());
+    // 4. Evaluate decayed sentiment, fixed SMA/MACD, trailing S/R, volatility,
+    //    point-in-time CI-gated opportunity scores, cooldown, and triple-barrier outcomes.
+    let current_opp =
+        evaluate_signal_timeline(&mut full_buckets, &accum, &vix_history, &pe_history);
+
+    // 5. Trim warmup prefix to return exactly the requested display window (`hours + 1`)
+    let display_start = full_buckets.len().saturating_sub(hours as usize + 1);
+    let mut buckets = full_buckets.split_off(display_start);
+
+    // 5b. Populate per-ticker 28-day standardized sentiment z-scores
+    for b in &mut buckets {
+        if b.positive + b.neutral + b.negative > 0 {
+            b.sentiment_z_score = compute_sentiment_z_score(b.sentiment_index, sentiment_baseline);
         }
     }
 
-    // 4. Calculate SMA
-    let sma_period = match hours {
-        0..=1 => 3,
-        2..=24 => 5,
-        25..=168 => 12,
-        169..=720 => 24,
-        _ => 52,
-    };
-    for i in 0..buckets.len() {
-        let mut sum_sma = 0.0;
-        let mut count_sma = 0;
-        let start_idx = (i + 1).saturating_sub(sma_period);
-        for b in &buckets[start_idx..=i] {
-            sum_sma += b.sentiment_index;
-            count_sma += 1;
-        }
-        buckets[i].sentiment_sma = if count_sma > 0 {
-            sum_sma / count_sma as f64
-        } else {
-            0.0
-        };
-    }
-
-    // 5. Sentiment MACD
-    let (slow_period, signal_period) = match hours {
-        0..=1 => (6, 3),
-        2..=24 => (12, 5),
-        25..=168 => (26, 9),
-        _ => (52, 12),
-    };
-    let macd_indices: Vec<Option<f64>> = buckets
+    // 6. Relative price/S&R percentages normalized to latest price
+    let latest_price = target_market_data.last().map(|q| q.price);
+    let (mut support_price, mut resistance_price) = buckets
         .iter()
-        .enumerate()
-        .map(|(i, b)| {
-            if total_weighted[i] > 0.0 {
-                Some(b.sentiment_index)
-            } else {
-                None
+        .rev()
+        .find_map(|b| b.support_price.zip(b.resistance_price))
+        .unwrap_or((0.0, 0.0));
+    if support_price == 0.0 && resistance_price == 0.0 {
+        let display_prices: Vec<f64> = buckets.iter().filter_map(|b| b.raw_price).collect();
+        if !display_prices.is_empty() {
+            let mut sorted_prices = display_prices;
+            sorted_prices.sort_by(f64::total_cmp);
+            support_price = percentile(&sorted_prices, 0.05);
+            resistance_price = percentile(&sorted_prices, 0.95);
+        }
+    }
+    let (support_pct, resistance_pct) = if let Some(lp) = latest_price.filter(|&p| p != 0.0) {
+        (
+            (support_price - lp) / lp * 100.0,
+            (resistance_price - lp) / lp * 100.0,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+
+    for b in &mut buckets {
+        if let Some(lp) = latest_price.filter(|&p| p != 0.0) {
+            if let Some(sup) = b.support_price {
+                b.support_pct = Some((sup - lp) / lp * 100.0);
             }
-        })
-        .collect();
-    let macd_series = compute_sentiment_macd(&macd_indices, sma_period, slow_period, signal_period);
-    for (i, m) in macd_series.into_iter().enumerate() {
-        buckets[i].sentiment_macd = m.macd;
-        buckets[i].sentiment_signal = m.signal;
-        buckets[i].sentiment_hist = m.hist;
+            if let Some(res) = b.resistance_price {
+                b.resistance_pct = Some((res - lp) / lp * 100.0);
+            }
+            if let Some(rp) = b.raw_price {
+                b.price_pct = Some((rp - lp) / lp * 100.0);
+            }
+        }
     }
 
-    // 6. Calculate Pearson correlation with lag sweeps
+    // 7. Calculate Pearson correlation with lag sweeps over display window
     let (max_r, best_lag, lag_sweeps) = lagged_correlations(&buckets);
     let correlation_strength = if max_r.abs() > 0.6 {
         "strong"
@@ -2019,7 +2491,7 @@ async fn correlation_handler(
         format!("Weak or no correlation (r = {sign}{max_r:.2})")
     };
 
-    // 7. Closed regions
+    // 8. Closed regions over display window
     let mut raw_closed_regions = Vec::new();
     let mut current_start = None::<String>;
     for idx in 0..buckets.len() {
@@ -2063,145 +2535,7 @@ async fn correlation_handler(
         }
     }
 
-    // 8. Support & Resistance
-    let prices: Vec<f64> = target_market_data.iter().map(|q| q.price).collect();
-    let mut support_price = 0.0;
-    let mut resistance_price = 0.0;
-    let mut support_pct = 0.0;
-    let mut resistance_pct = 0.0;
-    let latest_price = prices.last().copied();
-
-    if !prices.is_empty() {
-        let mut sorted_prices = prices.clone();
-        sorted_prices.sort_by(f64::total_cmp);
-        support_price = percentile(&sorted_prices, 0.05);
-        resistance_price = percentile(&sorted_prices, 0.95);
-        if let Some(lp) = latest_price.filter(|&p| p != 0.0) {
-            support_pct = (support_price - lp) / lp * 100.0;
-            resistance_pct = (resistance_price - lp) / lp * 100.0;
-        }
-    }
-
-    let rolling_window = 24;
-    for i in 0..buckets.len() {
-        let start = (i + 1).saturating_sub(rolling_window);
-        let mut window_prices = Vec::new();
-        for b in &buckets[start..=i] {
-            if let Some(rp) = b.raw_price {
-                window_prices.push(rp);
-            }
-        }
-        if !window_prices.is_empty() {
-            window_prices.sort_by(f64::total_cmp);
-            let local_support = percentile(&window_prices, 0.05);
-            let local_resistance = percentile(&window_prices, 0.95);
-            buckets[i].support_price = Some(local_support);
-            buckets[i].resistance_price = Some(local_resistance);
-            if let Some(lp) = latest_price.filter(|&p| p != 0.0) {
-                buckets[i].support_pct = Some((local_support - lp) / lp * 100.0);
-                buckets[i].resistance_pct = Some((local_resistance - lp) / lp * 100.0);
-                if let Some(bucket_raw) = buckets[i].raw_price {
-                    buckets[i].price_pct = Some((bucket_raw - lp) / lp * 100.0);
-                }
-            } else {
-                buckets[i].support_pct = Some(0.0);
-                buckets[i].resistance_pct = Some(0.0);
-            }
-        } else {
-            buckets[i].support_price = Some(support_price);
-            buckets[i].support_pct = Some(support_pct);
-            buckets[i].resistance_price = Some(resistance_price);
-            buckets[i].resistance_pct = Some(resistance_pct);
-        }
-    }
-
-    // 9. Opportunity inputs and signals
-    let vix_price = vix_price_opt.unwrap_or(15.0);
-
-    for i in 0..buckets.len() {
-        let bucket_price = buckets[i].raw_price;
-        let bucket_support = buckets[i].support_price.unwrap_or(support_price);
-        let bucket_resistance = buckets[i].resistance_price.unwrap_or(resistance_price);
-        let mut prev_prices = Vec::new();
-        let mut prev_sentiments = Vec::new();
-        let start = i.saturating_sub(2);
-        for b in &buckets[start..=i] {
-            if let Some(rp) = b.raw_price {
-                prev_prices.push(rp);
-            }
-            prev_sentiments.push(b.sentiment_index);
-        }
-
-        let opp = compute_opportunity(
-            bucket_price,
-            bucket_support,
-            bucket_resistance,
-            buckets[i].sentiment_index,
-            buckets[i].sentiment_sma,
-            Some(vix_price),
-            pe_relative,
-            &prev_prices,
-            &prev_sentiments,
-        );
-        buckets[i].buy_score = Some(opp.score);
-        buckets[i].buy_signal = Some(opp.class.is_buy_signal());
-        buckets[i].signal_quality = Some("pending".to_string());
-    }
-
-    // Forward returns for signals
-    for i in 0..buckets.len() {
-        let is_buy = buckets[i].buy_signal == Some(true);
-        let mut forward_prices = Vec::new();
-        if is_buy {
-            let end = (i + 1 + 24).min(buckets.len());
-            for b in &buckets[(i + 1)..end] {
-                if let Some(rp) = b.raw_price {
-                    forward_prices.push(rp);
-                    if forward_prices.len() >= 2 {
-                        break;
-                    }
-                }
-            }
-        }
-        let quality = evaluate_signal_quality(is_buy, buckets[i].raw_price, &forward_prices);
-        buckets[i].signal_quality = Some(quality.as_str().to_string());
-    }
-
-    // 10. Compute final current opportunity
-    let latest_item = buckets.last();
-    let mut latest_prices = Vec::new();
-    let mut latest_sentiments = Vec::new();
-    if buckets.len() >= 3 {
-        for b in &buckets[buckets.len() - 3..] {
-            if let Some(rp) = b.raw_price {
-                latest_prices.push(rp);
-            }
-            latest_sentiments.push(b.sentiment_index);
-        }
-    }
-    let current_opp = latest_item.map(|item| {
-        let opp = compute_opportunity(
-            item.raw_price,
-            support_price,
-            resistance_price,
-            item.sentiment_index,
-            item.sentiment_sma,
-            Some(vix_price),
-            pe_relative,
-            &latest_prices,
-            &latest_sentiments,
-        );
-        OpportunityResponse {
-            score: opp.score,
-            classification: opp.classification.to_string(),
-            color: opp.color.to_string(),
-            strategy: opp.strategy.to_string(),
-            description: opp.description.to_string(),
-            checklist: opp.checklist_strings(),
-        }
-    });
-
-    // 11. Coverage
+    // 9. Coverage
     let coverage_complete = coverage_start.is_some_and(|start| start <= cutoff);
     let coverage_start_text = coverage_start.map(|value| value.to_rfc3339().replace("+00:00", "Z"));
     let coverage_notice = (!coverage_complete).then(|| {
@@ -2340,6 +2674,7 @@ async fn main() -> Result<()> {
         .route("/api/stats/correlation", get(correlation_handler))
         .route("/api/stats/leaderboard", get(leaderboard_handler))
         .route("/api/stats/sources", get(sources_handler))
+        .route("/api/stats/calibration", get(calibration_handler))
         .route("/api/stats/market", get(market_handler))
         .route("/api/stats/market/latest", get(latest_market_handler))
         .route("/api/stats/market/delta", get(market_delta_handler))
@@ -2376,11 +2711,149 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_opportunity, compute_sentiment_macd, pearson, percentile, source_status,
-        validated_hours, SectorRelativeScore, TtlCache, HOT_POSTS_HOURLY_SQL, LEADERBOARD_SQL,
-        SENTIMENT_STATS_SQL, TOPIC_STATS_SQL,
+        compute_sentiment_macd, compute_sentiment_z_score, evaluate_signal_timeline, pearson,
+        percentile, point_in_time_lookup, source_status, validated_hours, BucketAccum,
+        CorrelationBucket, SectorRelativeScore, TtlCache, CALIBRATION_AGREEMENT_SQL,
+        HOT_POSTS_HOURLY_SQL, LEADERBOARD_SQL, SENTIMENT_BASELINE_28D_SQL, SENTIMENT_STATS_SQL,
+        SIGNAL_WARMUP_HOURS, TOPIC_STATS_SQL,
     };
+    use chrono::{DateTime, Duration as ChronoDuration, Utc};
+    use social_sentiment_math::scoring::compute_opportunity;
     use std::time::{Duration, Instant};
+
+    fn sample_timeline(
+        start: DateTime<Utc>,
+        len: usize,
+    ) -> (Vec<CorrelationBucket>, Vec<BucketAccum>) {
+        let mut buckets = Vec::with_capacity(len);
+        let mut accum = Vec::with_capacity(len);
+        for i in 0..len {
+            let t = start + ChronoDuration::hours(i as i64);
+            let is_open = (i % 24) >= 9 && (i % 24) <= 15;
+            // Create oscillating price around 100..112 with a pullback & recovery near the end
+            let phase = (i % 16) as f64;
+            let price = 100.0 + (phase - 8.0).abs();
+            let (pos, neu, neg, sig_mean) = if i % 24 == 12 {
+                // Strong consensus bullish hour
+                (18, 2, 0, 0.72)
+            } else if i % 24 == 10 {
+                // Empty 0-post hour (must never trigger crossover!)
+                (0, 0, 0, 0.0)
+            } else {
+                (4, 4, 6, -0.15)
+            };
+            let n = (pos + neu + neg) as f64;
+            let w = 1.5;
+            accum.push(BucketAccum {
+                bucket_time: t,
+                total_weighted: n * w,
+                total_weight_sq: n * w * w,
+                weighted_signal: n * w * sig_mean,
+                unweighted_signal_sum: n * sig_mean,
+                unweighted_signal_sq_sum: n * sig_mean * sig_mean
+                    + if n > 1.0 { 0.05 * n } else { 0.0 },
+            });
+            buckets.push(CorrelationBucket {
+                timestamp: t.to_rfc3339().replace("+00:00", "Z"),
+                positive: pos,
+                neutral: neu,
+                negative: neg,
+                price_change: None,
+                price_pct: None,
+                future_change: None,
+                future_pct: None,
+                is_market_open: is_open,
+                sentiment_index: 0.0,
+                sentiment_sma: 0.0,
+                raw_price: Some(price),
+                buy_signal: None,
+                signal_quality: None,
+                buy_score: None,
+                support_price: None,
+                support_pct: None,
+                resistance_price: None,
+                resistance_pct: None,
+                sentiment_macd: None,
+                sentiment_signal: None,
+                sentiment_hist: None,
+                sentiment_ci_low: None,
+                sentiment_ci_high: None,
+                sentiment_half_width: None,
+                sentiment_significant: None,
+                sentiment_bound_method: None,
+                signal_return_pct: None,
+                signal_barrier_pct: None,
+                signal_horizon_bars: None,
+                effective_sample_size: None,
+                sentiment_z_score: None,
+            });
+        }
+        (buckets, accum)
+    }
+
+    #[test]
+    fn signal_timeline_is_invariant_to_display_window_and_blocks_zero_post_fires() {
+        let start = DateTime::parse_from_rfc3339("2026-08-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let total = 300usize; // > 168 + SIGNAL_WARMUP_HOURS (120)
+        let (full_buckets, full_accum) = sample_timeline(start, total);
+        let vix_hist = vec![(start, 16.0)];
+        let pe_hist = vec![(start, SectorRelativeScore::from_stored(0.25).unwrap())];
+
+        // Simulate `hours = 168` (warmup 120 + display 169 = 289)
+        let len_168 = (168 + SIGNAL_WARMUP_HOURS) as usize + 1;
+        let offset_168 = total - len_168;
+        let mut b_168 = full_buckets[offset_168..].to_vec();
+        evaluate_signal_timeline(&mut b_168, &full_accum[offset_168..], &vix_hist, &pe_hist);
+        let display_168 = b_168.split_off(b_168.len() - 169);
+
+        // Simulate `hours = 24` (warmup 120 + display 25 = 145)
+        let len_24 = (24 + SIGNAL_WARMUP_HOURS) as usize + 1;
+        let offset_24 = total - len_24;
+        let mut b_24 = full_buckets[offset_24..].to_vec();
+        evaluate_signal_timeline(&mut b_24, &full_accum[offset_24..], &vix_hist, &pe_hist);
+        let display_24 = b_24.split_off(b_24.len() - 25);
+
+        // Every overlapping bucket in the last 24h must match identically across timeframes!
+        let overlap_168 = &display_168[display_168.len() - 25..];
+        for (a, b) in overlap_168.iter().zip(display_24.iter()) {
+            assert_eq!(a.timestamp, b.timestamp);
+            assert!((a.sentiment_index - b.sentiment_index).abs() < 1e-12);
+            assert!((a.sentiment_sma - b.sentiment_sma).abs() < 1e-12);
+            assert_eq!(a.support_price, b.support_price);
+            assert_eq!(a.resistance_price, b.resistance_price);
+            assert_eq!(a.buy_score, b.buy_score);
+            assert_eq!(a.buy_signal, b.buy_signal);
+            assert_eq!(a.signal_quality, b.signal_quality);
+            assert_eq!(a.signal_return_pct, b.signal_return_pct);
+        }
+
+        // Closed hours must never emit buy arrows
+        for b in &display_168 {
+            if !b.is_market_open {
+                assert_eq!(b.buy_signal, Some(false));
+            }
+        }
+    }
+
+    #[test]
+    fn point_in_time_lookup_never_looks_ahead() {
+        let t0 = DateTime::parse_from_rfc3339("2026-08-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t1 = t0 + ChronoDuration::hours(10);
+        let t2 = t0 + ChronoDuration::hours(20);
+        let series = vec![(t1, 1.0), (t2, 2.0)];
+
+        assert_eq!(point_in_time_lookup(&series, t0), None);
+        assert_eq!(point_in_time_lookup(&series, t1), Some(1.0));
+        assert_eq!(
+            point_in_time_lookup(&series, t1 + ChronoDuration::hours(5)),
+            Some(1.0)
+        );
+        assert_eq!(point_in_time_lookup(&series, t2), Some(2.0));
+    }
 
     #[tokio::test]
     async fn ttl_cache_hits_expires_invalidates_and_respects_zero_ttl() {
@@ -2421,6 +2894,21 @@ mod tests {
         assert!(HOT_POSTS_HOURLY_SQL.contains("GROUP BY date_trunc('hour', p.timestamp, 'UTC')"));
         assert!(HOT_POSTS_HOURLY_SQL.contains("weighted_signal_sum"));
         assert!(HOT_POSTS_HOURLY_SQL.contains("signal_sq_sum"));
+        assert!(HOT_POSTS_HOURLY_SQL.contains("total_weight_sq"));
+        assert!(HOT_POSTS_HOURLY_SQL.contains("p.source_tier"));
+        assert!(SENTIMENT_BASELINE_28D_SQL.contains("STDDEV_SAMP"));
+        assert!(CALIBRATION_AGREEMENT_SQL.contains("native_sentiment"));
+    }
+
+    #[test]
+    fn computes_per_ticker_sentiment_z_score_with_sample_guard() {
+        assert_eq!(
+            compute_sentiment_z_score(0.5, Some((0.2, 0.15, 20))),
+            Some(2.0)
+        );
+        assert_eq!(compute_sentiment_z_score(0.5, Some((0.2, 0.15, 5))), None);
+        assert_eq!(compute_sentiment_z_score(0.5, Some((0.2, 0.0, 20))), None);
+        assert_eq!(compute_sentiment_z_score(0.5, None), None);
     }
 
     #[test]

@@ -72,7 +72,9 @@ pub fn percentile(sorted: &[f64], fraction: f64) -> f64 {
     }
     let clamped = fraction.clamp(0.0, 1.0);
     let max_idx = sorted.len() - 1;
-    let index = ((max_idx as f64) * clamped).floor() as usize;
+    // `(max_idx as f64) * clamped` is always finite and `>= 0.0`, where `as usize`
+    // truncates toward zero identically to `.floor() as usize`.
+    let index = ((max_idx as f64) * clamped) as usize;
     sorted[index.min(max_idx)]
 }
 
@@ -211,6 +213,158 @@ pub fn pearson_and_beta(
     (correlation, beta)
 }
 
+/// Default exponential hourly decay factor for empty sentiment buckets
+/// (`0.5^(1/6)` => 6-hour half-life toward neutral `0.0`).
+pub const SENTIMENT_HOURLY_DECAY: f64 = 0.8908987181403393;
+
+/// Carry forward bounded sentiment (`[-1, 1]`) across empty hours with exponential
+/// decay toward `0.0`, preventing 0-post hours from snapping abruptly to `0.0` and
+/// triggering phantom crossovers or divergences.
+pub fn decayed_sentiment_series(raw: &[Option<f64>], decay_factor: f64) -> Vec<f64> {
+    let decay = if decay_factor.is_finite() {
+        decay_factor.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut out = Vec::with_capacity(raw.len());
+    let mut state = 0.0;
+    for &entry in raw {
+        state = match entry {
+            Some(v) if v.is_finite() => v.clamp(-1.0, 1.0),
+            _ => (state * decay).clamp(-1.0, 1.0),
+        };
+        out.push(state);
+    }
+    out
+}
+
+/// Simple return `(curr - prev) / prev` for strictly positive finite prices.
+#[inline]
+pub fn simple_return(prev: f64, curr: f64) -> Option<f64> {
+    if !prev.is_finite() || !curr.is_finite() || prev <= 0.0 || curr <= 0.0 {
+        return None;
+    }
+    let r = (curr - prev) / prev;
+    r.is_finite().then_some(r)
+}
+
+/// Sort a slice of finite floats in ascending order using insertion sort
+/// (fast for small trailing windows like `<= 24` bars and compact for CBMC).
+#[inline]
+fn sort_finite_asc(values: &mut [f64]) {
+    for i in 1..values.len() {
+        let mut j = i;
+        while j > 0 && values[j] < values[j - 1] {
+            values.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+}
+
+/// Compute `(support, resistance)` as the 5th and 95th nearest-rank percentiles
+/// of a non-empty slice of finite positive prices.
+pub fn support_resistance_band(values: &[f64]) -> Option<(f64, f64)> {
+    if values.is_empty() || values.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sort_finite_asc(&mut sorted);
+    let sup = percentile(&sorted, 0.05);
+    let res = percentile(&sorted, 0.95);
+    Some((sup, res))
+}
+
+/// Compute strictly trailing (zero-lookahead) 5th/95th percentile support and resistance
+/// over up to `window_open_bars` regular-session hourly prices.
+///
+/// Returns `None` at index `i` until at least `min_bars` (clamped `>= 1`) finite positive
+/// regular-session prices exist in `0..=i`, never falling back to future/global prices.
+pub fn trailing_trading_support_resistance(
+    prices: &[Option<f64>],
+    is_open: &[bool],
+    window_open_bars: usize,
+    min_bars: usize,
+) -> Vec<Option<(f64, f64)>> {
+    let n = prices.len().min(is_open.len());
+    let mut out = Vec::with_capacity(n);
+    if window_open_bars == 0 {
+        out.resize(n, None);
+        return out;
+    }
+    let req = min_bars.max(1);
+    let mut open_prices: Vec<f64> = Vec::with_capacity(n);
+
+    for i in 0..n {
+        if is_open[i] {
+            if let Some(p) = prices[i].filter(|v| v.is_finite() && *v > 0.0) {
+                open_prices.push(p);
+            }
+        }
+        if open_prices.len() < req {
+            out.push(None);
+            continue;
+        }
+        let start = open_prices.len().saturating_sub(window_open_bars);
+        out.push(support_resistance_band(&open_prices[start..]));
+    }
+    out
+}
+
+/// Compute strictly trailing sample standard deviation of consecutive regular-session
+/// hourly simple returns `(p_t - p_{t-1}) / p_{t-1}` over up to `window_open_bars` returns.
+///
+/// Returns `None` until at least `min_returns.max(2)` finite returns exist in `0..=i`.
+pub fn rolling_hourly_volatility(
+    prices: &[Option<f64>],
+    is_open: &[bool],
+    window_open_bars: usize,
+    min_returns: usize,
+) -> Vec<Option<f64>> {
+    let n = prices.len().min(is_open.len());
+    let mut out = Vec::with_capacity(n);
+    if window_open_bars < 2 {
+        out.resize(n, None);
+        return out;
+    }
+    let req = min_returns.max(2);
+    let mut returns: Vec<f64> = Vec::with_capacity(n);
+    let mut prev_open_price: Option<f64> = None;
+
+    for i in 0..n {
+        if is_open[i] {
+            if let Some(p) = prices[i].filter(|v| v.is_finite() && *v > 0.0) {
+                if let Some(prev) = prev_open_price {
+                    if let Some(r) = simple_return(prev, p) {
+                        returns.push(r);
+                    }
+                }
+                prev_open_price = Some(p);
+            }
+        }
+        if returns.len() < req {
+            out.push(None);
+            continue;
+        }
+        let start = returns.len().saturating_sub(window_open_bars);
+        let slice = &returns[start..];
+        let count = slice.len() as f64;
+        let mean = slice.iter().sum::<f64>() / count;
+        if !mean.is_finite() {
+            out.push(None);
+            continue;
+        }
+        let ss = slice.iter().map(|r| (r - mean) * (r - mean)).sum::<f64>();
+        let var = ss / (count - 1.0);
+        if var.is_finite() && var >= 0.0 {
+            let sd = sqrt_nonneg(var);
+            out.push(sd.is_finite().then_some(sd));
+        } else {
+            out.push(None);
+        }
+    }
+    out
+}
+
 /// Pearson correlation with minimum 3 observations (used by API correlation sweeps).
 pub fn pearson(pairs: &[(f64, f64)]) -> Option<f64> {
     pearson_and_beta(pairs, 3).0
@@ -259,6 +413,57 @@ mod tests {
         assert!(res
             .iter()
             .all(|p| p.macd.is_none() && p.signal.is_none() && p.hist.is_none()));
+    }
+
+    #[test]
+    fn decayed_sentiment_decays_smoothly_without_zero_snap() {
+        let raw = [Some(-0.4), None, None, Some(0.6)];
+        let decayed = decayed_sentiment_series(&raw, 0.5);
+        assert_eq!(decayed.len(), 4);
+        assert!((decayed[0] - (-0.4)).abs() < 1e-12);
+        assert!((decayed[1] - (-0.2)).abs() < 1e-12);
+        assert!((decayed[2] - (-0.1)).abs() < 1e-12);
+        assert!((decayed[3] - 0.6).abs() < 1e-12);
+    }
+
+    #[test]
+    fn trailing_trading_sr_ignores_closed_hours_and_never_looks_ahead() {
+        // Two closed hours followed by three open hours and one closed hour
+        let prices = [
+            Some(50.0),
+            Some(200.0),
+            Some(100.0),
+            Some(110.0),
+            Some(105.0),
+            Some(500.0),
+        ];
+        let open = [false, false, true, true, true, false];
+        let sr = trailing_trading_support_resistance(&prices, &open, 24, 2);
+        assert_eq!(sr[0], None);
+        assert_eq!(sr[1], None);
+        assert_eq!(sr[2], None); // only 1 open bar so far
+        assert_eq!(sr[3], Some((100.0, 100.0))); // nearest-rank over [100, 110]
+        assert_eq!(sr[4], Some((100.0, 105.0))); // nearest-rank over [100, 105, 110]
+        assert_eq!(sr[5], sr[4]); // closed bar at 500.0 is ignored
+    }
+
+    #[test]
+    fn rolling_hourly_volatility_computes_open_return_stddev() {
+        // Open prices: 100 -> 102 (+2%), 102 -> 100 (-1.9608%), 100 -> 104 (+4%)
+        let prices = [
+            Some(100.0),
+            Some(999.0),
+            Some(102.0),
+            Some(100.0),
+            Some(104.0),
+        ];
+        let open = [true, false, true, true, true];
+        let vol = rolling_hourly_volatility(&prices, &open, 24, 2);
+        assert_eq!(vol[0], None);
+        assert_eq!(vol[1], None);
+        assert_eq!(vol[2], None); // only 1 return so far
+        assert!(vol[3].is_some_and(|v| v > 0.02 && v < 0.04));
+        assert!(vol[4].is_some_and(|v| v > 0.02 && v < 0.04));
     }
 
     #[test]
@@ -405,6 +610,148 @@ mod kani_proofs {
         // Any non-finite entry always returns (None, None).
         let bad = [(f64::NAN, 1.0), (2.0, 3.0), (4.0, 5.0)];
         assert_eq!(pearson_and_beta(&bad, 3), (None, None));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn verify_decayed_sentiment_series_bounded_and_finite() {
+        let raw: [Option<f64>; 4] = [
+            if kani::any() { Some(kani::any()) } else { None },
+            if kani::any() { Some(kani::any()) } else { None },
+            if kani::any() { Some(kani::any()) } else { None },
+            if kani::any() { Some(kani::any()) } else { None },
+        ];
+        let decay: f64 = kani::any();
+
+        let out = decayed_sentiment_series(&raw, decay);
+        assert_eq!(out.len(), raw.len());
+        for v in out {
+            assert!(v.is_finite());
+            assert!((-1.0..=1.0).contains(&v));
+        }
+    }
+
+    #[allow(dead_code)]
+    fn stub_support_resistance_band(values: &[f64]) -> Option<(f64, f64)> {
+        // Sound O(1) contract for slices of length <= 2 used by the zero-lookahead proof
+        // (full multi-element ordering is discharged by `verify_support_resistance_band_ordered_and_bounded`).
+        match values {
+            [a] if a.is_finite() && *a > 0.0 => Some((*a, *a)),
+            [a, b] if a.is_finite() && b.is_finite() && *a > 0.0 && *b > 0.0 => {
+                if a <= b {
+                    Some((*a, *b))
+                } else {
+                    Some((*b, *a))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn verify_support_resistance_band_ordered_and_bounded() {
+        let a = f64::from(kani::any::<f32>());
+        let b = f64::from(kani::any::<f32>());
+        let c = f64::from(kani::any::<f32>());
+        let vals = [a, b, c];
+        let res = support_resistance_band(&vals);
+        if vals.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+            assert_eq!(res, None);
+        } else {
+            let (sup, resist) = res.expect("valid positive finite slice");
+            assert!(sup.is_finite() && resist.is_finite());
+            assert!(sup > 0.0 && sup <= resist);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(support_resistance_band, stub_support_resistance_band)]
+    fn verify_trailing_trading_sr_ordered_and_zero_lookahead() {
+        let p0_u: u8 = kani::any();
+        let p1_u: u8 = kani::any();
+        let p2_u: u8 = kani::any();
+        let open: [bool; 3] = [kani::any(), kani::any(), kani::any()];
+
+        let prices = [
+            Some(f64::from(p0_u)),
+            Some(f64::from(p1_u)),
+            Some(f64::from(p2_u)),
+        ];
+
+        let sr = trailing_trading_support_resistance(&prices, &open, 2, 2);
+        assert_eq!(sr.len(), 3);
+        // Bar 0 can never have 2 open bars (zero-lookahead into future bars 1..3).
+        assert_eq!(sr[0], None);
+        // Bar 1 can emit iff both bar 0 and bar 1 are open positive prices, independent of bar 2.
+        let bar0_ok = open[0] && p0_u > 0;
+        let bar1_ok = open[1] && p1_u > 0;
+        if bar0_ok && bar1_ok {
+            let (lo, hi) = if p0_u <= p1_u {
+                (f64::from(p0_u), f64::from(p1_u))
+            } else {
+                (f64::from(p1_u), f64::from(p0_u))
+            };
+            assert_eq!(sr[1], Some((lo, hi)));
+        } else {
+            assert_eq!(sr[1], None);
+        }
+
+        if let Some((sup, res)) = sr[2] {
+            assert!(sup.is_finite() && sup > 0.0);
+            assert!(res.is_finite() && res > 0.0);
+            assert!(sup <= res);
+        }
+    }
+
+    #[allow(dead_code)]
+    fn stub_simple_return(prev: f64, curr: f64) -> Option<f64> {
+        if !prev.is_finite() || !curr.is_finite() || prev <= 0.0 || curr <= 0.0 {
+            return None;
+        }
+        if kani::any() {
+            let r: f32 = kani::any();
+            kani::assume(r.is_finite());
+            Some(f64::from(r))
+        } else {
+            None
+        }
+    }
+
+    #[kani::proof]
+    fn verify_simple_return_finite_and_domain_safe() {
+        let prev = f64::from(kani::any::<f32>());
+        let curr = f64::from(kani::any::<f32>());
+        let res = simple_return(prev, curr);
+        if !prev.is_finite() || !curr.is_finite() || prev <= 0.0 || curr <= 0.0 {
+            assert_eq!(res, None);
+        } else if let Some(r) = res {
+            assert!(r.is_finite());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(sqrt_nonneg, stub_sqrt_nonneg)]
+    #[kani::stub(simple_return, stub_simple_return)]
+    fn verify_rolling_hourly_volatility_nonneg_and_zero_lookahead() {
+        let p0: f32 = kani::any();
+        let p1: f32 = kani::any();
+        let p2: f32 = kani::any();
+        let open = [true, true, true];
+        let prices = [
+            Some(f64::from(p0)),
+            Some(f64::from(p1)),
+            Some(f64::from(p2)),
+        ];
+        let vol = rolling_hourly_volatility(&prices, &open, 2, 2);
+        assert_eq!(vol.len(), 3);
+        assert_eq!(vol[0], None);
+        assert_eq!(vol[1], None);
+        if let Some(v) = vol[2] {
+            assert!(v.is_finite() && v >= 0.0);
+        }
     }
 
     #[kani::proof]

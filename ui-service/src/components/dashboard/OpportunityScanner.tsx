@@ -38,11 +38,15 @@ export default function OpportunityScanner({ state }: DashboardDataProps) {
         };
         const theme = colorMap[opp.color] || colorMap.slate;
 
+        const nearResistance = opp.checklist.some((s: string) => s.toLowerCase().includes("resistance"));
         const checklistItems = [
-          { key: "support", text: "Price near support zone", active: opp.checklist.some((s: string) => s.toLowerCase().includes("support")) },
-          { key: "crossover", text: "Bullish sentiment crossover", active: opp.checklist.some((s: string) => s.toLowerCase().includes("crossover")) },
-          { key: "divergence", text: "Bullish sentiment divergence", active: opp.checklist.some((s: string) => s.toLowerCase().includes("divergence")) },
-          { key: "valuation", text: "Favorable relative valuation", active: opp.checklist.some((s: string) => s.toLowerCase().includes("valued")) },
+          { key: "support", text: "Price near support zone", active: opp.checklist.some((s: string) => s.toLowerCase().includes("support")), penalty: false },
+          { key: "crossover", text: "Variance-gated bullish crossover", active: opp.checklist.some((s: string) => s.toLowerCase().includes("crossover")), penalty: false },
+          { key: "divergence", text: "Bullish sentiment divergence", active: opp.checklist.some((s: string) => s.toLowerCase().includes("divergence")), penalty: false },
+          { key: "valuation", text: "Favorable relative valuation", active: opp.checklist.some((s: string) => s.toLowerCase().includes("valued")), penalty: false },
+          ...(nearResistance
+            ? [{ key: "resistance", text: "Price near resistance (-20% penalty)", active: true, penalty: true }]
+            : []),
         ];
 
         return (
@@ -74,13 +78,18 @@ export default function OpportunityScanner({ state }: DashboardDataProps) {
                 <div key={item.key} className="flex items-center gap-2.5">
                   <div className={cn(
                     "w-4 h-4 rounded-full flex items-center justify-center border text-[9px] font-bold shrink-0",
-                    item.active
-                      ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/20"
-                      : "bg-slate-950 text-slate-600 border-white/5"
+                    item.penalty
+                      ? "bg-amber-500/15 text-amber-400 border-amber-500/30"
+                      : item.active
+                        ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/20"
+                        : "bg-slate-950 text-slate-600 border-white/5"
                   )}>
-                    {item.active ? "✓" : "○"}
+                    {item.penalty ? "!" : item.active ? "✓" : "○"}
                   </div>
-                  <span className={cn("text-xs font-medium", item.active ? "text-slate-200" : "text-slate-500")}>
+                  <span className={cn(
+                    "text-xs font-medium",
+                    item.penalty ? "text-amber-300" : item.active ? "text-slate-200" : "text-slate-500"
+                  )}>
                     {item.text}
                   </span>
                 </div>

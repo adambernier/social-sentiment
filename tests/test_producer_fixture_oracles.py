@@ -121,7 +121,7 @@ def test_python_social_oracle_matches_rust_shared_expectations():
     assert output == fixture["expected"]
 
     for provider, prefix, engagement in (
-        ("finnhub", "finnhub", 15),
+        ("finnhub", "finnhub", 1),
         ("alpaca", "alpaca", 1),
     ):
         fixture = load(provider)

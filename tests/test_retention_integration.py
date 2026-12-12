@@ -49,6 +49,8 @@ def retention_database():
             "0006_analytical_constraints.sql",
             "0007_stock_metrics_constraints.sql",
             "0008_index_optimization.sql",
+            "0009_signal_history.sql",
+            "0010_nlp_ingestion_quality.sql",
         ):
             conn.execute((migrations_dir / migration_name).read_text())
 
@@ -538,26 +540,27 @@ def test_api_sql_cold_hot_tier_unions_and_hot_hourly_aggregation(retention_datab
         assert _run_retention(conn, retention_cutoff) == (8, 8)
         assert conn.execute("SELECT COUNT(*) FROM posts").fetchone() == (0,)
 
-        # Insert 2 hot-tier posts in the same UTC hour (one with explicit scores,
-        # one falling back to sentiment label when scores lacks probabilities).
+        # Insert 2 hot-tier posts in the same UTC hour (one social post with
+        # explicit scores, one news item with a tier-2 publisher falling back
+        # to sentiment label when scores lacks probabilities).
         conn.execute(
             """
             INSERT INTO posts (
                 id, symbol, platform, text, timestamp, sentiment, scores,
-                topic_id, topic_label, engagement
+                topic_id, topic_label, engagement, source_tier
             )
             VALUES
                 (
                     'hot-1', 'NVDA', 'bluesky', 'Hot positive',
                     %s, 'positive',
                     '{"positive": 0.9, "neutral": 0.05, "negative": 0.05}'::jsonb,
-                    0, 'Earnings & Guidance', 9
+                    0, 'Earnings & Guidance', 9, NULL
                 ),
                 (
                     'hot-2', 'NVDA', 'finnhub', 'Hot negative fallback',
                     %s, 'negative',
                     '{}'::jsonb,
-                    -2, NULL, 3
+                    -2, NULL, 3, 2
                 )
             """,
             [hot_hour + timedelta(minutes=5), hot_hour + timedelta(minutes=20)],
@@ -612,15 +615,17 @@ def test_api_sql_cold_hot_tier_unions_and_hot_hourly_aggregation(retention_datab
             neu_cnt,
             neg_cnt,
             total_w,
+            total_w_sq,
             weighted_sig,
             sig_sum,
             sig_sq_sum,
         ) = hot_rows[0]
         assert b_hour == hot_hour
         assert (pos_cnt, neu_cnt, neg_cnt) == (1, 0, 1)
-        w1, s1 = math.log1p(9), 0.9 - 0.05
-        w2, s2 = math.log1p(3), -1.0
+        w1, s1 = min(math.log1p(9), math.log(501.0)), 0.9 - 0.05
+        w2, s2 = 1.8, -1.0
         assert total_w == pytest.approx(w1 + w2)
+        assert total_w_sq == pytest.approx(w1 * w1 + w2 * w2)
         assert weighted_sig == pytest.approx(w1 * s1 + w2 * s2)
         assert sig_sum == pytest.approx(s1 + s2)
         assert sig_sq_sum == pytest.approx(s1 * s1 + s2 * s2)
@@ -672,15 +677,48 @@ def test_storage_bulk_unnest_insert_handles_duplicates_and_null_topics(
         "p19": ["a" * 64] * 3,
         "p20": ["fintwitbert-onnx-v1"] * 3,
         "p21": ["b" * 64] * 3,
+        "p22": ["author-hash-1", "author-hash-1", None],
+        "p23": [None, None, "Reuters"],
+        "p24": [None, None, 1],
+        "p25": [None, None, "url-hash-2"],
+        "p26": [123456789, 123456789, 987654321],
+        "p27": ["positive", "positive", None],
     }
 
     with _connect_to_retention_database(retention_database) as conn:
         cur = conn.execute(bulk_sql, params)
         assert cur.rowcount == 2
         rows = conn.execute(
-            "SELECT id, topic_label FROM posts ORDER BY id"
+            """
+            SELECT id, topic_label, author_hash, source_publisher,
+                   source_tier, canonical_url_hash, content_simhash,
+                   native_sentiment
+            FROM posts
+            ORDER BY id
+            """
         ).fetchall()
-        assert rows == [("bulk-1", "Earnings & Guidance"), ("bulk-2", None)]
+        assert rows == [
+            (
+                "bulk-1",
+                "Earnings & Guidance",
+                "author-hash-1",
+                None,
+                None,
+                None,
+                123456789,
+                "positive",
+            ),
+            (
+                "bulk-2",
+                None,
+                None,
+                "Reuters",
+                1,
+                "url-hash-2",
+                987654321,
+                None,
+            ),
+        ]
 
         # Migration 0008 drops redundant prefix indexes and adds platform+timestamp.
         index_names = {

@@ -14,7 +14,9 @@ pub const INSERT_POSTS_BULK_SQL: &str = r#"
         topic_id, topic_label, engagement, ingested_at, cleaned_at,
         topic_scored_at, sentiment_scored_at, engagement_observed_at,
         source_schema_version, pipeline_git_commit, topic_model_version,
-        topic_model_hash, sentiment_model_version, sentiment_model_hash
+        topic_model_hash, sentiment_model_version, sentiment_model_hash,
+        author_hash, source_publisher, source_tier, canonical_url_hash,
+        content_simhash, native_sentiment
     )
     SELECT *
     FROM UNNEST(
@@ -22,7 +24,9 @@ pub const INSERT_POSTS_BULK_SQL: &str = r#"
         $6::TEXT[], $7::JSONB[], $8::INTEGER[], $9::TEXT[], $10::INTEGER[],
         $11::TIMESTAMPTZ[], $12::TIMESTAMPTZ[], $13::TIMESTAMPTZ[],
         $14::TIMESTAMPTZ[], $15::TIMESTAMPTZ[], $16::INTEGER[], $17::TEXT[],
-        $18::TEXT[], $19::TEXT[], $20::TEXT[], $21::TEXT[]
+        $18::TEXT[], $19::TEXT[], $20::TEXT[], $21::TEXT[],
+        $22::TEXT[], $23::TEXT[], $24::SMALLINT[], $25::TEXT[],
+        $26::BIGINT[], $27::TEXT[]
     )
     ON CONFLICT (platform, id, symbol) DO NOTHING
 "#;
@@ -59,7 +63,15 @@ pub const ROLLUP_AND_PRUNE_POSTS_SQL: &str = r#"
             probabilities.negative_probability,
             probabilities.positive_probability
                 - probabilities.negative_probability AS signal,
-            LN(GREATEST(p.engagement, 0) + 1.0) AS weight
+            CASE
+                WHEN p.platform IN ('finnhub', 'alpaca') THEN
+                    CASE p.source_tier
+                        WHEN 1 THEN 3.0
+                        WHEN 2 THEN 1.8
+                        ELSE 1.0
+                    END
+                ELSE LEAST(LN(GREATEST(p.engagement, 0) + 1.0), LN(501.0))
+            END AS weight
         FROM posts AS p
         CROSS JOIN LATERAL (
             SELECT
@@ -186,6 +198,7 @@ pub const ROLLUP_AND_PRUNE_POSTS_SQL: &str = r#"
             SUM(signal * signal) AS signal_sq_sum,
             SUM(GREATEST(engagement, 0)) AS engagement_sum,
             SUM(weight) AS weight_sum,
+            SUM(weight * weight) AS weight_sq_sum,
             SUM(weight) FILTER (WHERE sentiment = 'positive')
                 AS positive_weight_sum,
             SUM(weight) FILTER (WHERE sentiment = 'neutral')
@@ -293,7 +306,7 @@ pub const ROLLUP_AND_PRUNE_POSTS_SQL: &str = r#"
             weighted_signal_sq_sum, first_event_at, last_event_at,
             first_ingested_at, last_ingested_at, first_scored_at,
             last_scored_at, input_watermark, computed_at, finalized_at,
-            topic_label
+            topic_label, weight_sq_sum
         )
         SELECT
             a.bucket_hour, a.symbol, a.platform, a.topic_id,
@@ -310,7 +323,8 @@ pub const ROLLUP_AND_PRUNE_POSTS_SQL: &str = r#"
             a.weighted_signal_sum, a.weighted_signal_sq_sum,
             a.first_event_at, a.last_event_at, a.first_ingested_at,
             a.last_ingested_at, a.first_scored_at, a.last_scored_at,
-            a.input_watermark, m.as_of, m.as_of, a.topic_label
+            a.input_watermark, m.as_of, m.as_of, a.topic_label,
+            COALESCE(a.weight_sq_sum, 0)
         FROM aggregated_posts AS a
         CROSS JOIN maintenance_run AS m
         ORDER BY
@@ -357,6 +371,8 @@ pub const ROLLUP_AND_PRUNE_POSTS_SQL: &str = r#"
                 + EXCLUDED.engagement_sum,
             weight_sum = hourly_sentiment_facts.weight_sum
                 + EXCLUDED.weight_sum,
+            weight_sq_sum = hourly_sentiment_facts.weight_sq_sum
+                + EXCLUDED.weight_sq_sum,
             positive_weight_sum = hourly_sentiment_facts.positive_weight_sum
                 + EXCLUDED.positive_weight_sum,
             neutral_weight_sum = hourly_sentiment_facts.neutral_weight_sum
@@ -640,6 +656,12 @@ impl DatabaseService {
         let mut topic_model_hashes = Vec::with_capacity(len);
         let mut sentiment_model_versions = Vec::with_capacity(len);
         let mut sentiment_model_hashes = Vec::with_capacity(len);
+        let mut author_hashes: Vec<Option<&str>> = Vec::with_capacity(len);
+        let mut source_publishers: Vec<Option<String>> = Vec::with_capacity(len);
+        let mut source_tiers: Vec<Option<i16>> = Vec::with_capacity(len);
+        let mut canonical_url_hashes: Vec<Option<&str>> = Vec::with_capacity(len);
+        let mut content_simhashes: Vec<Option<i64>> = Vec::with_capacity(len);
+        let mut native_sentiments: Vec<Option<&str>> = Vec::with_capacity(len);
 
         for post in posts {
             ids.push(post.clean.id.as_str());
@@ -668,6 +690,17 @@ impl DatabaseService {
             topic_model_hashes.push(post.clean.topic_model_hash.as_str());
             sentiment_model_versions.push(post.sentiment_model_version.as_str());
             sentiment_model_hashes.push(post.sentiment_model_hash.as_str());
+            author_hashes.push(post.clean.author_hash.as_deref());
+            source_publishers.push(
+                post.clean
+                    .source_publisher
+                    .as_ref()
+                    .map(|s| s.replace('\x00', "")),
+            );
+            source_tiers.push(post.clean.source_tier);
+            canonical_url_hashes.push(post.clean.canonical_url_hash.as_deref());
+            content_simhashes.push(post.clean.content_simhash);
+            native_sentiments.push(post.clean.native_sentiment.as_deref());
         }
 
         let mut tx = self.pool.begin().await?;
@@ -693,6 +726,12 @@ impl DatabaseService {
             .bind(&topic_model_hashes)
             .bind(&sentiment_model_versions)
             .bind(&sentiment_model_hashes)
+            .bind(&author_hashes)
+            .bind(&source_publishers)
+            .bind(&source_tiers)
+            .bind(&canonical_url_hashes)
+            .bind(&content_simhashes)
+            .bind(&native_sentiments)
             .execute(&mut *tx)
             .await?;
 
