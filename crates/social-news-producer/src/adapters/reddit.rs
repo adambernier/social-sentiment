@@ -1,6 +1,7 @@
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::Value;
 use social_sentiment_core::{
+    cleaner::{distinct_cashtag_count, hash_author},
     producer::{AdapterOutcome, ProviderStatus},
     symbols::SymbolConfig,
 };
@@ -72,15 +73,29 @@ pub fn parse(
             .and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()))
             .and_then(|score| i32::try_from(score).ok())
             .unwrap_or(1);
+        let author_hash = comment
+            .get("author")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|a| !a.is_empty() && !matches!(*a, "[deleted]" | "[removed]"))
+            .and_then(|a| hash_author("reddit", a));
         let text = body.trim().chars().take(2_000).collect::<String>();
         let posts = if text.is_empty() {
             Vec::new()
         } else {
-            matchers
+            let matched: Vec<&SymbolConfig> = matchers
                 .iter()
                 .filter(|(_, matcher)| matcher.matches(body))
-                .map(|(symbol, _)| {
-                    raw_post(
+                .map(|(symbol, _)| *symbol)
+                .collect();
+            let matched_count = matched
+                .len()
+                .max(distinct_cashtag_count(&text))
+                .clamp(1, 255) as u8;
+            matched
+                .into_iter()
+                .map(|symbol| {
+                    let mut rp = raw_post(
                         format!("rd_{id}"),
                         &symbol.symbol,
                         "reddit",
@@ -88,7 +103,10 @@ pub fn parse(
                         timestamp,
                         engagement,
                         now,
-                    )
+                    );
+                    rp.author_hash = author_hash.clone();
+                    rp.matched_symbol_count = matched_count;
+                    rp
                 })
                 .collect()
         };

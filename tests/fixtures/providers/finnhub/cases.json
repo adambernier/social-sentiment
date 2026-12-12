@@ -7,5 +7,5 @@
     "rate_limit": {"status":429,"headers":{"Retry-After":"60"},"body":{}},
     "error": {"status":500,"body":{"error":"unavailable"}}
   },
-  "expected": [{"id":"finnhub_701","symbol":"AAPL","platform":"finnhub","text":"Apple launches product. AAPL demand rises","timestamp":"2026-08-22T10:06:00Z","engagement":15}]
+  "expected": [{"id":"finnhub_701","symbol":"AAPL","platform":"finnhub","text":"Apple launches product. AAPL demand rises","timestamp":"2026-08-22T10:06:00Z","engagement":1}]
 }

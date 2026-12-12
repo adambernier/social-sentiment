@@ -24,6 +24,7 @@ pub struct SentimentFactBucket {
     pub signal_sq_sum: f64,
     pub engagement_sum: u64,
     pub weight_sum: f64,
+    pub weight_sq_sum: f64,
     pub positive_weight_sum: f64,
     pub neutral_weight_sum: f64,
     pub negative_weight_sum: f64,
@@ -66,7 +67,9 @@ impl SentimentFactBucket {
         let signal_sq = signal * signal;
         let weighted_signal = weight * signal;
         let weighted_signal_sq = weight * signal_sq;
-        if !weighted_signal.is_finite() || !weighted_signal_sq.is_finite() {
+        let weight_sq = weight * weight;
+        if !weighted_signal.is_finite() || !weighted_signal_sq.is_finite() || !weight_sq.is_finite()
+        {
             return None;
         }
 
@@ -97,6 +100,7 @@ impl SentimentFactBucket {
             signal_sq_sum: signal_sq,
             engagement_sum: clamped_engagement,
             weight_sum: weight,
+            weight_sq_sum: weight_sq,
             positive_weight_sum,
             neutral_weight_sum,
             negative_weight_sum,
@@ -134,6 +138,7 @@ impl SentimentFactBucket {
             signal_sq_sum: self.signal_sq_sum + other.signal_sq_sum,
             engagement_sum: self.engagement_sum + other.engagement_sum,
             weight_sum: self.weight_sum + other.weight_sum,
+            weight_sq_sum: self.weight_sq_sum + other.weight_sq_sum,
             positive_weight_sum: self.positive_weight_sum + other.positive_weight_sum,
             neutral_weight_sum: self.neutral_weight_sum + other.neutral_weight_sum,
             negative_weight_sum: self.negative_weight_sum + other.negative_weight_sum,
@@ -208,6 +213,8 @@ impl SentimentFactBucket {
         let nw = self.neutral_weight_sum;
         let gw = self.negative_weight_sum;
         w.is_finite()
+            && self.weight_sq_sum.is_finite()
+            && self.weight_sq_sum >= 0.0
             && pw.is_finite()
             && nw.is_finite()
             && gw.is_finite()

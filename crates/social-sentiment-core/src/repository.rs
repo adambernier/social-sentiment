@@ -122,7 +122,8 @@ impl Repository {
     }
 
     pub async fn upsert_metrics(&self, metrics: &StockMetrics) -> Result<(), sqlx::Error> {
-        sqlx::query(
+        let mut tx = self.pool.begin().await?;
+        let observed_at: DateTime<Utc> = sqlx::query_scalar(
             r#"
             INSERT INTO stock_metrics (
                 symbol, pe_ratio, beta, avg_return_1y, inflation_adj_return_1y,
@@ -138,6 +139,7 @@ impl Repository {
                 beta_relative_sector = EXCLUDED.beta_relative_sector,
                 return_relative_sector = EXCLUDED.return_relative_sector,
                 updated_at = NOW()
+            RETURNING updated_at
             "#,
         )
         .bind(&metrics.symbol)
@@ -148,8 +150,40 @@ impl Repository {
         .bind(metrics.pe_relative_sector)
         .bind(metrics.beta_relative_sector)
         .bind(metrics.return_relative_sector)
-        .execute(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO stock_metrics_history (
+                symbol, observed_at, pe_ratio, beta, avg_return_1y,
+                inflation_adj_return_1y, pe_relative_sector,
+                beta_relative_sector, return_relative_sector
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT (symbol, observed_at) DO UPDATE SET
+                pe_ratio = EXCLUDED.pe_ratio,
+                beta = EXCLUDED.beta,
+                avg_return_1y = EXCLUDED.avg_return_1y,
+                inflation_adj_return_1y = EXCLUDED.inflation_adj_return_1y,
+                pe_relative_sector = EXCLUDED.pe_relative_sector,
+                beta_relative_sector = EXCLUDED.beta_relative_sector,
+                return_relative_sector = EXCLUDED.return_relative_sector
+            "#,
+        )
+        .bind(&metrics.symbol)
+        .bind(observed_at)
+        .bind(metrics.pe_ratio)
+        .bind(metrics.beta)
+        .bind(metrics.avg_return_1y)
+        .bind(metrics.inflation_adj_return_1y)
+        .bind(metrics.pe_relative_sector)
+        .bind(metrics.beta_relative_sector)
+        .bind(metrics.return_relative_sector)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
         Ok(())
     }
 

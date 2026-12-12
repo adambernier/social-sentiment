@@ -9,7 +9,7 @@ use lapin::{
     types::{AMQPValue, FieldTable},
     BasicProperties, Channel, Connection, ConnectionProperties,
 };
-use service_sentiment::sentiment_model::SentimentModel;
+use service_sentiment::sentiment_model::{blend_sentiment_predictions, SentimentModel};
 use social_sentiment_core::{
     config::Config,
     messaging::{
@@ -27,6 +27,22 @@ use tracing::{info, warn};
 
 const BATCH_SIZE: usize = 32;
 const BATCH_TIMEOUT: Duration = Duration::from_secs(1);
+const NEWS_HEADLINE_WEIGHT: f64 = 0.7;
+
+struct SentimentModels {
+    social: Arc<SentimentModel>,
+    news: Option<Arc<SentimentModel>>,
+}
+
+impl SentimentModels {
+    fn model_for(&self, platform: &str) -> &Arc<SentimentModel> {
+        if matches!(platform, "finnhub" | "alpaca") {
+            self.news.as_ref().unwrap_or(&self.social)
+        } else {
+            &self.social
+        }
+    }
+}
 
 fn get_attempt_header(delivery: &lapin::message::Delivery) -> i32 {
     delivery
@@ -128,24 +144,113 @@ fn delivery_headers(delivery: &lapin::message::Delivery) -> FieldTable {
         .unwrap_or_default()
 }
 
+#[derive(Clone)]
+struct ScoredItem {
+    sentiment: String,
+    scores: std::collections::HashMap<String, f64>,
+    model_version: String,
+    model_hash: String,
+}
+
+async fn score_group(model: Arc<SentimentModel>, posts: &[CleanPost]) -> Result<Vec<ScoredItem>> {
+    // Build a single flat inference list: each item has 1 primary scoring text, plus
+    // an optional headline for news items where headline is distinct from full text.
+    let mut texts: Vec<String> = Vec::with_capacity(posts.len() * 2);
+    let mut spans: Vec<(usize, Option<usize>)> = Vec::with_capacity(posts.len());
+
+    for post in posts {
+        let body = post
+            .scoring_text
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(post.text.as_str());
+        let body_idx = texts.len();
+        texts.push(body.to_owned());
+
+        let is_news = matches!(post.platform.as_str(), "finnhub" | "alpaca");
+        let head_idx = if is_news {
+            post.headline
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| h.len() >= 3 && *h != body.trim())
+                .map(|h| {
+                    let idx = texts.len();
+                    texts.push(h.to_owned());
+                    idx
+                })
+        } else {
+            None
+        };
+        spans.push((body_idx, head_idx));
+    }
+
+    let version = model.version.clone();
+    let hash = model.model_hash.clone();
+    let raw_results = tokio::task::spawn_blocking(move || model.predict_batch(&texts)).await??;
+
+    let mut out = Vec::with_capacity(posts.len());
+    for (body_idx, head_idx) in spans {
+        let (sentiment, scores) = if let Some(h_idx) = head_idx {
+            blend_sentiment_predictions(
+                &raw_results[h_idx].1,
+                &raw_results[body_idx].1,
+                NEWS_HEADLINE_WEIGHT,
+            )
+        } else {
+            raw_results[body_idx].clone()
+        };
+        out.push(ScoredItem {
+            sentiment,
+            scores,
+            model_version: version.clone(),
+            model_hash: hash.clone(),
+        });
+    }
+    Ok(out)
+}
+
 async fn process_batch(
     posts: Vec<CleanPost>,
     deliveries: Vec<(lapin::message::Delivery, Vec<u8>)>,
-    model: Arc<SentimentModel>,
+    models: Arc<SentimentModels>,
     channel: &Channel,
     input_queue: &str,
     output_queue: &str,
 ) -> Result<()> {
-    let texts: Vec<String> = posts.iter().map(|post| post.text.clone()).collect();
-    let inference_model = Arc::clone(&model);
-    let results =
-        match tokio::task::spawn_blocking(move || inference_model.predict_batch(&texts)).await {
-            Ok(Ok(results)) if results.len() == posts.len() => results,
-            Ok(Ok(results)) => {
+    // Partition batch indices by target model (social FinTwitBERT vs news FinBERT)
+    let mut social_indices = Vec::new();
+    let mut news_indices = Vec::new();
+    for (idx, post) in posts.iter().enumerate() {
+        if models.news.is_some() && matches!(post.platform.as_str(), "finnhub" | "alpaca") {
+            news_indices.push(idx);
+        } else {
+            social_indices.push(idx);
+        }
+    }
+
+    let mut combined: Vec<Option<ScoredItem>> = vec![None; posts.len()];
+
+    let groups: Vec<(Vec<usize>, Arc<SentimentModel>)> = [
+        (social_indices, Arc::clone(&models.social)),
+        (news_indices, Arc::clone(models.model_for("finnhub"))),
+    ]
+    .into_iter()
+    .filter(|(indices, _)| !indices.is_empty())
+    .collect();
+
+    for (indices, model) in groups {
+        let group_posts: Vec<CleanPost> = indices.iter().map(|&i| posts[i].clone()).collect();
+        match score_group(model, &group_posts).await {
+            Ok(scored) if scored.len() == indices.len() => {
+                for (orig_idx, result) in indices.into_iter().zip(scored) {
+                    combined[orig_idx] = Some(result);
+                }
+            }
+            Ok(scored) => {
                 let error_message = format!(
                     "model returned {} results for {} posts",
-                    results.len(),
-                    posts.len()
+                    scored.len(),
+                    indices.len()
                 );
                 for (delivery, payload) in deliveries {
                     retry_or_dead_letter(
@@ -160,21 +265,8 @@ async fn process_batch(
                 }
                 return Ok(());
             }
-            Ok(Err(err)) => {
-                for (delivery, payload) in deliveries {
-                    retry_or_dead_letter(
-                        channel,
-                        input_queue,
-                        &payload,
-                        &delivery,
-                        get_attempt_header(&delivery),
-                        &err.to_string(),
-                    )
-                    .await?;
-                }
-                return Ok(());
-            }
             Err(err) => {
+                let error_message = err.to_string();
                 for (delivery, payload) in deliveries {
                     retry_or_dead_letter(
                         channel,
@@ -182,24 +274,60 @@ async fn process_batch(
                         &payload,
                         &delivery,
                         get_attempt_header(&delivery),
-                        &err.to_string(),
+                        &error_message,
                     )
                     .await?;
                 }
                 return Ok(());
             }
+        }
+    }
+
+    for ((clean_post, (delivery, input_payload)), result_opt) in
+        posts.into_iter().zip(deliveries).zip(combined)
+    {
+        let Some(ScoredItem {
+            sentiment,
+            scores,
+            model_version,
+            model_hash,
+        }) = result_opt
+        else {
+            retry_or_dead_letter(
+                channel,
+                input_queue,
+                &input_payload,
+                &delivery,
+                get_attempt_header(&delivery),
+                "missing sentiment prediction for batch item",
+            )
+            .await?;
+            continue;
         };
 
-    for ((clean_post, (delivery, input_payload)), (sentiment, scores)) in
-        posts.into_iter().zip(deliveries).zip(results)
-    {
+        if let Some(native) = clean_post.native_sentiment.as_deref() {
+            if sentiment != "neutral" {
+                let outcome = if sentiment == native {
+                    "agree"
+                } else {
+                    "disagree"
+                };
+                metrics::counter!(
+                    "sentiment_native_agreement_total",
+                    "platform" => clean_post.platform.clone(),
+                    "outcome" => outcome
+                )
+                .increment(1);
+            }
+        }
+
         let scored_post = ScoredPost {
             clean: clean_post,
             sentiment,
             scores,
             sentiment_scored_at: Utc::now(),
-            sentiment_model_version: model.version.clone(),
-            sentiment_model_hash: model.model_hash.clone(),
+            sentiment_model_version: model_version,
+            sentiment_model_hash: model_hash,
         };
         if let Err(validation_error) = scored_post.validate() {
             dead_letter_message(
@@ -239,7 +367,7 @@ async fn process_batch(
     Ok(())
 }
 
-async fn run_consumer_session(config: &Config, model: Arc<SentimentModel>) -> Result<()> {
+async fn run_consumer_session(config: &Config, models: Arc<SentimentModels>) -> Result<()> {
     info!(
         host = %config.rabbit_host,
         port = config.rabbit_port,
@@ -320,7 +448,7 @@ async fn run_consumer_session(config: &Config, model: Arc<SentimentModel>) -> Re
             process_batch(
                 std::mem::take(&mut posts),
                 std::mem::take(&mut deliveries),
-                Arc::clone(&model),
+                Arc::clone(&models),
                 &channel,
                 input_queue,
                 output_queue,
@@ -338,12 +466,49 @@ async fn main() -> Result<()> {
     let config = Config::from_env();
     let model_dir =
         std::env::var("MODEL_DIR").unwrap_or_else(|_| "sentiment-service/model_quant".to_string());
-    let model = Arc::new(SentimentModel::new(&model_dir)?);
-    info!(model_hash = %model.model_hash, "sentiment model loaded");
+    let social_model = Arc::new(SentimentModel::new(&model_dir)?);
+    info!(
+        version = %social_model.version,
+        model_hash = %social_model.model_hash,
+        "social sentiment model loaded"
+    );
+
+    let news_model_dir = std::env::var("NEWS_SENTIMENT_MODEL_DIR")
+        .unwrap_or_else(|_| "sentiment-service/news_model_quant".to_string());
+    let news_model = if std::path::Path::new(&news_model_dir)
+        .join("model_quant.onnx")
+        .exists()
+    {
+        let news_version = std::env::var("NEWS_SENTIMENT_MODEL_VERSION")
+            .unwrap_or_else(|_| "finbert-news-onnx-v1".to_string());
+        match SentimentModel::new_with_version(&news_model_dir, news_version) {
+            Ok(loaded) => {
+                info!(
+                    version = %loaded.version,
+                    model_hash = %loaded.model_hash,
+                    dir = %news_model_dir,
+                    "dedicated news sentiment model loaded"
+                );
+                Some(Arc::new(loaded))
+            }
+            Err(err) => {
+                warn!(%err, dir = %news_model_dir, "failed to load news sentiment model; falling back to primary model");
+                None
+            }
+        }
+    } else {
+        info!(dir = %news_model_dir, "no separate news sentiment model found; using primary model for news");
+        None
+    };
+
+    let models = Arc::new(SentimentModels {
+        social: social_model,
+        news: news_model,
+    });
 
     loop {
         tokio::select! {
-            result = run_consumer_session(&config, Arc::clone(&model)) => {
+            result = run_consumer_session(&config, Arc::clone(&models)) => {
                 warn!(error = ?result.err(), "consumer session ended; reconnecting");
             }
             () = shutdown_signal() => {

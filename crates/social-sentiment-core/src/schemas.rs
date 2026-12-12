@@ -18,6 +18,10 @@ fn default_model_meta() -> String {
     "legacy".to_string()
 }
 
+fn default_matched_symbol_count() -> u8 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RawPost {
     pub id: String,
@@ -35,6 +39,18 @@ pub struct RawPost {
     pub source_schema_version: i32,
     #[serde(default = "default_git_commit")]
     pub pipeline_git_commit: String,
+    #[serde(default)]
+    pub author_hash: Option<String>,
+    #[serde(default)]
+    pub source_publisher: Option<String>,
+    #[serde(default)]
+    pub canonical_url_hash: Option<String>,
+    #[serde(default)]
+    pub native_sentiment: Option<String>,
+    #[serde(default)]
+    pub headline: Option<String>,
+    #[serde(default = "default_matched_symbol_count")]
+    pub matched_symbol_count: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -64,6 +80,24 @@ pub struct CleanPost {
     pub topic_model_version: String,
     #[serde(default = "default_model_meta")]
     pub topic_model_hash: String,
+    #[serde(default)]
+    pub author_hash: Option<String>,
+    #[serde(default)]
+    pub source_publisher: Option<String>,
+    #[serde(default)]
+    pub source_tier: Option<i16>,
+    #[serde(default)]
+    pub canonical_url_hash: Option<String>,
+    #[serde(default)]
+    pub content_simhash: Option<i64>,
+    #[serde(default)]
+    pub native_sentiment: Option<String>,
+    #[serde(default)]
+    pub headline: Option<String>,
+    #[serde(default)]
+    pub scoring_text: Option<String>,
+    #[serde(default = "default_matched_symbol_count")]
+    pub matched_symbol_count: u8,
 }
 
 impl CleanPost {
@@ -93,6 +127,15 @@ impl CleanPost {
             topic_scored_at: now,
             topic_model_version,
             topic_model_hash,
+            author_hash: raw.author_hash,
+            source_publisher: raw.source_publisher,
+            source_tier: None,
+            canonical_url_hash: raw.canonical_url_hash,
+            content_simhash: None,
+            native_sentiment: raw.native_sentiment,
+            headline: raw.headline,
+            scoring_text: None,
+            matched_symbol_count: raw.matched_symbol_count,
         }
     }
 }
@@ -210,6 +253,15 @@ mod tests {
             topic_scored_at: Utc::now(),
             topic_model_version: "v1".into(),
             topic_model_hash: "abc".into(),
+            author_hash: None,
+            source_publisher: None,
+            source_tier: None,
+            canonical_url_hash: None,
+            content_simhash: None,
+            native_sentiment: None,
+            headline: None,
+            scoring_text: None,
+            matched_symbol_count: 1,
         };
 
         let mut scored = ScoredPost {
@@ -250,6 +302,15 @@ mod tests {
             topic_scored_at: Utc::now(),
             topic_model_version: "v1".into(),
             topic_model_hash: "abc".into(),
+            author_hash: None,
+            source_publisher: None,
+            source_tier: None,
+            canonical_url_hash: None,
+            content_simhash: None,
+            native_sentiment: None,
+            headline: None,
+            scoring_text: None,
+            matched_symbol_count: 1,
         };
 
         let scored = ScoredPost {

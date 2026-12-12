@@ -17,6 +17,8 @@ def test_global_context_migration_is_registered_after_baseline():
         "0006_analytical_constraints",
         "0007_stock_metrics_constraints",
         "0008_index_optimization",
+        "0009_signal_history",
+        "0010_nlp_ingestion_quality",
     ]
 
 

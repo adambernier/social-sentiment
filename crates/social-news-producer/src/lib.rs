@@ -37,6 +37,12 @@ pub fn raw_post(
         source_schema_version: 1,
         pipeline_git_commit: std::env::var("PIPELINE_GIT_COMMIT")
             .unwrap_or_else(|_| "unknown".to_owned()),
+        author_hash: None,
+        source_publisher: None,
+        canonical_url_hash: None,
+        native_sentiment: None,
+        headline: None,
+        matched_symbol_count: 1,
     }
 }
 

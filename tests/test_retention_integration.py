@@ -49,6 +49,8 @@ def retention_database():
             "0006_analytical_constraints.sql",
             "0007_stock_metrics_constraints.sql",
             "0008_index_optimization.sql",
+            "0009_signal_history.sql",
+            "0010_nlp_ingestion_quality.sql",
         ):
             conn.execute((migrations_dir / migration_name).read_text())
 

@@ -184,6 +184,9 @@ const CorrelationTooltip = ({
                 {data.sentimentBoundMethod === "empirical_bernstein"
                   ? "Empirical Bernstein"
                   : "Hoeffding"}
+                {typeof data.effectiveSampleSize === "number"
+                  ? ` · Neff ${data.effectiveSampleSize.toFixed(1)}`
+                  : ""}
               </span>
               <span className="text-white font-semibold">
                 [{data.sentimentCiLow > 0 ? "+" : ""}
@@ -192,12 +195,21 @@ const CorrelationTooltip = ({
                 {Math.round(data.sentimentCiHigh * 100)}%]
               </span>
             </div>
+            {typeof data.sentimentZScore === "number" && (
+              <div className="mt-1 flex items-center justify-between gap-4 text-[10px] text-slate-400 tabular-nums">
+                <span>vs. 28d Ticker Baseline</span>
+                <span className="text-slate-200 font-semibold">
+                  {data.sentimentZScore >= 0 ? "+" : ""}
+                  {data.sentimentZScore.toFixed(2)}σ
+                </span>
+              </div>
+            )}
           </div>
         )}
       {data.buySignal && (
         <div className="mt-3 pt-3 border-t border-white/5">
           <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
-            Algorithmic Signal
+            Algorithmic Signal (Triple-Barrier)
           </div>
           <div
             className={cn(
@@ -221,12 +233,25 @@ const CorrelationTooltip = ({
                   ? "▼"
                   : "⋯"}
             </span>
-            {data.signalQuality === "good"
-              ? "Profitable (Price Rose)"
-              : data.signalQuality === "bad"
-                ? "False Signal (Price Dropped)"
-                : "Pending (Awaiting Data)"}
+            <span>
+              {data.signalQuality === "good"
+                ? "Target Hit"
+                : data.signalQuality === "bad"
+                  ? "Stopped / Expired"
+                  : "Pending (In Window)"}
+              {typeof data.signalReturnPct === "number"
+                ? ` (${data.signalReturnPct >= 0 ? "+" : ""}${data.signalReturnPct.toFixed(2)}%)`
+                : ""}
+            </span>
           </div>
+          {typeof data.signalBarrierPct === "number" && (
+            <div className="mt-1 flex items-center justify-between text-[10px] text-slate-400 tabular-nums">
+              <span>Vol Barrier</span>
+              <span>
+                ±{data.signalBarrierPct.toFixed(2)}% · {data.signalHorizonBars ?? 6}h open
+              </span>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -388,14 +413,14 @@ export default function CorrelationChart({ state, setters }: DashboardDataProps)
           <div className="flex items-center gap-1"><div className="w-3 h-0.5 bg-[#fbbf24]"></div> {symbol} Price</div>
           <div className="flex items-center gap-1"><div className="w-3 border-t-2 border-dashed border-[#8b5cf6]"></div> NQ Futures</div>
           <div className="hidden sm:block h-4 w-px bg-slate-700 mx-1"></div>
-          <div className="flex items-center gap-1" title="Buy signal that paid off — price rose within 2h">
+          <div className="flex items-center gap-1" title="Buy signal hit — reached volatility-scaled profit barrier before stop-out within 6 trading hours">
             <svg width="13" height="13" viewBox="0 0 13 13" className="shrink-0">
               <circle cx="6.5" cy="6.5" r="5.6" fill="#0f172a" stroke="#38bdf8" strokeWidth="1.2" />
               <path d="M6.5 3.2 L4 9 L9 9 Z" fill="#38bdf8" stroke="#38bdf8" strokeWidth="0.4" strokeLinejoin="round" />
             </svg>
             Signal hit
           </div>
-          <div className="flex items-center gap-1" title="Buy signal that failed — price dropped within 2h">
+          <div className="flex items-center gap-1" title="Buy signal missed — stopped out or expired without hitting volatility-scaled barrier within 6 trading hours">
             <svg width="13" height="13" viewBox="0 0 13 13" className="shrink-0">
               <circle cx="6.5" cy="6.5" r="5.6" fill="#0f172a" stroke="#fb923c" strokeWidth="1.2" />
               <path d="M6.5 9.8 L4 4 L9 4 Z" fill="#fb923c" stroke="#fb923c" strokeWidth="0.4" strokeLinejoin="round" />

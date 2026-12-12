@@ -66,6 +66,14 @@ MIGRATIONS = (
         "0008_index_optimization",
         Path(__file__).parent / "0008_index_optimization.sql",
     ),
+    Migration(
+        "0009_signal_history",
+        Path(__file__).parent / "0009_signal_history.sql",
+    ),
+    Migration(
+        "0010_nlp_ingestion_quality",
+        Path(__file__).parent / "0010_nlp_ingestion_quality.sql",
+    ),
 )
 
 

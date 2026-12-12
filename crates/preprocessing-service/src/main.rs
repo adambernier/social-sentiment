@@ -9,9 +9,11 @@ use lapin::{
     types::{AMQPValue, FieldTable},
     BasicProperties, Channel, Connection, ConnectionProperties,
 };
-use service_preprocessing::topic_model::TopicModel;
+use service_preprocessing::{quality_gate::QualityGate, topic_model::TopicModel};
 use social_sentiment_core::{
-    cleaner::{clean_text, is_valid},
+    cleaner::{
+        classify_news_source_tier, clean_text, compute_simhash, extract_targeted_text, is_valid,
+    },
     config::Config,
     messaging::{
         dead_letter_queue_name, publish_confirmed, truncate_error, ERROR_HEADER, ERROR_TYPE_HEADER,
@@ -143,6 +145,9 @@ fn delivery_headers(delivery: &lapin::message::Delivery) -> FieldTable {
 struct PendingPost {
     raw: RawPost,
     cleaned: String,
+    simhash: Option<i64>,
+    source_tier: Option<i16>,
+    scoring_text: Option<String>,
     delivery: lapin::message::Delivery,
     payload: Vec<u8>,
 }
@@ -231,6 +236,15 @@ async fn process_batch(
             topic_scored_at: now,
             topic_model_version: topic_model.version.clone(),
             topic_model_hash: topic_model.model_hash.clone(),
+            author_hash: item.raw.author_hash,
+            source_publisher: item.raw.source_publisher,
+            source_tier: item.source_tier,
+            canonical_url_hash: item.raw.canonical_url_hash,
+            content_simhash: item.simhash,
+            native_sentiment: item.raw.native_sentiment,
+            headline: item.raw.headline.map(|h| clean_text(&h)),
+            scoring_text: item.scoring_text,
+            matched_symbol_count: item.raw.matched_symbol_count,
         };
         let clean_payload = serde_json::to_vec(&clean_post)?;
         let properties = BasicProperties::default()
@@ -309,6 +323,7 @@ async fn run_consumer_session(config: &Config, topic_model: Arc<TopicModel>) -> 
     info!(queue = %input_queue, "ready to consume raw posts");
 
     let mut batch = Vec::with_capacity(batch_size);
+    let mut quality_gate = QualityGate::from_env();
 
     loop {
         let timeout = tokio::time::sleep(BATCH_TIMEOUT);
@@ -329,6 +344,7 @@ async fn run_consumer_session(config: &Config, topic_model: Arc<TopicModel>) -> 
 
                 let cleaned = clean_text(&raw.text);
                 if !is_valid(&cleaned) {
+                    metrics::counter!("preprocessing_dropped_total", "reason" => "too_short").increment(1);
                     channel
                         .basic_ack(delivery.delivery_tag, BasicAckOptions::default())
                         .await?;
@@ -336,9 +352,39 @@ async fn run_consumer_session(config: &Config, topic_model: Arc<TopicModel>) -> 
                     continue;
                 }
 
+                let simhash = compute_simhash(&cleaned);
+                if let Err(reason) = quality_gate.check_and_record(
+                    &raw.symbol,
+                    raw.timestamp,
+                    raw.canonical_url_hash.as_deref(),
+                    simhash,
+                    raw.author_hash.as_deref(),
+                ) {
+                    metrics::counter!(
+                        "preprocessing_dropped_total",
+                        "reason" => reason.as_str(),
+                        "platform" => raw.platform.clone(),
+                    )
+                    .increment(1);
+                    channel
+                        .basic_ack(delivery.delivery_tag, BasicAckOptions::default())
+                        .await?;
+                    increment_processed(1);
+                    continue;
+                }
+
+                let is_news = matches!(raw.platform.as_str(), "finnhub" | "alpaca");
+                let source_tier = is_news
+                    .then(|| classify_news_source_tier(raw.source_publisher.as_deref()));
+                let scoring_text =
+                    extract_targeted_text(&cleaned, &raw.symbol, &[], raw.matched_symbol_count);
+
                 batch.push(PendingPost {
                     raw,
                     cleaned,
+                    simhash,
+                    source_tier,
+                    scoring_text,
                     delivery,
                     payload,
                 });
