@@ -10,11 +10,11 @@ real-time market data to drive a stock-performance dashboard.
         └────────────┬─────────────┘                     │
                (raw-posts)                                │
                      ▼                                     │
-             [Preprocessing]  ─ zero-shot ONNX topics      │
+             [Preprocessing]  ─ dedup/rate-cap + ONNX topics
                      ▼                                     │
               (clean-posts)                                │
                      ▼                                     │
-              [Sentiment]  ─ FinTwitBERT (quantized ONNX)  │
+              [Sentiment]  ─ FinTwitBERT (social) + FinBERT (news)
                      ▼                                     │
              (scored-posts)                                │
                      ▼                                     ▼
@@ -30,22 +30,24 @@ real-time market data to drive a stock-performance dashboard.
 | Service                 | Role                                                                     |
 | ----------------------- | ------------------------------------------------------------------------ |
 | `bluesky-producer`      | Polls public Bluesky search API for keywords, publishes raw posts        |
-| `reddit-producer`       | Polls Reddit API for symbol mentions, publishes raw posts                |
-| `stocktwits-producer`   | Polls Stocktwits streaming/search API, publishes raw posts               |
-| `finnhub-producer`      | Polls Finnhub company news per symbol, publishes raw posts               |
-| `alpaca-producer`       | Polls Alpaca market news per symbol, publishes raw posts                 |
-| `market-producer`       | Fetches live quotes plus separately paced global factor/reference bars   |
+| `reddit-producer`       | Polls Reddit API for symbol mentions, publishes raw posts (`reddit` profile) |
+| `stocktwits-producer`   | Polls Stocktwits API (capturing native Bullish/Bearish self-labels)      |
+| `finnhub-producer`      | Polls Finnhub company news per symbol with publisher & URL metadata      |
+| `alpaca-producer`       | Polls Alpaca market news per symbol with publisher & URL metadata        |
+| `market-producer`       | Fetches live quotes, valuation snapshots, plus global factor bars        |
 | `global-events-producer`| Polls explicit geopolitical rules through the provider-neutral event API |
-| `preprocessing-service` | Cleans text, runs a quantized ONNX zero-shot topic model, drops short posts |
-| `sentiment-service`     | Scores clean posts with a quantized ONNX FinTwitBERT model, in batches   |
+| `preprocessing-service` | Cleans text, suppresses 24h URL/SimHash near-dups & per-author bursts, extracts multi-ticker target clauses, and runs quantized ONNX zero-shot topics |
+| `sentiment-service`     | Routes social posts to quantized ONNX FinTwitBERT and news (`finnhub`/`alpaca`) to quantized ONNX FinBERT with 0.7/0.3 headline weighting |
 | `storage-service`       | Consumes scored posts and performs batched, idempotent database writes   |
-| `api-service`           | Axum (Rust) backend exposing aggregated endpoints like `/stats/dashboard` |
+| `api-service`           | Axum (Rust) backend exposing analytics, correlation, calibration & WS    |
+| `signal-eval`           | Read-only Rust CLI for walk-forward signal evaluation & ablations (`eval` profile) |
 | `schema-migrate`        | Standalone Python one-shot runner applying immutable SQL migrations       |
 | `archive-service`       | Standalone Python monthly Parquet exporter to S3/Spaces (`archive` profile)|
 | `ui-service`            | Next.js (React) web frontend with real-time charts and scorecards        |
 
-Both transformer models ship as quantized ONNX in `*/model_quant/`, so there is
-no large model download on first boot.
+All three transformer models ship as quantized ONNX in `preprocessing-service/model_quant/`,
+`sentiment-service/model_quant/` (FinTwitBERT), and `sentiment-service/news_model_quant/`
+(FinBERT, tracked via Git LFS), so there is no large Hugging Face download on first boot.
 
 ## Architecture notes
 
@@ -79,13 +81,15 @@ Inspired by hockey stat cards, the dashboard features a **Divergent Bar Chart** 
 - **Returns (1Y):** Annual return vs. sector ETF performance.
 
 ### 🧠 Sentiment Engine
-- Uses a **FinTwitBERT** model (quantized to ONNX) fine-tuned for financial sentiment.
+- **Dual-model routing:** Scores social chatter (`bluesky`, `stocktwits`, `reddit`) with quantized ONNX **FinTwitBERT** and financial news (`finnhub`, `alpaca`) with quantized ONNX **FinBERT** (`ProsusAI/finbert`) using `0.7 / 0.3` headline-weighted blending.
+- **Ingestion quality gate:** Suppresses cross-platform near-duplicate syndication (canonical URL hash + 64-bit SimHash within 24h), caps per-author hourly influence (`PREPROCESSING_MAX_AUTHOR_POSTS_PER_HOUR`, default `1`) using privacy-safe hashed author IDs, and extracts entity-targeted clauses for multi-ticker posts.
+- **Live calibration telemetry:** Captures Stocktwits native `Bullish`/`Bearish` self-labels and exposes model agreement rates via `GET /api/stats/calibration`.
 - Automatically calculates **Retail vs. Institutional Divergence** by comparing social media chatter against news headlines.
 
-### 🔗 Price–Sentiment Correlation
-- An **engagement-weighted sentiment index** per hourly bucket, plus a simple moving average.
-- A **Pearson correlation** between sentiment and price change, swept across ±5h
-  lags to surface whether sentiment leads or lags price (`/stats/correlation`).
+### 🔗 Price–Sentiment Correlation & Signal Engine
+- **Source-calibrated weighting:** News items are weighted by declarative publisher credibility tier (`1 → 3.0`, `2 → 1.8`, `3 → 1.0`) while social engagement is capped at `ln(501)`, with Kish effective sample size (`N_eff = (Σw)² / Σw²`) tracked across both hot and cold tiers.
+- **Leak-free, timeframe-invariant scoring:** Uses exponential time-decay on empty hours, a fixed 12h SMA with 120h warmup, trailing regular-session support/resistance & intraday-only hourly volatility, point-in-time `stock_metrics_history` & historical VIX, CI/sample-size gating, resistance penalties, regular-session refractory cooldown, and volatility-scaled triple-barrier forward evaluation.
+- **Per-ticker sentiment z-score & lag sweep:** Computes 28-day standardized `sentimentZScore` alongside ±5h lag-sweep Pearson correlation (`/api/stats/correlation`).
 
 ### 🗄️ Two-tier retention
 - Dimension-preserving sufficient statistics are kept in
@@ -116,11 +120,14 @@ Inspired by hockey stat cards, the dashboard features a **Divergent Bar Chart** 
 
 ## Getting Started on a New Machine
 
-1. **Clone the repository:**
+1. **Clone the repository (with Git LFS for bundled ONNX models):**
    ```bash
+   git lfs install
    git clone https://github.com/adambernier/social-sentiment.git
    cd social-sentiment
+   git lfs pull
    ```
+   *(Verify `sentiment-service/news_model_quant/model_quant.onnx` is ~105 MB and not a ~130-byte LFS pointer.)*
 
 2. **(Optional) Local Python Environment:**
    If you plan to run scripts or services locally outside of Docker, set up a virtual environment (Python 3.11+ required):
@@ -146,14 +153,15 @@ Compose runs `schema-migrate` once after PostgreSQL is healthy. Database-using
 services start only after that migration exits successfully; ordinary service
 startup never executes DDL.
 
-The quantized ONNX models ship in the images (`preprocessing-service/model_quant`
-and `sentiment-service/model_quant`), so first boot is fast.
+The quantized ONNX models ship in the images (`preprocessing-service/model_quant`,
+`sentiment-service/model_quant`, and `sentiment-service/news_model_quant`), so first boot is fast.
 
 Useful endpoints once the stack is up:
 - UI dashboard: http://localhost:3000
-- API docs: http://localhost:8000/docs
+- API health check: http://localhost:8000/health
 - Consolidated dashboard stats: http://localhost:8000/api/stats/dashboard?symbol=INTC&hours=24
 - Price–sentiment correlation: http://localhost:8000/api/stats/correlation?symbol=INTC&hours=24
+- Sentiment calibration telemetry (model vs. Stocktwits native labels): http://localhost:8000/api/stats/calibration
 - Latest posts: http://localhost:8000/api/posts
 - 24h sentiment stats: http://localhost:8000/api/stats/sentiment
 - 24h topic stats: http://localhost:8000/api/stats/topics
@@ -373,7 +381,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-Run the Kani formal proof suite on `crates/social-sentiment-math` (43 harnesses covering softmax/NLI post-processing, simplex validation, FX/NAV math, `SectorRelativeScore` & opportunity scoring monotonicity/reachability, signal quality evaluation, analytical rollup monoids & SQL `CHECK` error budgets, symbol matching precedence, Pearson/beta & zero-lookahead alignment, market session partitioning & exponential backoff, finite-sample Hoeffding/Empirical Bernstein sentiment confidence bounds, and split-conformal/ACI/Horvitz–Thompson calibration):
+Run the Kani formal proof suite on `crates/social-sentiment-math` (52 harnesses covering softmax/NLI post-processing, simplex validation, FX/NAV math, `SectorRelativeScore` & opportunity scoring monotonicity/reachability, CI-gated v2 scoring, cooldown & volatility-scaled triple-barrier evaluation, Kish effective sample size, exponential sentiment decay, trailing trading-session S/R & intraday hourly volatility, analytical rollup monoids & SQL `CHECK` error budgets, symbol matching precedence, Pearson/beta & zero-lookahead alignment, market session partitioning & exponential backoff, finite-sample Hoeffding/Empirical Bernstein sentiment confidence bounds, and split-conformal/ACI/Horvitz–Thompson calibration):
 
 ```bash
 # One-time local install
@@ -422,6 +430,17 @@ the container image, and the host it exercised alongside a `passed`/`failed` sta
 
 See [docs/rust-backend-migration.md](docs/rust-backend-migration.md) for full worker qualification documentation.
 
+### Walk-Forward Signal Evaluation & Ablations (`signal-eval`)
+
+Evaluate historical signal hit rates, Wilson 95% CIs, excess return vs. `NQ=F`, profit factor, Brier score, rule leave-one-out ablations, candidate filters, regime slices, and strictly walk-forward out-of-sample calibration read-only against PostgreSQL using the `eval` Compose profile:
+
+```bash
+docker compose --profile eval build signal-eval
+docker compose --profile eval run --rm signal-eval --days 90
+```
+
+Optional flags: `--symbols NVDA,AMD,SMH`, `--train-days 28 --test-days 7`, `--horizon 6`, `--cooldown 4`, `--json /tmp/eval.json`.
+
 ## Dashboard
 
 The `ui-service` is a real-time **Next.js** dashboard. With the stack running
@@ -449,7 +468,10 @@ environment variable (defaults to the in-network `http://api-service:8000`).
 
 ## Recent changes
 
-- Extracted a zero-dependency **`crates/social-sentiment-math`** kernel formally verified with **Kani** (43 proof harnesses + path-filtered `.github/workflows/kani.yml`), completing all phases of `docs/formal-verification-strategy.md`: split-conformal/ACI/Horvitz–Thompson calibration (`conformal.rs`, `scripts/conformal_calibrate.py`, `TOPIC_CONFORMAL_Q_HAT`/`TOPIC_ENTAILMENT_THRESHOLD`), finite-sample 95% Hoeffding/Empirical Bernstein sentiment confidence intervals across `/api/stats/leaderboard`, `/api/stats/correlation`, and the Next.js dashboard (`TickerActivity` + `CorrelationChart`), compile-time `SectorRelativeScore` sign conventions + Postgres `0007_stock_metrics_constraints` finiteness checks, bounded `±2.5%` support bands, trailing local support in historical opportunity buckets, exact `score ↔ checklist` accounting, additive sentiment/OHLC rollup monoids with reconciled `5e-7` ingestion vs `1e-6` PostgreSQL `CHECK` tolerances, verified market-session partitioning & overflow-safe polling backoff, symbol-matching precedence invariants, overflow-safe topic NLI post-processing (Rust and `shared/topics.py`), FX `NaN`/overflow handling, conservative `neutral`-first sentiment argmax tie-breaking, and lazy synthetic NAV division; serialized shared BuildKit Cargo cache mounts in `Dockerfile.rust`.
+- Added the read-only **`crates/signal-eval`** walk-forward evaluation & ablation CLI (`docker compose --profile eval run --rm signal-eval`) reusing `social-sentiment-math` directly against PostgreSQL cold+hot facts, with null baselines, rule ablations, regime/ticker slices, and head-to-head `v2` vs. `v3` walk-forward comparison.
+- Shipped **dual-model NLP & ingestion quality upgrades** (`0010_nlp_ingestion_quality.sql`): bundled INT8 quantized FinBERT (`sentiment-service/news_model_quant/`, Git LFS) for financial news with `0.7/0.3` headline weighting, declarative publisher credibility tiers, 24h URL/SimHash cross-platform near-duplicate suppression, per-author hourly spam caps, multi-ticker entity-targeted clause extraction, Stocktwits native self-label capture + `GET /api/stats/calibration`, and 28-day per-ticker `sentimentZScore`.
+- Overhauled **signal & arrow reliability** (`0009_signal_history.sql`, +9 Kani proofs → 52 total): point-in-time `stock_metrics_history` & historical VIX lookups, exponential sentiment decay on empty hours, fixed 12h SMA with 120h warmup, Kish `N_eff` + CI gating, resistance penalties, trailing regular-session S/R & intraday-only hourly volatility, regular-session refractory cooldown, and volatility-scaled triple-barrier forward evaluation.
+- Extracted a zero-dependency **`crates/social-sentiment-math`** kernel formally verified with **Kani** (52 proof harnesses + path-filtered `.github/workflows/kani.yml`), completing all phases of `docs/formal-verification-strategy.md`: split-conformal/ACI/Horvitz–Thompson calibration (`conformal.rs`, `scripts/conformal_calibrate.py`, `TOPIC_CONFORMAL_Q_HAT`/`TOPIC_ENTAILMENT_THRESHOLD`), finite-sample 95% Hoeffding/Empirical Bernstein sentiment confidence intervals across `/api/stats/leaderboard`, `/api/stats/correlation`, and the Next.js dashboard (`TickerActivity` + `CorrelationChart`), compile-time `SectorRelativeScore` sign conventions + Postgres `0007_stock_metrics_constraints` finiteness checks, bounded `±2.5%` support bands, trailing local support in historical opportunity buckets, exact `score ↔ checklist` accounting, additive sentiment/OHLC rollup monoids with reconciled `5e-7` ingestion vs `1e-6` PostgreSQL `CHECK` tolerances, verified market-session partitioning & overflow-safe polling backoff, symbol-matching precedence invariants, overflow-safe topic NLI post-processing (Rust and `shared/topics.py`), FX `NaN`/overflow handling, conservative `neutral`-first sentiment argmax tie-breaking, and lazy synthetic NAV division; serialized shared BuildKit Cargo cache mounts in `Dockerfile.rust`.
 - Promoted the **Rust backend workspace (`crates/`)** to the default runtime in `docker-compose.yml` for all 11 backend services, isolated `schema-migrate/` as a standalone migration container, and removed the superseded Python service implementations.
 - Added **Rust quote backfill** (`producer-market backfill-quotes`) alongside global bar backfill in `crates/market-producer`.
 - Retained `schema-migrate/` and `archive-service/` as standalone Python containers with hashed lockfiles, plus unported one-off maintenance CLIs (`market-producer/sync_global_instruments.py`, `storage-service/rollup.py`, `preprocessing-service/backfill_topics.py`).
