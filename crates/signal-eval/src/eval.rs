@@ -18,6 +18,8 @@ pub struct EvalReport {
     pub horizon_bars: usize,
     pub cooldown_bars: usize,
     pub strategies: Vec<EvalSummary>,
+    pub v3_candidates: Vec<EvalSummary>,
+    pub v3_score_bins: Vec<EvalSummary>,
     pub score_bins: Vec<EvalSummary>,
     pub by_symbol: Vec<EvalSummary>,
     pub by_vix_regime: Vec<EvalSummary>,
@@ -25,6 +27,8 @@ pub struct EvalReport {
     pub by_source_mix: Vec<EvalSummary>,
     pub by_topic_group: Vec<EvalSummary>,
     pub walk_forward: WalkForwardSummary,
+    pub walk_forward_v3: WalkForwardSummary,
+    pub walk_forward_v3_guarded: WalkForwardSummary,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -113,18 +117,69 @@ where
     outcomes
 }
 
-/// Strictly walk-forward threshold calibration:
-/// for each sequential test fold `[t, t + test_days)`, choose the threshold in
-/// `{50, 55, 60, 65, 70, 75}` with the highest lower-confidence-bound hit rate
-/// on `[t - train_days, t)`, then apply that frozen threshold out-of-sample on `[t, t + test_days)`.
-pub fn run_walk_forward(
+/// Candidate `v3` opportunity score (`0..=100`):
+/// drops the falling-knife 3-bar divergence rule and wires the empirically validated
+/// Track 2/3/4 factors (cross-channel news+social consensus, 28d sentiment z-score,
+/// and hour-of-day RVOL absorption) alongside support/resistance & CI-gated crossover.
+pub fn compute_v3_candidate_score(bar: &EvaluatedBar) -> f64 {
+    let mut score = 0.0_f64;
+
+    // 1. Price support / resistance structure & CI-gated crossover (from prod_opportunity checklist)
+    for &item in &bar.prod_opportunity.items {
+        match item {
+            ChecklistItem::PriceNearSupport => score += 25.0,
+            ChecklistItem::PriceApproachingSupport => score += 15.0,
+            ChecklistItem::PriceNearResistance => score -= 15.0,
+            ChecklistItem::BullishSentimentCrossoverPositiveSma => score += 25.0,
+            ChecklistItem::BullishSentimentCrossoverNegativeSma => score += 10.0,
+            ChecklistItem::UndervaluedRelativeToSector => score += 10.0,
+            ChecklistItem::FairlyValuedRelativeToSector => score += 5.0,
+            // Explicitly drop 3-bar falling-knife divergence
+            ChecklistItem::BullishSentimentDivergence => {}
+        }
+    }
+
+    // 2. Cross-channel News + Social consensus (Track 3.2)
+    if bar.news_sentiment.is_some_and(|ns| ns > 0.0)
+        && bar.social_sentiment.is_some_and(|ss| ss > 0.0)
+    {
+        score += 20.0;
+    } else if bar.news_sentiment.is_some_and(|ns| ns < -0.10) {
+        score -= 15.0;
+    }
+
+    // 3. Ticker-relative 28d sentiment shock (Track 2.6)
+    if let Some(z) = bar.sentiment_z_score {
+        if z >= 1.0 {
+            score += 20.0;
+        } else if z >= 0.5 {
+            score += 10.0;
+        }
+    }
+
+    // 4. Hour-of-day relative volume absorption (Track 4.1)
+    if bar.rvol.is_some_and(|r| r >= 1.2) {
+        score += 15.0;
+    }
+
+    score.clamp(0.0, 100.0)
+}
+
+/// Strictly walk-forward threshold calibration for an arbitrary causal score function.
+#[allow(clippy::too_many_arguments)]
+pub fn run_walk_forward_with_scorer<S>(
     timelines: &[Vec<EvaluatedBar>],
     eval_start: DateTime<Utc>,
     eval_end: DateTime<Utc>,
     train_days: i64,
     test_days: i64,
     cooldown_bars: usize,
-) -> WalkForwardSummary {
+    prefix: &str,
+    score_fn: S,
+) -> WalkForwardSummary
+where
+    S: Fn(&EvaluatedBar) -> f64,
+{
     const CANDIDATE_THRESHOLDS: &[f64] = &[50.0, 55.0, 60.0, 65.0, 70.0, 75.0];
     const MIN_TRAIN_SIGNALS: usize = 5;
 
@@ -150,7 +205,8 @@ pub fn run_walk_forward(
         for &thr in CANDIDATE_THRESHOLDS {
             let train_outcomes =
                 collect_strategy_outcomes(timelines, train_start, train_end, cooldown_bars, |b| {
-                    (b.prod_opportunity.score >= thr).then_some(b.prod_opportunity.score)
+                    let s = score_fn(b);
+                    (s >= thr).then_some(s)
                 });
             let s = summarize_outcomes("train", &train_outcomes, None);
             if s.resolved >= MIN_TRAIN_SIGNALS {
@@ -167,11 +223,13 @@ pub fn run_walk_forward(
         // Apply frozen `best_threshold` strictly out-of-sample on [fold_start, test_end].
         let oos_outcomes =
             collect_strategy_outcomes(timelines, fold_start, test_end, cooldown_bars, |b| {
-                (b.prod_opportunity.score >= best_threshold).then_some(b.prod_opportunity.score)
+                let s = score_fn(b);
+                (s >= best_threshold).then_some(s)
             });
         let fixed_outcomes =
             collect_strategy_outcomes(timelines, fold_start, test_end, cooldown_bars, |b| {
-                (b.prod_opportunity.score >= 50.0).then_some(b.prod_opportunity.score)
+                let s = score_fn(b);
+                (s >= 50.0).then_some(s)
             });
 
         let fixed_summary = summarize_outcomes("fixed_50", &fixed_outcomes, None);
@@ -200,9 +258,10 @@ pub fn run_walk_forward(
         fold_idx += 1;
     }
 
-    let oos_fixed_50 = summarize_outcomes("wf:oos_fixed_score>=50", &all_oos_fixed_50, None);
+    let oos_fixed_50 =
+        summarize_outcomes(format!("{prefix}:oos_fixed>=50"), &all_oos_fixed_50, None);
     let oos_calibrated = summarize_outcomes(
-        "wf:oos_calibrated_threshold",
+        format!("{prefix}:oos_calibrated"),
         &all_oos_calibrated,
         oos_fixed_50.hit_rate,
     );
@@ -214,6 +273,27 @@ pub fn run_walk_forward(
         oos_calibrated,
         oos_fixed_50,
     }
+}
+
+/// Strictly walk-forward threshold calibration for production `v2`.
+pub fn run_walk_forward(
+    timelines: &[Vec<EvaluatedBar>],
+    eval_start: DateTime<Utc>,
+    eval_end: DateTime<Utc>,
+    train_days: i64,
+    test_days: i64,
+    cooldown_bars: usize,
+) -> WalkForwardSummary {
+    run_walk_forward_with_scorer(
+        timelines,
+        eval_start,
+        eval_end,
+        train_days,
+        test_days,
+        cooldown_bars,
+        "wf_v2",
+        |b| b.prod_opportunity.score,
+    )
 }
 
 /// Run the complete baseline, ablation, candidate-filter, breakdown, and walk-forward suite.
@@ -354,8 +434,73 @@ pub fn evaluate_all(
         summarize_outcomes("cand:nq>=-0.5%+sent_z>=0.5", &cand_combo, base_hr),
     ];
 
-    // 5. Breakdowns on production v2 (`score >= 50`)
+    // 5. Proposed v3 candidate scorer variants (vs prod v2)
     let prod_hr = strategies[2].hit_rate;
+    let v3_50 = collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+        let s = compute_v3_candidate_score(b);
+        (s >= 50.0).then_some(s)
+    });
+    let v3_60 = collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+        let s = compute_v3_candidate_score(b);
+        (s >= 60.0).then_some(s)
+    });
+    let v3_70 = collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+        let s = compute_v3_candidate_score(b);
+        (s >= 70.0).then_some(s)
+    });
+    let v3_no_open =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = compute_v3_candidate_score(b);
+            (s >= 50.0 && b.et_hour >= 11).then_some(s)
+        });
+    let v3_vix18 = collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+        let s = compute_v3_candidate_score(b);
+        (s >= 50.0 && b.vix_price.is_none_or(|v| v >= 18.0)).then_some(s)
+    });
+    let v3_vix18_no_open =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = compute_v3_candidate_score(b);
+            (s >= 50.0 && b.et_hour >= 11 && b.vix_price.is_none_or(|v| v >= 18.0)).then_some(s)
+        });
+    let v3_minimal_no_div_confirmed =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let no_div_score = ablated_score_without(&b.prod_opportunity, DroppedRule::Divergence);
+            let has_confirm = (b.news_sentiment.is_some_and(|ns| ns > 0.0)
+                && b.social_sentiment.is_some_and(|ss| ss > 0.0))
+                || b.rvol.is_some_and(|r| r >= 1.2)
+                || b.sentiment_z_score.is_some_and(|z| z >= 1.0);
+            (no_div_score >= 50.0 && has_confirm).then_some(no_div_score)
+        });
+
+    let v3_candidates = vec![
+        summarize_outcomes("prod:v2_score>=50 (ref)", &prod_50_outcomes, prod_hr),
+        summarize_outcomes("v3:core_score>=50", &v3_50, prod_hr),
+        summarize_outcomes("v3:core_score>=60", &v3_60, prod_hr),
+        summarize_outcomes("v3:core_score>=70", &v3_70, prod_hr),
+        summarize_outcomes("v3:core_et>=11", &v3_no_open, prod_hr),
+        summarize_outcomes("v3:core_vix>=18", &v3_vix18, prod_hr),
+        summarize_outcomes("v3:core_vix>=18+et>=11", &v3_vix18_no_open, prod_hr),
+        summarize_outcomes("v3:no_div+confirm", &v3_minimal_no_div_confirmed, prod_hr),
+    ];
+
+    let v3_hr = v3_candidates[1].hit_rate;
+    let v3_score_bins = slice_outcomes(
+        &v3_50,
+        |o| {
+            if o.buy_score < 60.0 {
+                "50..59".to_string()
+            } else if o.buy_score < 70.0 {
+                "60..69".to_string()
+            } else if o.buy_score < 80.0 {
+                "70..79".to_string()
+            } else {
+                "80..100".to_string()
+            }
+        },
+        v3_hr,
+    );
+
+    // 6. Breakdowns on production v2 (`score >= 50`)
     let score_bins = slice_outcomes(
         &prod_50_outcomes,
         |o| {
@@ -427,6 +572,32 @@ pub fn evaluate_all(
         test_days,
         cooldown_bars,
     );
+    let walk_forward_v3 = run_walk_forward_with_scorer(
+        timelines,
+        eval_start,
+        eval_end,
+        train_days,
+        test_days,
+        cooldown_bars,
+        "wf_v3",
+        compute_v3_candidate_score,
+    );
+    let walk_forward_v3_guarded = run_walk_forward_with_scorer(
+        timelines,
+        eval_start,
+        eval_end,
+        train_days,
+        test_days,
+        cooldown_bars,
+        "wf_v3g",
+        |b| {
+            if b.et_hour >= 11 && b.vix_price.is_none_or(|v| v >= 18.0) {
+                compute_v3_candidate_score(b)
+            } else {
+                0.0
+            }
+        },
+    );
 
     EvalReport {
         eval_start,
@@ -436,6 +607,8 @@ pub fn evaluate_all(
         horizon_bars,
         cooldown_bars,
         strategies,
+        v3_candidates,
+        v3_score_bins,
         score_bins,
         by_symbol,
         by_vix_regime,
@@ -443,6 +616,8 @@ pub fn evaluate_all(
         by_source_mix,
         by_topic_group,
         walk_forward,
+        walk_forward_v3,
+        walk_forward_v3_guarded,
     }
 }
 
@@ -527,5 +702,88 @@ mod tests {
             assert!(pair[0].test_end < pair[1].test_start);
             assert!(pair[1].train_end < pair[1].test_start);
         }
+    }
+
+    #[test]
+    fn v3_candidate_score_drops_divergence_and_rewards_consensus_shock_and_rvol() {
+        use social_sentiment_math::scoring::{
+            BarrierEvaluation, OpportunityClass, OpportunityResult, OpportunityStrategy,
+        };
+
+        let make_bar = |items: Vec<ChecklistItem>,
+                        news: Option<f64>,
+                        social: Option<f64>,
+                        sent_z: Option<f64>,
+                        rvol: Option<f64>| EvaluatedBar {
+            symbol: "NVDA".to_string(),
+            bucket_time: Utc.with_ymd_and_hms(2026, 11, 1, 16, 0, 0).unwrap(),
+            et_hour: 11,
+            is_market_open: true,
+            price: Some(100.0),
+            support: Some(100.0),
+            resistance: Some(110.0),
+            decayed_sentiment: 0.3,
+            sentiment_sma: 0.1,
+            effective_sample_size: 10.0,
+            sentiment_z_score: sent_z,
+            buzz_z: Some(1.0),
+            rvol,
+            future_ret_3h_pct: Some(0.1),
+            news_sentiment: news,
+            social_sentiment: social,
+            has_news: news.is_some(),
+            has_catalyst_topic: true,
+            vix_price: Some(20.0),
+            prod_opportunity: OpportunityResult {
+                score: 50.0,
+                class: OpportunityClass::Accumulate,
+                strategy_kind: OpportunityStrategy::LongSharesOrBullCallSpread,
+                classification: "ACCUMULATE",
+                color: "teal",
+                strategy: "",
+                description: "",
+                items,
+            },
+            forward_barrier: BarrierEvaluation {
+                quality: SignalQuality::Pending,
+                realized_return_pct: None,
+                barrier_pct: None,
+                bars_observed: 0,
+            },
+            forward_excess_return_pct: None,
+        };
+
+        // Support + divergence alone drops divergence -> 25 (no longer triggers >= 50)
+        let div_only = make_bar(
+            vec![
+                ChecklistItem::PriceNearSupport,
+                ChecklistItem::BullishSentimentDivergence,
+            ],
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(compute_v3_candidate_score(&div_only), 25.0);
+
+        // Support (+25) + news>0&social>0 (+20) + sent_z>=1.0 (+20) + rvol>=1.2 (+15) = 80
+        let full = make_bar(
+            vec![ChecklistItem::PriceNearSupport],
+            Some(0.25),
+            Some(0.30),
+            Some(1.2),
+            Some(1.4),
+        );
+        assert_eq!(compute_v3_candidate_score(&full), 80.0);
+
+        // Negative news (-15) penalizes support (+25) -> 10
+        let neg_news = make_bar(
+            vec![ChecklistItem::PriceNearSupport],
+            Some(-0.25),
+            Some(0.40),
+            None,
+            None,
+        );
+        assert_eq!(compute_v3_candidate_score(&neg_news), 10.0);
     }
 }

@@ -267,6 +267,16 @@ async fn main() -> Result<()> {
         &report.strategies,
     );
     print_summary_table(
+        "Proposed v3 Candidate Scorer Variants (Lift vs Production v2)",
+        "vsProd",
+        &report.v3_candidates,
+    );
+    print_summary_table(
+        "Proposed v3 (`score >= 50`) Calibration by Score Bin (Lift vs v3 Overall)",
+        "vsV3",
+        &report.v3_score_bins,
+    );
+    print_summary_table(
         "Production v2 (`score >= 50`) Calibration by Score Bin (Lift vs Prod Overall)",
         "vsProd",
         &report.score_bins,
@@ -294,7 +304,7 @@ async fn main() -> Result<()> {
     print_summary_table("Production v2 by Ticker", "vsProd", &report.by_symbol);
 
     println!(
-        "\n=== Walk-Forward Out-of-Sample Calibration (train={}d, test={}d, folds={}) ===",
+        "\n=== Walk-Forward Out-of-Sample Head-to-Head (train={}d, test={}d, folds={}) ===",
         report.walk_forward.train_days,
         report.walk_forward.test_days,
         report.walk_forward.folds.len()
@@ -302,12 +312,20 @@ async fn main() -> Result<()> {
     let wf_rows = vec![
         report.walk_forward.oos_fixed_50.clone(),
         report.walk_forward.oos_calibrated.clone(),
+        report.walk_forward_v3.oos_fixed_50.clone(),
+        report.walk_forward_v3.oos_calibrated.clone(),
+        report.walk_forward_v3_guarded.oos_fixed_50.clone(),
+        report.walk_forward_v3_guarded.oos_calibrated.clone(),
     ];
-    print_summary_table("Walk-Forward OOS Aggregate", "vsFix", &wf_rows);
+    print_summary_table(
+        "Walk-Forward OOS Aggregate (v2 vs v3 vs v3-Guarded)",
+        "vsFix",
+        &wf_rows,
+    );
 
-    if !report.walk_forward.folds.is_empty() {
-        println!("\nPer-Fold Walk-Forward Decisions:");
-        for f in &report.walk_forward.folds {
+    if !report.walk_forward_v3.folds.is_empty() {
+        println!("\nPer-Fold Walk-Forward Decisions (v3 Core):");
+        for f in &report.walk_forward_v3.folds {
             println!(
                 "  Fold {:>2} [{}..{}]: chosen>={:>2.0} (train n={:>3}, hr={}) -> OOS n={:>3}, hr={}, avgRet={}",
                 f.fold_index,
