@@ -622,9 +622,10 @@ pub struct BarrierEvaluation {
 ///
 /// - Upper barrier: `curr * (1 + up_move)`, where `up_move = clamp(k_up * sigma_1h * sqrt(horizon), min_move, TRIPLE_BARRIER_MAX_MOVE)`.
 /// - Lower barrier: `curr * (1 - down_move)`, where `down_move = clamp(k_down * sigma_1h * sqrt(horizon), min_move, TRIPLE_BARRIER_MAX_MOVE)`.
-/// - Returns `Good` if the upper barrier is reached before the lower barrier within `horizon_bars`;
-///   `Bad` if the lower barrier is hit first or `horizon_bars` expire without hitting target;
-///   `Pending` if fewer than `horizon_bars` forward prices exist and neither barrier has triggered.
+/// - Vertical barrier (`horizon_bars` reached without touching upper/lower): labeled `Good`
+///   if the closing price finishes strictly above entry by at least `min_move` (net of spread/noise),
+///   otherwise `Bad` (standard López de Prado triple-barrier labeling).
+/// - Returns `Pending` if fewer than `horizon_bars` forward prices exist and neither barrier has triggered.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_triple_barrier(
     buy_signal: bool,
@@ -672,7 +673,8 @@ pub fn evaluate_triple_barrier(
 
     let upper_price = curr * (1.0 + up_move);
     let lower_price = curr * (1.0 - down_move);
-    if !upper_price.is_finite() || !lower_price.is_finite() {
+    let expiry_good_price = curr * (1.0 + floor_move);
+    if !upper_price.is_finite() || !lower_price.is_finite() || !expiry_good_price.is_finite() {
         return pending_empty;
     }
 
@@ -689,7 +691,7 @@ pub fn evaluate_triple_barrier(
         let ret_pct = ((fp - curr) / curr) * 100.0;
         let ret_opt = ret_pct.is_finite().then_some(ret_pct);
 
-        if fp >= upper_price {
+        if fp >= upper_price && fp > curr {
             return BarrierEvaluation {
                 quality: SignalQuality::Good,
                 realized_return_pct: ret_opt,
@@ -706,8 +708,13 @@ pub fn evaluate_triple_barrier(
             };
         }
         if observed >= horizon_bars {
+            let quality = if fp >= expiry_good_price && fp > curr {
+                SignalQuality::Good
+            } else {
+                SignalQuality::Bad
+            };
             return BarrierEvaluation {
-                quality: SignalQuality::Bad,
+                quality,
                 realized_return_pct: ret_opt,
                 barrier_pct,
                 bars_observed: observed,
@@ -955,8 +962,8 @@ mod tests {
         assert_eq!(pending.quality, SignalQuality::Pending);
         assert_eq!(pending.bars_observed, 2);
 
-        // All 4 bars observed inside band -> time expiry -> Bad
-        let expired = evaluate_triple_barrier(
+        // All 4 bars observed inside band: finishing +1.0% (>= min_move 0.4%) -> Good
+        let expired_pos = evaluate_triple_barrier(
             true,
             Some(100.0),
             Some(0.01),
@@ -966,8 +973,22 @@ mod tests {
             TRIPLE_BARRIER_MIN_MOVE,
             &[100.5, 99.5, 100.8, 101.0],
         );
-        assert_eq!(expired.quality, SignalQuality::Bad);
-        assert_eq!(expired.bars_observed, 4);
+        assert_eq!(expired_pos.quality, SignalQuality::Good);
+        assert_eq!(expired_pos.bars_observed, 4);
+
+        // All 4 bars observed inside band: finishing flat/noise (+0.2% < 0.4%) -> Bad
+        let expired_flat = evaluate_triple_barrier(
+            true,
+            Some(100.0),
+            Some(0.01),
+            4,
+            1.0,
+            1.0,
+            TRIPLE_BARRIER_MIN_MOVE,
+            &[100.5, 99.5, 100.3, 100.2],
+        );
+        assert_eq!(expired_flat.quality, SignalQuality::Bad);
+        assert_eq!(expired_flat.bars_observed, 4);
     }
 
     #[test]

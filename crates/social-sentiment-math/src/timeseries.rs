@@ -339,7 +339,13 @@ pub fn rolling_hourly_volatility(
                     }
                 }
                 prev_open_price = Some(p);
+            } else {
+                prev_open_price = None;
             }
+        } else {
+            // Reset across closed/overnight/weekend bars so multi-hour gaps
+            // do not inflate intraday 1-hour volatility.
+            prev_open_price = None;
         }
         if returns.len() < req {
             out.push(None);
@@ -449,7 +455,8 @@ mod tests {
 
     #[test]
     fn rolling_hourly_volatility_computes_open_return_stddev() {
-        // Open prices: 100 -> 102 (+2%), 102 -> 100 (-1.9608%), 100 -> 104 (+4%)
+        // Overnight gap across closed bar (100 -> 102) must NOT be counted as an intraday 1h return.
+        // Adjacent intraday returns: 102 -> 100 (-1.9608%), 100 -> 104 (+4.0%).
         let prices = [
             Some(100.0),
             Some(999.0),
@@ -461,9 +468,9 @@ mod tests {
         let vol = rolling_hourly_volatility(&prices, &open, 24, 2);
         assert_eq!(vol[0], None);
         assert_eq!(vol[1], None);
-        assert_eq!(vol[2], None); // only 1 return so far
-        assert!(vol[3].is_some_and(|v| v > 0.02 && v < 0.04));
-        assert!(vol[4].is_some_and(|v| v > 0.02 && v < 0.04));
+        assert_eq!(vol[2], None); // 0 intraday returns so far (reset across closed bar)
+        assert_eq!(vol[3], None); // only 1 intraday return so far (102 -> 100)
+        assert!(vol[4].is_some_and(|v| v > 0.03 && v < 0.05));
     }
 
     #[test]

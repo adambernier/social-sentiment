@@ -1991,7 +1991,18 @@ async fn correlation_handler(
                     COALESCE(SUM(negative_weight_sum), 0.0)::double precision AS negative_weighted,
                     COALESCE(SUM(neutral_weight_sum), 0.0)::double precision AS neutral_weighted,
                     COALESCE(SUM(weight_sum), 0.0)::double precision AS total_weighted,
-                    COALESCE(SUM(weight_sq_sum), 0.0)::double precision AS total_weight_sq,
+                    COALESCE(
+                        SUM(
+                            CASE
+                                WHEN weight_sq_sum > 0.0 THEN weight_sq_sum
+                                WHEN weight_sum > 0.0 AND post_count > 0 THEN
+                                    (2.0 * weight_sum * weight_sum)
+                                        / GREATEST(post_count, 1)::double precision
+                                ELSE 0.0
+                            END
+                        ),
+                        0.0
+                    )::double precision AS total_weight_sq,
                     COALESCE(SUM(weighted_signal_sum), 0.0)::double precision AS weighted_signal_sum,
                     COALESCE(SUM(signal_sum), 0.0)::double precision AS signal_sum,
                     COALESCE(SUM(signal_sq_sum), 0.0)::double precision AS signal_sq_sum
@@ -2011,7 +2022,16 @@ async fn correlation_handler(
                     legacy.negative_weighted::double precision AS negative_weighted,
                     legacy.neutral_weighted::double precision AS neutral_weighted,
                     legacy.total_weighted::double precision AS total_weighted,
-                    0.0::double precision AS total_weight_sq,
+                    CASE
+                        WHEN legacy.total_weighted > 0.0
+                             AND (legacy.positive_count + legacy.neutral_count + legacy.negative_count) > 0
+                        THEN (2.0 * legacy.total_weighted * legacy.total_weighted)
+                             / GREATEST(
+                                 legacy.positive_count + legacy.neutral_count + legacy.negative_count,
+                                 1
+                             )::double precision
+                        ELSE 0.0
+                    END::double precision AS total_weight_sq,
                     (legacy.positive_weighted - legacy.negative_weighted)::double precision
                         AS weighted_signal_sum,
                     (legacy.positive_count - legacy.negative_count)::double precision AS signal_sum,

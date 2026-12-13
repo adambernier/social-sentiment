@@ -233,7 +233,12 @@ pub async fn load_histories(
             neutral_count::BIGINT AS neutral_count,
             negative_count::BIGINT AS negative_count,
             weight_sum::DOUBLE PRECISION AS weight_sum,
-            weight_sq_sum::DOUBLE PRECISION AS weight_sq_sum,
+            CASE
+                WHEN weight_sq_sum > 0.0 THEN weight_sq_sum
+                WHEN weight_sum > 0.0 AND post_count > 0 THEN
+                    (2.0 * weight_sum * weight_sum) / GREATEST(post_count, 1)::DOUBLE PRECISION
+                ELSE 0.0
+            END::DOUBLE PRECISION AS weight_sq_sum,
             weighted_signal_sum::DOUBLE PRECISION AS weighted_signal_sum,
             signal_sum::DOUBLE PRECISION AS signal_sum,
             signal_sq_sum::DOUBLE PRECISION AS signal_sq_sum
@@ -280,6 +285,13 @@ pub async fn load_histories(
             neutral_count::BIGINT AS neutral_count,
             negative_count::BIGINT AS negative_count,
             total_weighted::DOUBLE PRECISION AS weight_sum,
+            CASE
+                WHEN total_weighted > 0.0
+                     AND (positive_count + neutral_count + negative_count) > 0
+                THEN (2.0 * total_weighted * total_weighted)
+                     / GREATEST(positive_count + neutral_count + negative_count, 1)::DOUBLE PRECISION
+                ELSE 0.0
+            END::DOUBLE PRECISION AS weight_sq_sum,
             (positive_weighted - negative_weighted)::DOUBLE PRECISION AS weighted_signal_sum,
             (positive_count - negative_count)::DOUBLE PRECISION AS signal_sum,
             (positive_count + negative_count)::DOUBLE PRECISION AS signal_sq_sum
@@ -304,6 +316,7 @@ pub async fn load_histories(
         let neu: i64 = row.get("neutral_count");
         let neg: i64 = row.get("negative_count");
         let w: f64 = row.get("weight_sum");
+        let w_sq: f64 = row.get("weight_sq_sum");
         let ws: f64 = row.get("weighted_signal_sum");
         let ss: f64 = row.get("signal_sum");
         let ssq: f64 = row.get("signal_sq_sum");
@@ -317,7 +330,7 @@ pub async fn load_histories(
             neu,
             neg,
             w,
-            0.0,
+            w_sq,
             ws,
             ss,
             ssq,
