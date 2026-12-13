@@ -1,0 +1,618 @@
+//! Strictly causal (zero-lookahead) hourly feature builder shared by baseline,
+//! ablation, and walk-forward signal evaluations.
+
+use chrono::{DateTime, Timelike, Utc};
+use chrono_tz::America::New_York;
+use social_sentiment_math::bounds::{
+    effective_sample_size, sentiment_confidence_interval, DEFAULT_ALPHA,
+};
+use social_sentiment_math::market::SectorRelativeScore;
+use social_sentiment_math::scoring::{
+    compute_opportunity_v2, evaluate_triple_barrier, BarrierEvaluation, ChecklistItem,
+    OpportunityInputs, OpportunityResult, TRIPLE_BARRIER_DOWN_MULT, TRIPLE_BARRIER_MIN_MOVE,
+    TRIPLE_BARRIER_UP_MULT,
+};
+use social_sentiment_math::timeseries::{
+    decayed_sentiment_series, rolling_hourly_volatility, trailing_trading_support_resistance,
+};
+use std::collections::{HashMap, VecDeque};
+
+/// Exact constants matching `crates/api-service/src/main.rs`.
+pub const SIGNAL_WARMUP_HOURS: i64 = 120;
+pub const SENTIMENT_HOURLY_DECAY: f64 = 0.85;
+pub const SIGNAL_SMA_PERIOD: usize = 12;
+pub const SIGNAL_SR_OPEN_BARS: usize = 24;
+pub const SIGNAL_SR_MIN_OPEN_BARS: usize = 4;
+pub const SIGNAL_VOL_OPEN_BARS: usize = 24;
+pub const SIGNAL_VOL_MIN_RETURNS: usize = 4;
+
+/// Trailing causal window for per-ticker sentiment & buzz z-scores (28 days).
+pub const BASELINE_Z_WINDOW_HOURS: usize = 28 * 24;
+/// Minimum prior active hours required before emitting a trailing z-score.
+pub const MIN_BASELINE_Z_SAMPLES: usize = 24;
+/// Trailing causal lookback (in prior same-ET-hour observations) for hour-of-day RVOL.
+pub const RVOL_LOOKBACK_DAYS: usize = 20;
+pub const RVOL_MIN_SAMPLES: usize = 5;
+
+/// Topics considered catalyst-bearing rather than generic chatter.
+pub fn is_catalyst_topic(topic: &str) -> bool {
+    matches!(
+        topic,
+        "Earnings & Guidance"
+            | "M&A & Partnerships"
+            | "Management & Insider"
+            | "Product & Tech"
+            | "Macro & Regulation"
+    )
+}
+
+/// Raw per-hour market observation from `market_hourly_facts` / `stock_quotes`.
+#[derive(Debug, Clone, Default)]
+pub struct MarketBar {
+    pub price: Option<f64>,
+    pub volume: Option<f64>,
+    pub is_market_open: bool,
+}
+
+/// Raw per-hour sentiment aggregates from cold (`hourly_sentiment_facts` / `hourly_sentiment_agg`)
+/// and hot (`posts`) tiers, preserving news vs. social splits and catalyst counts.
+#[derive(Debug, Clone, Default)]
+pub struct SentimentBar {
+    pub positive_count: i64,
+    pub neutral_count: i64,
+    pub negative_count: i64,
+    pub total_weighted: f64,
+    pub total_weight_sq: f64,
+    pub weighted_signal: f64,
+    pub unweighted_signal_sum: f64,
+    pub unweighted_signal_sq_sum: f64,
+    pub news_posts: i64,
+    pub news_total_weighted: f64,
+    pub news_weighted_signal: f64,
+    pub social_posts: i64,
+    pub social_total_weighted: f64,
+    pub social_weighted_signal: f64,
+    pub catalyst_posts: i64,
+}
+
+impl SentimentBar {
+    pub fn total_posts(&self) -> u64 {
+        (self.positive_count + self.neutral_count + self.negative_count).max(0) as u64
+    }
+
+    pub fn news_sentiment(&self) -> Option<f64> {
+        (self.news_total_weighted > 0.0)
+            .then_some(self.news_weighted_signal / self.news_total_weighted)
+    }
+
+    pub fn social_sentiment(&self) -> Option<f64> {
+        (self.social_total_weighted > 0.0)
+            .then_some(self.social_weighted_signal / self.social_total_weighted)
+    }
+}
+
+/// All raw inputs required to construct a causal hourly timeline for one symbol.
+#[derive(Debug, Clone)]
+pub struct SymbolHistory {
+    pub symbol: String,
+    pub start_hour: DateTime<Utc>,
+    pub end_hour: DateTime<Utc>,
+    pub market: HashMap<DateTime<Utc>, MarketBar>,
+    pub future_market: HashMap<DateTime<Utc>, MarketBar>,
+    pub sentiment: HashMap<DateTime<Utc>, SentimentBar>,
+    pub pe_history: Vec<(DateTime<Utc>, SectorRelativeScore)>,
+    pub vix_history: Vec<(DateTime<Utc>, f64)>,
+}
+
+/// Strictly causal features + production v2 scoring + forward triple-barrier outcome
+/// for a single hourly bar `t`.
+#[derive(Debug, Clone)]
+pub struct EvaluatedBar {
+    pub symbol: String,
+    pub bucket_time: DateTime<Utc>,
+    pub et_hour: u32,
+    pub is_market_open: bool,
+    pub price: Option<f64>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub support: Option<f64>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub resistance: Option<f64>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub decayed_sentiment: f64,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub sentiment_sma: f64,
+    pub effective_sample_size: f64,
+    pub sentiment_z_score: Option<f64>,
+    pub buzz_z: Option<f64>,
+    pub rvol: Option<f64>,
+    pub future_ret_3h_pct: Option<f64>,
+    pub news_sentiment: Option<f64>,
+    pub social_sentiment: Option<f64>,
+    pub has_news: bool,
+    pub has_catalyst_topic: bool,
+    pub vix_price: Option<f64>,
+    pub prod_opportunity: OpportunityResult,
+    /// Forward triple-barrier evaluation if this bar were triggered as a buy signal.
+    pub forward_barrier: BarrierEvaluation,
+    /// Realized excess return (`symbol_ret_pct - future_ret_pct`) at the exact barrier exit bar.
+    pub forward_excess_return_pct: Option<f64>,
+}
+
+/// Point-in-time lookup: returns the most recent value at or before `target` (zero lookahead).
+pub fn point_in_time_lookup<T: Copy>(
+    history: &[(DateTime<Utc>, T)],
+    target: DateTime<Utc>,
+) -> Option<T> {
+    if history.is_empty() {
+        return None;
+    }
+    let idx = history.partition_point(|(ts, _)| *ts <= target);
+    if idx == 0 {
+        None
+    } else {
+        Some(history[idx - 1].1)
+    }
+}
+
+/// Compute strictly causal z-score of `current` against prior values in `window` (excluding `current`).
+pub fn causal_z_score(current: f64, window: &VecDeque<f64>, min_samples: usize) -> Option<f64> {
+    if !current.is_finite() || window.len() < min_samples {
+        return None;
+    }
+    let n = window.len() as f64;
+    let mean = window.iter().sum::<f64>() / n;
+    let var = window
+        .iter()
+        .map(|v| {
+            let d = *v - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (n - 1.0).max(1.0);
+    let std = var.sqrt();
+    if !std.is_finite() || std < 1e-6 {
+        return None;
+    }
+    let z = (current - mean) / std;
+    z.is_finite().then_some(z)
+}
+
+/// Build the complete hourly feature & forward-label timeline for a single symbol.
+///
+/// Every feature at index `i` uses strictly data from `[0..=i]` (and trailing z-score /
+/// RVOL windows use strictly `[..i)`). Forward prices from `(i..n)` are ONLY used to
+/// populate `forward_barrier` and `forward_excess_return_pct`.
+pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Vec<EvaluatedBar> {
+    if history.end_hour < history.start_hour {
+        return Vec::new();
+    }
+
+    let total_hours = ((history.end_hour - history.start_hour).num_hours() + 1).max(0) as usize;
+    let mut times = Vec::with_capacity(total_hours);
+    let mut prices = Vec::with_capacity(total_hours);
+    let mut future_prices = Vec::with_capacity(total_hours);
+    let mut volumes = Vec::with_capacity(total_hours);
+    let mut is_open = Vec::with_capacity(total_hours);
+    let mut raw_sentiment: Vec<Option<f64>> = Vec::with_capacity(total_hours);
+    let mut sample_counts: Vec<u64> = Vec::with_capacity(total_hours);
+    let mut eff_sizes: Vec<f64> = Vec::with_capacity(total_hours);
+    let mut sample_vars: Vec<Option<f64>> = Vec::with_capacity(total_hours);
+    let mut news_sent: Vec<Option<f64>> = Vec::with_capacity(total_hours);
+    let mut social_sent: Vec<Option<f64>> = Vec::with_capacity(total_hours);
+    let mut has_news: Vec<bool> = Vec::with_capacity(total_hours);
+    let mut has_catalyst: Vec<bool> = Vec::with_capacity(total_hours);
+
+    let mut cur = history.start_hour;
+    while cur <= history.end_hour {
+        times.push(cur);
+
+        let m = history.market.get(&cur);
+        prices.push(
+            m.and_then(|b| b.price)
+                .filter(|v| v.is_finite() && *v > 0.0),
+        );
+        volumes.push(
+            m.and_then(|b| b.volume)
+                .filter(|v| v.is_finite() && *v > 0.0),
+        );
+        is_open.push(m.map(|b| b.is_market_open).unwrap_or(false));
+
+        let fm = history.future_market.get(&cur);
+        future_prices.push(
+            fm.and_then(|b| b.price)
+                .filter(|v| v.is_finite() && *v > 0.0),
+        );
+
+        if let Some(s) = history.sentiment.get(&cur) {
+            let count = s.total_posts();
+            sample_counts.push(count);
+            let raw_s = (s.total_weighted > 0.0).then_some(s.weighted_signal / s.total_weighted);
+            raw_sentiment.push(raw_s);
+            let n_eff = effective_sample_size(s.total_weighted, s.total_weight_sq, count);
+            eff_sizes.push(n_eff);
+            let sv = sentiment_confidence_interval(
+                count,
+                s.unweighted_signal_sum,
+                s.unweighted_signal_sq_sum,
+                DEFAULT_ALPHA,
+            )
+            .and_then(|ci| ci.sample_variance);
+            sample_vars.push(sv);
+            news_sent.push(s.news_sentiment());
+            social_sent.push(s.social_sentiment());
+            has_news.push(s.news_posts > 0);
+            has_catalyst.push(s.catalyst_posts > 0);
+        } else {
+            sample_counts.push(0);
+            raw_sentiment.push(None);
+            eff_sizes.push(0.0);
+            sample_vars.push(None);
+            news_sent.push(None);
+            social_sent.push(None);
+            has_news.push(false);
+            has_catalyst.push(false);
+        }
+
+        cur += chrono::Duration::hours(1);
+    }
+
+    let n = times.len();
+    let decayed = decayed_sentiment_series(&raw_sentiment, SENTIMENT_HOURLY_DECAY);
+    let trailing_sr = trailing_trading_support_resistance(
+        &prices,
+        &is_open,
+        SIGNAL_SR_OPEN_BARS,
+        SIGNAL_SR_MIN_OPEN_BARS,
+    );
+    let trailing_vol = rolling_hourly_volatility(
+        &prices,
+        &is_open,
+        SIGNAL_VOL_OPEN_BARS,
+        SIGNAL_VOL_MIN_RETURNS,
+    );
+
+    // Strictly causal sliding state for z-scores, RVOL, and trailing open prices / futures.
+    let mut prior_active_sent: VecDeque<f64> = VecDeque::with_capacity(BASELINE_Z_WINDOW_HOURS + 1);
+    let mut prior_post_counts: VecDeque<f64> = VecDeque::with_capacity(BASELINE_Z_WINDOW_HOURS + 1);
+    let mut prior_vol_by_et_hour: HashMap<u32, VecDeque<f64>> = HashMap::new();
+    let mut recent_open_prices: Vec<f64> = Vec::with_capacity(n);
+    let mut recent_future_prices: Vec<f64> = Vec::with_capacity(n);
+
+    let mut out = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let ts = times[i];
+        let et_hour = ts.with_timezone(&New_York).hour();
+
+        if is_open[i] {
+            if let Some(p) = prices[i] {
+                recent_open_prices.push(p);
+            }
+        }
+        if let Some(fp) = future_prices[i] {
+            recent_future_prices.push(fp);
+        }
+
+        // Fixed-window SMA (matches `api-service`).
+        let sma_start = (i + 1).saturating_sub(SIGNAL_SMA_PERIOD);
+        let sma_slice = &decayed[sma_start..=i];
+        let sentiment_sma = sma_slice.iter().sum::<f64>() / sma_slice.len() as f64;
+
+        // Causal trailing 28d sentiment z-score & buzz z-score (strictly prior hours).
+        let sentiment_z_score = raw_sentiment[i]
+            .and_then(|s| causal_z_score(s, &prior_active_sent, MIN_BASELINE_Z_SAMPLES));
+        let buzz_z = causal_z_score(
+            sample_counts[i] as f64,
+            &prior_post_counts,
+            MIN_BASELINE_Z_SAMPLES,
+        );
+
+        // Causal hour-of-day RVOL (strictly prior days at the same ET hour).
+        let rvol = if is_open[i] {
+            volumes[i].and_then(|v| {
+                let hist = prior_vol_by_et_hour.get(&et_hour)?;
+                if hist.len() < RVOL_MIN_SAMPLES {
+                    return None;
+                }
+                let mean = hist.iter().sum::<f64>() / hist.len() as f64;
+                if mean > 0.0 && mean.is_finite() {
+                    Some(v / mean)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        // 3-bar trailing return of primary future (e.g. NQ=F).
+        let future_ret_3h_pct = if recent_future_prices.len() >= 4 {
+            let len = recent_future_prices.len();
+            let prev = recent_future_prices[len - 4];
+            let curr = recent_future_prices[len - 1];
+            (prev > 0.0).then_some(((curr - prev) / prev) * 100.0)
+        } else {
+            None
+        };
+
+        let price_window_start = recent_open_prices.len().saturating_sub(3);
+        let prev_prices = &recent_open_prices[price_window_start..];
+        let sent_start = i.saturating_sub(2);
+        let prev_sentiments = &decayed[sent_start..=i];
+
+        let pit_vix = point_in_time_lookup(&history.vix_history, ts);
+        let pit_pe = point_in_time_lookup(&history.pe_history, ts);
+        let (support, resistance) = trailing_sr[i].unzip();
+
+        let prod_opportunity = compute_opportunity_v2(&OpportunityInputs {
+            price: prices[i],
+            support,
+            resistance,
+            sentiment: decayed[i],
+            sentiment_sma,
+            sample_count: sample_counts[i],
+            effective_sample_size: eff_sizes[i],
+            sample_variance: sample_vars[i],
+            vix_price: pit_vix,
+            pe_relative: pit_pe,
+            prev_prices,
+            prev_sentiments,
+        });
+
+        // Ex-post forward triple-barrier evaluation (open-session bars only).
+        let mut forward_open_prices = Vec::with_capacity(horizon_bars);
+        let mut forward_future_prices = Vec::with_capacity(horizon_bars);
+        for j in (i + 1)..n {
+            if is_open[j] {
+                if let Some(rp) = prices[j] {
+                    forward_open_prices.push(rp);
+                    forward_future_prices.push(future_prices[j]);
+                    if forward_open_prices.len() >= horizon_bars {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let forward_barrier = evaluate_triple_barrier(
+            true,
+            prices[i],
+            trailing_vol[i],
+            horizon_bars,
+            TRIPLE_BARRIER_UP_MULT,
+            TRIPLE_BARRIER_DOWN_MULT,
+            TRIPLE_BARRIER_MIN_MOVE,
+            &forward_open_prices,
+        );
+
+        let forward_excess_return_pct = match (
+            forward_barrier.realized_return_pct,
+            forward_barrier.bars_observed,
+            future_prices[i],
+        ) {
+            (Some(sym_ret), bars, Some(f_entry)) if bars > 0 && f_entry > 0.0 => {
+                forward_future_prices
+                    .get(bars - 1)
+                    .copied()
+                    .flatten()
+                    .map(|f_exit| sym_ret - ((f_exit - f_entry) / f_entry) * 100.0)
+            }
+            _ => None,
+        };
+
+        out.push(EvaluatedBar {
+            symbol: history.symbol.clone(),
+            bucket_time: ts,
+            et_hour,
+            is_market_open: is_open[i],
+            price: prices[i],
+            support,
+            resistance,
+            decayed_sentiment: decayed[i],
+            sentiment_sma,
+            effective_sample_size: eff_sizes[i],
+            sentiment_z_score,
+            buzz_z,
+            rvol,
+            future_ret_3h_pct,
+            news_sentiment: news_sent[i],
+            social_sentiment: social_sent[i],
+            has_news: has_news[i],
+            has_catalyst_topic: has_catalyst[i],
+            vix_price: pit_vix,
+            prod_opportunity,
+            forward_barrier,
+            forward_excess_return_pct,
+        });
+
+        // Update strictly-prior causal buffers AFTER evaluating bar `i`.
+        if let Some(s) = raw_sentiment[i] {
+            if prior_active_sent.len() == BASELINE_Z_WINDOW_HOURS {
+                prior_active_sent.pop_front();
+            }
+            prior_active_sent.push_back(s);
+        }
+        if prior_post_counts.len() == BASELINE_Z_WINDOW_HOURS {
+            prior_post_counts.pop_front();
+        }
+        prior_post_counts.push_back(sample_counts[i] as f64);
+
+        if is_open[i] {
+            if let Some(v) = volumes[i] {
+                let hist = prior_vol_by_et_hour.entry(et_hour).or_default();
+                if hist.len() == RVOL_LOOKBACK_DAYS {
+                    hist.pop_front();
+                }
+                hist.push_back(v);
+            }
+        }
+    }
+
+    out
+}
+
+/// Recompute the opportunity score (`0..=100`) when ablating (dropping) a specific rule family.
+pub fn ablated_score_without(opp: &OpportunityResult, dropped: DroppedRule) -> f64 {
+    let mut raw_points = 0.0_f64;
+    for &item in &opp.items {
+        let exclude = match dropped {
+            DroppedRule::PeRelative => matches!(
+                item,
+                ChecklistItem::UndervaluedRelativeToSector
+                    | ChecklistItem::FairlyValuedRelativeToSector
+            ),
+            DroppedRule::Divergence => matches!(item, ChecklistItem::BullishSentimentDivergence),
+            DroppedRule::ResistancePenalty => matches!(item, ChecklistItem::PriceNearResistance),
+            DroppedRule::Support => matches!(
+                item,
+                ChecklistItem::PriceNearSupport | ChecklistItem::PriceApproachingSupport
+            ),
+            DroppedRule::Crossover => matches!(
+                item,
+                ChecklistItem::BullishSentimentCrossoverPositiveSma
+                    | ChecklistItem::BullishSentimentCrossoverNegativeSma
+            ),
+        };
+        if !exclude {
+            raw_points += item.points();
+        }
+    }
+    (raw_points * 10.0).clamp(0.0, 100.0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DroppedRule {
+    PeRelative,
+    Divergence,
+    ResistancePenalty,
+    Support,
+    Crossover,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn point_in_time_lookup_never_peeks_into_future() {
+        let t0 = Utc.with_ymd_and_hms(2026, 10, 1, 14, 0, 0).unwrap();
+        let t1 = t0 + chrono::Duration::hours(2);
+        let t2 = t0 + chrono::Duration::hours(5);
+        let hist = vec![(t1, 10.0), (t2, 20.0)];
+
+        assert_eq!(point_in_time_lookup(&hist, t0), None);
+        assert_eq!(point_in_time_lookup(&hist, t1), Some(10.0));
+        assert_eq!(
+            point_in_time_lookup(&hist, t1 + chrono::Duration::hours(1)),
+            Some(10.0)
+        );
+        assert_eq!(point_in_time_lookup(&hist, t2), Some(20.0));
+    }
+
+    #[test]
+    fn causal_z_score_excludes_current_observation_and_respects_min_samples() {
+        let mut w = VecDeque::new();
+        for i in 0..24 {
+            w.push_back(if i % 2 == 0 { -0.2 } else { 0.2 });
+        }
+        assert!(causal_z_score(0.6, &w, 25).is_none());
+        let z = causal_z_score(0.6, &w, 24).unwrap();
+        // mean = 0, sample std ~= 0.2043 -> z ~= 2.94
+        assert!(z > 2.8 && z < 3.1);
+    }
+
+    #[test]
+    fn build_symbol_timeline_features_are_zero_lookahead() {
+        let start = Utc.with_ymd_and_hms(2026, 10, 1, 14, 0, 0).unwrap();
+        let mut market = HashMap::new();
+        let mut sentiment = HashMap::new();
+
+        for h in 0..40 {
+            let ts = start + chrono::Duration::hours(h);
+            market.insert(
+                ts,
+                MarketBar {
+                    price: Some(100.0 + (h as f64) * 0.25),
+                    volume: Some(1000.0 + (h as f64) * 10.0),
+                    is_market_open: true,
+                },
+            );
+            sentiment.insert(
+                ts,
+                SentimentBar {
+                    positive_count: 6,
+                    neutral_count: 2,
+                    negative_count: 2,
+                    total_weighted: 10.0,
+                    total_weight_sq: 12.0,
+                    weighted_signal: 4.0,
+                    unweighted_signal_sum: 4.0,
+                    unweighted_signal_sq_sum: 4.0,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let hist_a = SymbolHistory {
+            symbol: "NVDA".to_string(),
+            start_hour: start,
+            end_hour: start + chrono::Duration::hours(39),
+            market: market.clone(),
+            future_market: HashMap::new(),
+            sentiment: sentiment.clone(),
+            pe_history: Vec::new(),
+            vix_history: Vec::new(),
+        };
+
+        // Perturb ONLY future bars (>= 30) dramatically.
+        let mut market_b = market;
+        let mut sentiment_b = sentiment;
+        for h in 30..40 {
+            let ts = start + chrono::Duration::hours(h);
+            market_b.insert(
+                ts,
+                MarketBar {
+                    price: Some(500.0),
+                    volume: Some(9_999_999.0),
+                    is_market_open: true,
+                },
+            );
+            sentiment_b.insert(
+                ts,
+                SentimentBar {
+                    negative_count: 50,
+                    total_weighted: 50.0,
+                    total_weight_sq: 50.0,
+                    weighted_signal: -50.0,
+                    unweighted_signal_sum: -50.0,
+                    unweighted_signal_sq_sum: 50.0,
+                    ..Default::default()
+                },
+            );
+        }
+        let hist_b = SymbolHistory {
+            market: market_b,
+            sentiment: sentiment_b,
+            ..hist_a.clone()
+        };
+
+        let tl_a = build_symbol_timeline(&hist_a, 6);
+        let tl_b = build_symbol_timeline(&hist_b, 6);
+
+        // Every causal feature at bars 0..30 must be bit-for-bit identical.
+        for i in 0..30 {
+            assert_eq!(tl_a[i].support, tl_b[i].support);
+            assert_eq!(tl_a[i].resistance, tl_b[i].resistance);
+            assert_eq!(tl_a[i].decayed_sentiment, tl_b[i].decayed_sentiment);
+            assert_eq!(tl_a[i].sentiment_sma, tl_b[i].sentiment_sma);
+            assert_eq!(tl_a[i].sentiment_z_score, tl_b[i].sentiment_z_score);
+            assert_eq!(tl_a[i].buzz_z, tl_b[i].buzz_z);
+            assert_eq!(tl_a[i].rvol, tl_b[i].rvol);
+            assert_eq!(
+                tl_a[i].prod_opportunity.score,
+                tl_b[i].prod_opportunity.score
+            );
+        }
+    }
+}

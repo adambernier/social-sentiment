@@ -1,0 +1,465 @@
+//! Read-only PostgreSQL loader for `signal-eval`.
+//!
+//! Fetches unified cold + hot market bars, unified cold + hot sentiment aggregates
+//! (preserving news vs. social and catalyst-topic splits), primary futures (`NQ=F`, etc.),
+//! historical VIX, and point-in-time `stock_metrics_history` snapshots.
+
+use crate::features::{
+    is_catalyst_topic, MarketBar, SentimentBar, SymbolHistory, BASELINE_Z_WINDOW_HOURS,
+    SIGNAL_WARMUP_HOURS,
+};
+use anyhow::{Context, Result};
+use chrono::{DateTime, Duration, Timelike, Utc};
+use social_sentiment_math::market::SectorRelativeScore;
+use sqlx::{postgres::PgPoolOptions, PgPool, Row};
+use std::collections::{HashMap, HashSet};
+
+/// Active tracked symbol metadata from `tracked_symbols`.
+#[derive(Debug, Clone)]
+pub struct TrackedSymbolInfo {
+    pub symbol: String,
+    pub future: Option<String>,
+}
+
+pub async fn connect_read_only(dsn: &str) -> Result<PgPool> {
+    PgPoolOptions::new()
+        .max_connections(4)
+        .connect(dsn)
+        .await
+        .context("failed to connect to PostgreSQL")
+}
+
+/// Resolve active tracked symbols (excluding benchmark/index tickers starting with `^` or ending with `=F`),
+/// optionally filtered to a user-provided allowlist.
+pub async fn load_tracked_symbols(
+    pool: &PgPool,
+    filter: Option<&[String]>,
+) -> Result<Vec<TrackedSymbolInfo>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT symbol, future
+        FROM tracked_symbols
+        WHERE is_active = TRUE
+        ORDER BY symbol ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .context("failed to query tracked_symbols")?;
+
+    let filter_set: Option<HashSet<String>> = filter.map(|list| {
+        list.iter()
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+
+    let mut out = Vec::new();
+    for row in rows {
+        let sym: String = row.get("symbol");
+        if sym.starts_with('^') || sym.ends_with("=F") {
+            continue;
+        }
+        if let Some(ref allowed) = filter_set {
+            if !allowed.contains(&sym.to_uppercase()) {
+                continue;
+            }
+        }
+        let future: Option<String> = row.get("future");
+        out.push(TrackedSymbolInfo {
+            symbol: sym,
+            future,
+        });
+    }
+    Ok(out)
+}
+
+/// Load complete histories for all requested symbols in a single batch of SQL queries.
+///
+/// Pulls extra warmup (`max(SIGNAL_WARMUP_HOURS, BASELINE_Z_WINDOW_HOURS)`) before `eval_start`
+/// so trailing 28d z-scores, RVOL, SMA, S/R, and volatility are fully warmed up on day 1 of
+/// `[eval_start, eval_end]`.
+pub async fn load_histories(
+    pool: &PgPool,
+    symbols: &[TrackedSymbolInfo],
+    eval_start: DateTime<Utc>,
+    eval_end: DateTime<Utc>,
+) -> Result<Vec<SymbolHistory>> {
+    if symbols.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let warmup_hours = SIGNAL_WARMUP_HOURS.max(BASELINE_Z_WINDOW_HOURS as i64);
+    let fetch_start = floor_hour(eval_start - Duration::hours(warmup_hours));
+    let end_hour = floor_hour(eval_end);
+
+    let sym_names: Vec<String> = symbols.iter().map(|s| s.symbol.clone()).collect();
+    let mut market_symbols_set: HashSet<String> = sym_names.iter().cloned().collect();
+    for s in symbols {
+        if let Some(ref f) = s.future {
+            market_symbols_set.insert(f.clone());
+        }
+    }
+    let market_symbols: Vec<String> = market_symbols_set.into_iter().collect();
+
+    // 1. Unified cold (`market_hourly_facts`) + hot (`stock_quotes`) market bars
+    let market_rows = sqlx::query(
+        r#"
+        WITH hourly_sources AS (
+            SELECT
+                symbol,
+                bucket_hour,
+                close_price,
+                last_volume::DOUBLE PRECISION AS volume,
+                had_regular_session AS is_market_open,
+                last_observed_at
+            FROM market_hourly_facts
+            WHERE symbol = ANY($1) AND bucket_hour >= $2 AND bucket_hour <= $3
+
+            UNION ALL
+
+            SELECT
+                symbol,
+                date_trunc('hour', timestamp, 'UTC') AS bucket_hour,
+                (array_agg(price ORDER BY timestamp DESC))[1] AS close_price,
+                (array_agg(volume ORDER BY timestamp DESC))[1]::DOUBLE PRECISION AS volume,
+                bool_or(market_session = 'regular') AS is_market_open,
+                MAX(timestamp) AS last_observed_at
+            FROM stock_quotes
+            WHERE symbol = ANY($1) AND timestamp >= $2 AND timestamp <= ($3 + INTERVAL '1 hour')
+            GROUP BY symbol, date_trunc('hour', timestamp, 'UTC')
+        )
+        SELECT
+            symbol,
+            bucket_hour,
+            (array_agg(close_price ORDER BY last_observed_at DESC))[1] AS price,
+            (array_agg(volume ORDER BY last_observed_at DESC))[1] AS volume,
+            bool_or(is_market_open) AS is_market_open
+        FROM hourly_sources
+        GROUP BY symbol, bucket_hour
+        ORDER BY symbol, bucket_hour
+        "#,
+    )
+    .bind(&market_symbols)
+    .bind(fetch_start)
+    .bind(end_hour)
+    .fetch_all(pool)
+    .await
+    .context("failed to query hourly market bars")?;
+
+    let mut market_by_sym: HashMap<String, HashMap<DateTime<Utc>, MarketBar>> = HashMap::new();
+    for row in market_rows {
+        let sym: String = row.get("symbol");
+        let hour: DateTime<Utc> = row.get("bucket_hour");
+        let price: Option<f64> = row.get("price");
+        let volume: Option<f64> = row.get("volume");
+        let is_open: bool = row.get("is_market_open");
+        market_by_sym.entry(sym).or_default().insert(
+            hour,
+            MarketBar {
+                price,
+                volume,
+                is_market_open: is_open,
+            },
+        );
+    }
+
+    // 2. Historical VIX series (matches `api-service` lookup)
+    let vix_rows = sqlx::query(
+        r#"
+        WITH vix_window AS (
+            SELECT bucket_hour AS observed_at, close_price AS price
+            FROM market_hourly_facts
+            WHERE symbol = '^VIX' AND bucket_hour >= $1 - INTERVAL '14 days'
+            UNION ALL
+            SELECT timestamp AS observed_at, price
+            FROM stock_quotes
+            WHERE symbol = '^VIX' AND timestamp >= $1 - INTERVAL '14 days'
+        )
+        SELECT observed_at, price
+        FROM vix_window
+        WHERE price IS NOT NULL AND price > 0
+        ORDER BY observed_at ASC
+        "#,
+    )
+    .bind(fetch_start)
+    .fetch_all(pool)
+    .await
+    .context("failed to query VIX history")?;
+
+    let vix_history: Vec<(DateTime<Utc>, f64)> = vix_rows
+        .into_iter()
+        .filter_map(|row| {
+            let ts: DateTime<Utc> = row.get("observed_at");
+            let price: f64 = row.get("price");
+            (price.is_finite() && price > 0.0).then_some((ts, price))
+        })
+        .collect();
+
+    // 3. Point-in-time `stock_metrics_history`
+    let pe_rows = sqlx::query(
+        r#"
+        SELECT symbol, observed_at, pe_relative_sector
+        FROM stock_metrics_history
+        WHERE symbol = ANY($1)
+          AND pe_relative_sector IS NOT NULL
+        ORDER BY symbol, observed_at ASC
+        "#,
+    )
+    .bind(&sym_names)
+    .fetch_all(pool)
+    .await
+    .context("failed to query stock_metrics_history")?;
+
+    let mut pe_by_sym: HashMap<String, Vec<(DateTime<Utc>, SectorRelativeScore)>> = HashMap::new();
+    for row in pe_rows {
+        let sym: String = row.get("symbol");
+        let ts: DateTime<Utc> = row.get("observed_at");
+        let raw: Option<f64> = row.get("pe_relative_sector");
+        if let Some(score) = raw.and_then(SectorRelativeScore::from_stored) {
+            pe_by_sym.entry(sym).or_default().push((ts, score));
+        }
+    }
+
+    // 4. Cold-tier canonical sentiment (`hourly_sentiment_facts`) by (symbol, hour, platform, topic)
+    let cold_fact_rows = sqlx::query(
+        r#"
+        SELECT
+            symbol,
+            bucket_hour,
+            platform,
+            COALESCE(topic_label, 'Unassigned') AS topic_label,
+            positive_count::BIGINT AS positive_count,
+            neutral_count::BIGINT AS neutral_count,
+            negative_count::BIGINT AS negative_count,
+            weight_sum::DOUBLE PRECISION AS weight_sum,
+            weight_sq_sum::DOUBLE PRECISION AS weight_sq_sum,
+            weighted_signal_sum::DOUBLE PRECISION AS weighted_signal_sum,
+            signal_sum::DOUBLE PRECISION AS signal_sum,
+            signal_sq_sum::DOUBLE PRECISION AS signal_sq_sum
+        FROM hourly_sentiment_facts
+        WHERE symbol = ANY($1) AND bucket_hour >= $2 AND bucket_hour <= $3
+        "#,
+    )
+    .bind(&sym_names)
+    .bind(fetch_start)
+    .bind(end_hour)
+    .fetch_all(pool)
+    .await
+    .context("failed to query hourly_sentiment_facts")?;
+
+    let mut sent_by_sym: HashMap<String, HashMap<DateTime<Utc>, SentimentBar>> = HashMap::new();
+    let mut canonical_hours: HashSet<(String, DateTime<Utc>)> = HashSet::new();
+
+    for row in cold_fact_rows {
+        let sym: String = row.get("symbol");
+        let hour: DateTime<Utc> = row.get("bucket_hour");
+        let platform: String = row.get("platform");
+        let topic: String = row.get("topic_label");
+        let pos: i64 = row.get("positive_count");
+        let neu: i64 = row.get("neutral_count");
+        let neg: i64 = row.get("negative_count");
+        let w: f64 = row.get("weight_sum");
+        let w_sq: f64 = row.get("weight_sq_sum");
+        let ws: f64 = row.get("weighted_signal_sum");
+        let ss: f64 = row.get("signal_sum");
+        let ssq: f64 = row.get("signal_sq_sum");
+
+        canonical_hours.insert((sym.clone(), hour));
+        let bar = sent_by_sym.entry(sym).or_default().entry(hour).or_default();
+        accumulate_sentiment(bar, &platform, &topic, pos, neu, neg, w, w_sq, ws, ss, ssq);
+    }
+
+    // 5. Legacy fallback (`hourly_sentiment_agg`) ONLY for (symbol, hour) absent from canonical facts
+    let legacy_rows = sqlx::query(
+        r#"
+        SELECT
+            symbol,
+            bucket_hour,
+            positive_count::BIGINT AS positive_count,
+            neutral_count::BIGINT AS neutral_count,
+            negative_count::BIGINT AS negative_count,
+            total_weighted::DOUBLE PRECISION AS weight_sum,
+            (positive_weighted - negative_weighted)::DOUBLE PRECISION AS weighted_signal_sum,
+            (positive_count - negative_count)::DOUBLE PRECISION AS signal_sum,
+            (positive_count + negative_count)::DOUBLE PRECISION AS signal_sq_sum
+        FROM hourly_sentiment_agg
+        WHERE symbol = ANY($1) AND bucket_hour >= $2 AND bucket_hour <= $3
+        "#,
+    )
+    .bind(&sym_names)
+    .bind(fetch_start)
+    .bind(end_hour)
+    .fetch_all(pool)
+    .await
+    .context("failed to query hourly_sentiment_agg")?;
+
+    for row in legacy_rows {
+        let sym: String = row.get("symbol");
+        let hour: DateTime<Utc> = row.get("bucket_hour");
+        if canonical_hours.contains(&(sym.clone(), hour)) {
+            continue;
+        }
+        let pos: i64 = row.get("positive_count");
+        let neu: i64 = row.get("neutral_count");
+        let neg: i64 = row.get("negative_count");
+        let w: f64 = row.get("weight_sum");
+        let ws: f64 = row.get("weighted_signal_sum");
+        let ss: f64 = row.get("signal_sum");
+        let ssq: f64 = row.get("signal_sq_sum");
+
+        let bar = sent_by_sym.entry(sym).or_default().entry(hour).or_default();
+        accumulate_sentiment(
+            bar,
+            "legacy",
+            "Unassigned",
+            pos,
+            neu,
+            neg,
+            w,
+            0.0,
+            ws,
+            ss,
+            ssq,
+        );
+    }
+
+    // 6. Hot-tier `posts` (exact weighting formula matching `HOT_POSTS_HOURLY_SQL`)
+    let hot_rows = sqlx::query(
+        r#"
+        SELECT
+            p.symbol,
+            date_trunc('hour', p.timestamp, 'UTC') AS bucket_hour,
+            p.platform,
+            COALESCE(p.topic_label, 'Unassigned') AS topic_label,
+            COUNT(*) FILTER (WHERE p.sentiment = 'positive')::BIGINT AS positive_count,
+            COUNT(*) FILTER (WHERE p.sentiment NOT IN ('positive', 'negative'))::BIGINT AS neutral_count,
+            COUNT(*) FILTER (WHERE p.sentiment = 'negative')::BIGINT AS negative_count,
+            COALESCE(SUM(derived.weight), 0.0)::DOUBLE PRECISION AS weight_sum,
+            COALESCE(SUM(derived.weight * derived.weight), 0.0)::DOUBLE PRECISION AS weight_sq_sum,
+            COALESCE(SUM(derived.weight * derived.signal), 0.0)::DOUBLE PRECISION AS weighted_signal_sum,
+            COALESCE(SUM(derived.signal), 0.0)::DOUBLE PRECISION AS signal_sum,
+            COALESCE(SUM(derived.signal * derived.signal), 0.0)::DOUBLE PRECISION AS signal_sq_sum
+        FROM posts AS p
+        CROSS JOIN LATERAL (
+            SELECT
+                CASE
+                    WHEN p.platform IN ('finnhub', 'alpaca') THEN
+                        CASE p.source_tier
+                            WHEN 1 THEN 3.0
+                            WHEN 2 THEN 1.8
+                            ELSE 1.0
+                        END
+                    ELSE LEAST(LN(GREATEST(COALESCE(p.engagement, 1), 0) + 1.0), LN(501.0))
+                END AS weight,
+                COALESCE(
+                    (p.scores ->> 'positive')::DOUBLE PRECISION,
+                    CASE WHEN p.sentiment = 'positive' THEN 1.0 ELSE 0.0 END
+                ) - COALESCE(
+                    (p.scores ->> 'negative')::DOUBLE PRECISION,
+                    CASE WHEN p.sentiment = 'negative' THEN 1.0 ELSE 0.0 END
+                ) AS signal
+        ) AS derived
+        WHERE p.symbol = ANY($1)
+          AND p.timestamp >= $2
+          AND p.timestamp < ($3 + INTERVAL '1 hour')
+        GROUP BY p.symbol, date_trunc('hour', p.timestamp, 'UTC'), p.platform, COALESCE(p.topic_label, 'Unassigned')
+        "#,
+    )
+    .bind(&sym_names)
+    .bind(fetch_start)
+    .bind(end_hour)
+    .fetch_all(pool)
+    .await
+    .context("failed to query hot-tier posts")?;
+
+    for row in hot_rows {
+        let sym: String = row.get("symbol");
+        let hour: DateTime<Utc> = row.get("bucket_hour");
+        let platform: String = row.get("platform");
+        let topic: String = row.get("topic_label");
+        let pos: i64 = row.get("positive_count");
+        let neu: i64 = row.get("neutral_count");
+        let neg: i64 = row.get("negative_count");
+        let w: f64 = row.get("weight_sum");
+        let w_sq: f64 = row.get("weight_sq_sum");
+        let ws: f64 = row.get("weighted_signal_sum");
+        let ss: f64 = row.get("signal_sum");
+        let ssq: f64 = row.get("signal_sq_sum");
+
+        let bar = sent_by_sym.entry(sym).or_default().entry(hour).or_default();
+        accumulate_sentiment(bar, &platform, &topic, pos, neu, neg, w, w_sq, ws, ss, ssq);
+    }
+
+    let mut histories = Vec::with_capacity(symbols.len());
+    for info in symbols {
+        let market = market_by_sym.get(&info.symbol).cloned().unwrap_or_default();
+        let future_market = info
+            .future
+            .as_ref()
+            .and_then(|f| market_by_sym.get(f))
+            .cloned()
+            .unwrap_or_default();
+        let sentiment = sent_by_sym.remove(&info.symbol).unwrap_or_default();
+        let pe_history = pe_by_sym.remove(&info.symbol).unwrap_or_default();
+
+        histories.push(SymbolHistory {
+            symbol: info.symbol.clone(),
+            start_hour: fetch_start,
+            end_hour,
+            market,
+            future_market,
+            sentiment,
+            pe_history,
+            vix_history: vix_history.clone(),
+        });
+    }
+
+    Ok(histories)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_sentiment(
+    bar: &mut SentimentBar,
+    platform: &str,
+    topic: &str,
+    pos: i64,
+    neu: i64,
+    neg: i64,
+    weight_sum: f64,
+    weight_sq_sum: f64,
+    weighted_signal_sum: f64,
+    signal_sum: f64,
+    signal_sq_sum: f64,
+) {
+    let posts = (pos + neu + neg).max(0);
+    bar.positive_count += pos;
+    bar.neutral_count += neu;
+    bar.negative_count += neg;
+    bar.total_weighted += weight_sum;
+    bar.total_weight_sq += weight_sq_sum;
+    bar.weighted_signal += weighted_signal_sum;
+    bar.unweighted_signal_sum += signal_sum;
+    bar.unweighted_signal_sq_sum += signal_sq_sum;
+
+    if matches!(platform, "finnhub" | "alpaca") {
+        bar.news_posts += posts;
+        bar.news_total_weighted += weight_sum;
+        bar.news_weighted_signal += weighted_signal_sum;
+    } else if matches!(platform, "bluesky" | "stocktwits" | "reddit") {
+        bar.social_posts += posts;
+        bar.social_total_weighted += weight_sum;
+        bar.social_weighted_signal += weighted_signal_sum;
+    }
+
+    if is_catalyst_topic(topic) {
+        bar.catalyst_posts += posts;
+    }
+}
+
+fn floor_hour(ts: DateTime<Utc>) -> DateTime<Utc> {
+    ts.with_minute(0)
+        .and_then(|v| v.with_second(0))
+        .and_then(|v| v.with_nanosecond(0))
+        .unwrap_or(ts)
+}

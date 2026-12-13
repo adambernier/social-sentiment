@@ -1,0 +1,18 @@
+[package]
+name = "signal-eval"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "signal-eval"
+path = "src/main.rs"
+
+[dependencies]
+social-sentiment-math = { path = "../social-sentiment-math" }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+tokio = { workspace = true }

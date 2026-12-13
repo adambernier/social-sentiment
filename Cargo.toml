@@ -9,6 +9,7 @@ members = [
     "crates/sentiment-service",
     "crates/storage-service",
     "crates/api-service",
+    "crates/signal-eval",
 ]
 resolver = "2"
 

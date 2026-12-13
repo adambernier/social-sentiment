@@ -30,9 +30,10 @@ ENV CARGO_BUILD_JOBS=1
 RUN --mount=type=cache,id=social-sentiment-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=social-sentiment-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=social-sentiment-cargo-target,target=/usr/src/app/target,sharing=locked \
-    cargo build --locked --release --bin service-api \
+    cargo build --locked --release --bin service-api --bin signal-eval \
     && mkdir -p /usr/src/app/out \
-    && cp target/release/service-api /usr/src/app/out/
+    && cp target/release/service-api /usr/src/app/out/ \
+    && cp target/release/signal-eval /usr/src/app/out/
 
 # Producer dependencies intentionally contain no Python runtime or embedded
 # interpreter. All seven candidates share one build cache and are copied into
@@ -87,6 +88,10 @@ COPY --from=api-builder /usr/src/app/out/service-api /app/service-api
 ENV PORT=8000
 EXPOSE 8000
 CMD ["/app/service-api"]
+
+FROM runtime-base AS rust-signal-eval
+COPY --from=api-builder /usr/src/app/out/signal-eval /app/signal-eval
+ENTRYPOINT ["/app/signal-eval"]
 
 FROM runtime-base AS rust-bluesky-producer
 COPY --from=producer-builder /usr/src/app/out/producer-bluesky /app/producer-bluesky
