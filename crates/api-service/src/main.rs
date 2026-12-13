@@ -264,6 +264,23 @@ struct CorrelationBucket {
     news_sentiment: Option<f64>,
     #[serde(rename = "socialSentiment", skip_serializing_if = "Option::is_none")]
     social_sentiment: Option<f64>,
+    #[serde(rename = "daysToEarnings", skip_serializing_if = "Option::is_none")]
+    days_to_earnings: Option<i32>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct EarningsInfo {
+    #[serde(rename = "reportDate")]
+    report_date: String,
+    #[serde(rename = "reportHour")]
+    report_hour: Option<String>,
+    #[serde(rename = "daysUntil")]
+    days_until: i32,
+    #[serde(rename = "epsEstimate")]
+    eps_estimate: Option<f64>,
+    quarter: Option<i16>,
+    #[serde(rename = "fiscalYear")]
+    fiscal_year: Option<i16>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -331,6 +348,8 @@ struct CorrelationResponse {
     coverage_mode: String,
     #[serde(rename = "coverageNotice")]
     coverage_notice: Option<String>,
+    #[serde(rename = "nextEarnings", skip_serializing_if = "Option::is_none")]
+    next_earnings: Option<EarningsInfo>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1507,6 +1526,26 @@ struct BucketAccum {
     volume: Option<f64>,
 }
 
+fn days_to_next_earnings(
+    calendar: &[(chrono::NaiveDate, Option<String>)],
+    bucket_time: DateTime<Utc>,
+) -> Option<i32> {
+    let et = bucket_time.with_timezone(&New_York);
+    let et_date = et.date_naive();
+    let et_hour = et.hour();
+    for (report_date, report_hour) in calendar {
+        let diff = (*report_date - et_date).num_days();
+        if diff < 0 {
+            continue;
+        }
+        if diff == 0 && report_hour.as_deref() == Some("bmo") && et_hour >= 9 {
+            continue;
+        }
+        return i32::try_from(diff).ok();
+    }
+    None
+}
+
 /// Populate decayed sentiment, fixed-window SMA/MACD, trailing regular-session S/R,
 /// volatility, CI-gated opportunity scores, open-session cooldown, and volatility-scaled
 /// triple-barrier evaluations across `buckets` (warmup + display).
@@ -1517,6 +1556,7 @@ fn evaluate_signal_timeline(
     accum: &[BucketAccum],
     vix_history: &[(DateTime<Utc>, f64)],
     pe_history: &[(DateTime<Utc>, SectorRelativeScore)],
+    earnings_calendar: &[(chrono::NaiveDate, Option<String>)],
 ) -> Option<OpportunityResponse> {
     let n = buckets.len();
     if n == 0 {
@@ -1644,6 +1684,8 @@ fn evaluate_signal_timeline(
 
         let pit_vix = point_in_time_lookup(vix_history, accum[i].bucket_time);
         let pit_pe = point_in_time_lookup(pe_history, accum[i].bucket_time);
+        let days_to_earnings = days_to_next_earnings(earnings_calendar, accum[i].bucket_time);
+        buckets[i].days_to_earnings = days_to_earnings;
         let (bucket_sup, bucket_res) = trailing_sr[i].unzip();
 
         let opp = compute_opportunity_v3(&OpportunityV3Inputs {
@@ -1662,6 +1704,7 @@ fn evaluate_signal_timeline(
             vix_price: pit_vix,
             pe_relative: pit_pe,
             et_hour: is_open[i].then_some(et_hour),
+            days_to_earnings,
         });
 
         buckets[i].buy_score = Some(opp.score);
@@ -2360,6 +2403,22 @@ async fn correlation_handler(
         }))
     };
 
+    let earnings_fut = async {
+        let rows = sqlx::query(
+            r#"
+            SELECT report_date, report_hour, eps_estimate, quarter, fiscal_year
+            FROM symbol_earnings_calendar
+            WHERE symbol = $1
+            ORDER BY report_date ASC
+            "#,
+        )
+        .bind(&symbol)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal_error)?;
+        Ok::<_, (StatusCode, String)>(rows)
+    };
+
     let (
         (primary_future_symbol, hourly_market_rows),
         agg_rows,
@@ -2369,6 +2428,7 @@ async fn correlation_handler(
         vix_history,
         coverage_start,
         sentiment_baseline,
+        earnings_rows,
     ) = tokio::try_join!(
         market_fut,
         agg_fut,
@@ -2378,7 +2438,36 @@ async fn correlation_handler(
         vix_history_fut,
         coverage_fut,
         sentiment_baseline_fut,
+        earnings_fut,
     )?;
+
+    let earnings_calendar: Vec<(chrono::NaiveDate, Option<String>)> = earnings_rows
+        .iter()
+        .map(|row| (row.get("report_date"), row.get("report_hour")))
+        .collect();
+    let next_earnings: Option<EarningsInfo> = {
+        let et_now = now.with_timezone(&New_York);
+        let et_today = et_now.date_naive();
+        let et_hour_now = et_now.hour();
+        earnings_rows.iter().find_map(|row| {
+            let report_date: chrono::NaiveDate = row.get("report_date");
+            let report_hour: Option<String> = row.get("report_hour");
+            let diff = (report_date - et_today).num_days();
+            if diff < 0 || (diff == 0 && report_hour.as_deref() == Some("bmo") && et_hour_now >= 9)
+            {
+                return None;
+            }
+            let days_until = i32::try_from(diff).ok()?;
+            Some(EarningsInfo {
+                report_date: report_date.format("%Y-%m-%d").to_string(),
+                report_hour,
+                days_until,
+                eps_estimate: row.get("eps_estimate"),
+                quarter: row.get("quarter"),
+                fiscal_year: row.get("fiscal_year"),
+            })
+        })
+    };
 
     let total_hours = hours + SIGNAL_WARMUP_HOURS;
     let total_len = total_hours as usize + 1;
@@ -2441,6 +2530,7 @@ async fn correlation_handler(
             rvol: None,
             news_sentiment: None,
             social_sentiment: None,
+            days_to_earnings: None,
         });
     }
 
@@ -2569,8 +2659,13 @@ async fn correlation_handler(
     // 4. Evaluate decayed sentiment, fixed SMA/MACD, trailing S/R, volatility,
     //    causal 28d z-score & RVOL, point-in-time v3 opportunity scores, cooldown,
     //    and triple-barrier outcomes.
-    let current_opp =
-        evaluate_signal_timeline(&mut full_buckets, &accum, &vix_history, &pe_history);
+    let current_opp = evaluate_signal_timeline(
+        &mut full_buckets,
+        &accum,
+        &vix_history,
+        &pe_history,
+        &earnings_calendar,
+    );
 
     // 5. Trim warmup prefix to return exactly the requested display window (`hours + 1`)
     let display_start = full_buckets.len().saturating_sub(hours as usize + 1);
@@ -2724,6 +2819,7 @@ async fn correlation_handler(
             "legacy-unfiltered+canonical".to_string()
         },
         coverage_notice,
+        next_earnings,
     }))
 }
 
@@ -2951,6 +3047,7 @@ mod tests {
                 rvol: None,
                 news_sentiment: None,
                 social_sentiment: None,
+                days_to_earnings: None,
             });
         }
         (buckets, accum)
@@ -2970,14 +3067,26 @@ mod tests {
         let len_168 = (168 + SIGNAL_WARMUP_HOURS) as usize + 1;
         let offset_168 = total - len_168;
         let mut b_168 = full_buckets[offset_168..].to_vec();
-        evaluate_signal_timeline(&mut b_168, &full_accum[offset_168..], &vix_hist, &pe_hist);
+        evaluate_signal_timeline(
+            &mut b_168,
+            &full_accum[offset_168..],
+            &vix_hist,
+            &pe_hist,
+            &[],
+        );
         let display_168 = b_168.split_off(b_168.len() - 169);
 
         // Simulate `hours = 24` (warmup 120 + display 25 = 145)
         let len_24 = (24 + SIGNAL_WARMUP_HOURS) as usize + 1;
         let offset_24 = total - len_24;
         let mut b_24 = full_buckets[offset_24..].to_vec();
-        evaluate_signal_timeline(&mut b_24, &full_accum[offset_24..], &vix_hist, &pe_hist);
+        evaluate_signal_timeline(
+            &mut b_24,
+            &full_accum[offset_24..],
+            &vix_hist,
+            &pe_hist,
+            &[],
+        );
         let display_24 = b_24.split_off(b_24.len() - 25);
 
         // Every overlapping bucket in the last 24h must match identically across timeframes!

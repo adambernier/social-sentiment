@@ -64,6 +64,15 @@ export interface CorrelationBucket {
   rvol?: number | null;
   newsSentiment?: number | null;
   socialSentiment?: number | null;
+  daysToEarnings?: number | null;
+}
+export interface EarningsInfo {
+  reportDate: string;
+  reportHour?: string | null;
+  daysUntil: number;
+  epsEstimate?: number | null;
+  quarter?: number | null;
+  fiscalYear?: number | null;
 }
 export interface ClosedRegion { start: string; end: string; }
 export interface LagSweepValue { lag: number; r: number; }
@@ -72,6 +81,7 @@ export interface CorrelationData {
   supportPrice: number; supportPct: number; resistancePrice: number; resistancePct: number;
   maxR: number; bestLag: number; lagSweeps?: LagSweepValue[]; correlationText: string; correlationStrength: string;
   opportunity: OpportunityData | null;
+  nextEarnings?: EarningsInfo | null;
 }
 
 export interface GlobalLagRelationship {

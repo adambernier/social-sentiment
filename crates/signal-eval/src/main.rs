@@ -277,6 +277,16 @@ async fn main() -> Result<()> {
         &report.v3_score_bins,
     );
     print_summary_table(
+        "Production v3 by Ticker (Lift vs v3 Overall)",
+        "vsV3",
+        &report.v3_by_symbol,
+    );
+    print_summary_table(
+        "v3 Core by Earnings Window (Pre 0..=3d vs Post 0..=5d vs Normal)",
+        "vsCore",
+        &report.v3_by_earnings_window,
+    );
+    print_summary_table(
         "Production v2 (`score >= 50`) Calibration by Score Bin (Lift vs Prod Overall)",
         "vsProd",
         &report.score_bins,

@@ -19,6 +19,7 @@ def test_global_context_migration_is_registered_after_baseline():
         "0008_index_optimization",
         "0009_signal_history",
         "0010_nlp_ingestion_quality",
+        "0011_earnings_calendar",
     ]
 
 

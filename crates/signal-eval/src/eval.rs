@@ -20,6 +20,8 @@ pub struct EvalReport {
     pub strategies: Vec<EvalSummary>,
     pub v3_candidates: Vec<EvalSummary>,
     pub v3_score_bins: Vec<EvalSummary>,
+    pub v3_by_symbol: Vec<EvalSummary>,
+    pub v3_by_earnings_window: Vec<EvalSummary>,
     pub score_bins: Vec<EvalSummary>,
     pub by_symbol: Vec<EvalSummary>,
     pub by_vix_regime: Vec<EvalSummary>,
@@ -110,6 +112,8 @@ where
                 has_news: bar.has_news,
                 has_catalyst_topic: bar.has_catalyst_topic,
                 effective_sample_size: bar.effective_sample_size,
+                days_to_earnings: bar.days_to_earnings,
+                days_since_earnings: bar.days_since_earnings,
             });
         }
     }
@@ -441,6 +445,12 @@ pub fn evaluate_all(
             let s = b.prod_v3_opportunity.score;
             (s >= 50.0).then_some(s)
         });
+    let v3_hard_block_pre_earnings =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = b.prod_v3_opportunity.score;
+            let pre_earnings = b.days_to_earnings.is_some_and(|d| (0..=3).contains(&d));
+            (s >= 50.0 && !pre_earnings).then_some(s)
+        });
     let v3_50 = collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
         let s = compute_v3_candidate_score(b);
         (s >= 50.0).then_some(s)
@@ -480,6 +490,11 @@ pub fn evaluate_all(
     let v3_candidates = vec![
         summarize_outcomes("legacy:v2_score>=50 (ref)", &prod_50_outcomes, prod_hr),
         summarize_outcomes("prod:v3_soft_regime>=50", &v3_prod_soft, prod_hr),
+        summarize_outcomes(
+            "v3:hard_block_pre_earn",
+            &v3_hard_block_pre_earnings,
+            prod_hr,
+        ),
         summarize_outcomes("v3:core_score>=50", &v3_50, prod_hr),
         summarize_outcomes("v3:core_score>=60", &v3_60, prod_hr),
         summarize_outcomes("v3:core_score>=70", &v3_70, prod_hr),
@@ -504,6 +519,20 @@ pub fn evaluate_all(
             }
         },
         v3_hr,
+    );
+    let v3_by_symbol = slice_outcomes(&v3_prod_soft, |o| o.symbol.clone(), v3_hr);
+    let v3_by_earnings_window = slice_outcomes(
+        &v3_50,
+        |o| {
+            if o.days_to_earnings.is_some_and(|d| (0..=3).contains(&d)) {
+                "1_pre_earnings (0..=3d)".to_string()
+            } else if o.days_since_earnings.is_some_and(|d| (0..=5).contains(&d)) {
+                "2_post_earnings (0..=5d)".to_string()
+            } else {
+                "3_normal_window".to_string()
+            }
+        },
+        v3_candidates[3].hit_rate,
     );
 
     // 6. Breakdowns on production v2 (`score >= 50`)
@@ -615,6 +644,8 @@ pub fn evaluate_all(
         strategies,
         v3_candidates,
         v3_score_bins,
+        v3_by_symbol,
+        v3_by_earnings_window,
         score_bins,
         by_symbol,
         by_vix_regime,
@@ -698,6 +729,7 @@ mod tests {
             sentiment,
             pe_history: Vec::new(),
             vix_history: Vec::new(),
+            earnings_calendar: Vec::new(),
         };
         let tl = build_symbol_timeline(&hist, 6);
         let wf = run_walk_forward(&[tl], start + Duration::days(5), end, 21, 7, 4);
@@ -740,6 +772,8 @@ mod tests {
             has_news: news.is_some(),
             has_catalyst_topic: true,
             vix_price: Some(20.0),
+            days_to_earnings: None,
+            days_since_earnings: None,
             prod_opportunity: OpportunityResult {
                 score: 50.0,
                 class: OpportunityClass::Accumulate,

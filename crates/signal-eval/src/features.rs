@@ -102,6 +102,7 @@ pub struct SymbolHistory {
     pub sentiment: HashMap<DateTime<Utc>, SentimentBar>,
     pub pe_history: Vec<(DateTime<Utc>, SectorRelativeScore)>,
     pub vix_history: Vec<(DateTime<Utc>, f64)>,
+    pub earnings_calendar: Vec<(chrono::NaiveDate, Option<String>)>,
 }
 
 /// Strictly causal features + production v2 scoring + forward triple-barrier outcome
@@ -131,12 +132,38 @@ pub struct EvaluatedBar {
     pub has_news: bool,
     pub has_catalyst_topic: bool,
     pub vix_price: Option<f64>,
+    pub days_to_earnings: Option<i32>,
+    pub days_since_earnings: Option<i32>,
     pub prod_opportunity: OpportunityResult,
     pub prod_v3_opportunity: OpportunityResult,
     /// Forward triple-barrier evaluation if this bar were triggered as a buy signal.
     pub forward_barrier: BarrierEvaluation,
     /// Realized excess return (`symbol_ret_pct - future_ret_pct`) at the exact barrier exit bar.
     pub forward_excess_return_pct: Option<f64>,
+}
+
+/// Calendar days until the next upcoming earnings event (skipping same-day `bmo` once >= 09 ET)
+/// and calendar days since the most recent past earnings event.
+pub fn earnings_proximity(
+    calendar: &[(chrono::NaiveDate, Option<String>)],
+    bucket_time: DateTime<Utc>,
+) -> (Option<i32>, Option<i32>) {
+    let et = bucket_time.with_timezone(&New_York);
+    let et_date = et.date_naive();
+    let et_hour = et.hour();
+    let mut next_days: Option<i32> = None;
+    let mut prev_days: Option<i32> = None;
+    for (report_date, report_hour) in calendar {
+        let diff = (*report_date - et_date).num_days();
+        let already_happened =
+            diff < 0 || (diff == 0 && report_hour.as_deref() == Some("bmo") && et_hour >= 9);
+        if already_happened {
+            prev_days = i32::try_from(-diff).ok();
+        } else if next_days.is_none() {
+            next_days = i32::try_from(diff).ok();
+        }
+    }
+    (next_days, prev_days)
 }
 
 /// Point-in-time lookup: returns the most recent value at or before `target` (zero lookahead).
@@ -343,6 +370,8 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
 
         let pit_vix = point_in_time_lookup(&history.vix_history, ts);
         let pit_pe = point_in_time_lookup(&history.pe_history, ts);
+        let (days_to_earnings, days_since_earnings) =
+            earnings_proximity(&history.earnings_calendar, ts);
         let (support, resistance) = trailing_sr[i].unzip();
 
         let prod_opportunity = compute_opportunity_v2(&OpportunityInputs {
@@ -376,6 +405,7 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             vix_price: pit_vix,
             pe_relative: pit_pe,
             et_hour: is_open[i].then_some(et_hour),
+            days_to_earnings,
         });
 
         // Ex-post forward triple-barrier evaluation (open-session bars only).
@@ -439,6 +469,8 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             has_news: has_news[i],
             has_catalyst_topic: has_catalyst[i],
             vix_price: pit_vix,
+            days_to_earnings,
+            days_since_earnings,
             prod_opportunity,
             prod_v3_opportunity,
             forward_barrier,
@@ -583,6 +615,7 @@ mod tests {
             sentiment: sentiment.clone(),
             pe_history: Vec::new(),
             vix_history: Vec::new(),
+            earnings_calendar: Vec::new(),
         };
 
         // Perturb ONLY future bars (>= 30) dramatically.

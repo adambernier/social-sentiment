@@ -21,6 +21,8 @@ pub struct SignalOutcome {
     pub has_news: bool,
     pub has_catalyst_topic: bool,
     pub effective_sample_size: f64,
+    pub days_to_earnings: Option<i32>,
+    pub days_since_earnings: Option<i32>,
 }
 
 /// Aggregated out-of-sample evaluation metrics for a strategy variant or slice.
@@ -169,6 +171,8 @@ mod tests {
             has_news: true,
             has_catalyst_topic: false,
             effective_sample_size: 12.0,
+            days_to_earnings: None,
+            days_since_earnings: None,
         }
     }
 

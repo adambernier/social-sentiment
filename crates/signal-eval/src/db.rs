@@ -404,6 +404,32 @@ pub async fn load_histories(
         accumulate_sentiment(bar, &platform, &topic, pos, neu, neg, w, w_sq, ws, ss, ssq);
     }
 
+    // 7. Per-symbol earnings calendar (past + upcoming dates from `symbol_earnings_calendar`)
+    let earnings_rows = sqlx::query(
+        r#"
+        SELECT symbol, report_date, report_hour
+        FROM symbol_earnings_calendar
+        WHERE symbol = ANY($1)
+        ORDER BY symbol, report_date ASC
+        "#,
+    )
+    .bind(&sym_names)
+    .fetch_all(pool)
+    .await
+    .context("failed to query symbol_earnings_calendar")?;
+
+    let mut earnings_by_sym: HashMap<String, Vec<(chrono::NaiveDate, Option<String>)>> =
+        HashMap::new();
+    for row in earnings_rows {
+        let sym: String = row.get("symbol");
+        let report_date: chrono::NaiveDate = row.get("report_date");
+        let report_hour: Option<String> = row.get("report_hour");
+        earnings_by_sym
+            .entry(sym)
+            .or_default()
+            .push((report_date, report_hour));
+    }
+
     let mut histories = Vec::with_capacity(symbols.len());
     for info in symbols {
         let market = market_by_sym.get(&info.symbol).cloned().unwrap_or_default();
@@ -415,6 +441,7 @@ pub async fn load_histories(
             .unwrap_or_default();
         let sentiment = sent_by_sym.remove(&info.symbol).unwrap_or_default();
         let pe_history = pe_by_sym.remove(&info.symbol).unwrap_or_default();
+        let earnings_calendar = earnings_by_sym.remove(&info.symbol).unwrap_or_default();
 
         histories.push(SymbolHistory {
             symbol: info.symbol.clone(),
@@ -425,6 +452,7 @@ pub async fn load_histories(
             sentiment,
             pe_history,
             vix_history: vix_history.clone(),
+            earnings_calendar,
         });
     }
 

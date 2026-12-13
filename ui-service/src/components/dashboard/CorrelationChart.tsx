@@ -232,6 +232,19 @@ const CorrelationTooltip = ({
                 </span>
               </div>
             )}
+            {typeof data.daysToEarnings === "number" && data.daysToEarnings <= 7 && (
+              <div className="mt-1 flex items-center justify-between gap-4 text-[10px] text-slate-400 tabular-nums">
+                <span>Next Earnings</span>
+                <span
+                  className={cn(
+                    "font-semibold",
+                    data.daysToEarnings <= 3 ? "text-amber-300" : "text-slate-200",
+                  )}
+                >
+                  {data.daysToEarnings === 0 ? "Today" : `in ${data.daysToEarnings}d`}
+                </span>
+              </div>
+            )}
           </div>
         )}
       {data.buySignal && (

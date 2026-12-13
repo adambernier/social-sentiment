@@ -19,9 +19,33 @@ export default function OpportunityScanner({ state }: DashboardDataProps) {
       <div className="absolute top-0 right-0 p-4 opacity-[0.03] pointer-events-none">
         <Zap className="w-16 h-16 text-indigo-500" />
       </div>
-      <h3 className="text-lg font-bold text-white flex items-center gap-2">
-        <Zap className="w-4 h-4 text-indigo-400" />
-        Opportunity Scanner
+      <h3 className="text-lg font-bold text-white flex items-center justify-between gap-2">
+        <span className="flex items-center gap-2">
+          <Zap className="w-4 h-4 text-indigo-400" />
+          Opportunity Scanner
+        </span>
+        {correlationData.nextEarnings && correlationData.nextEarnings.daysUntil <= 14 && (
+          <span
+            className={cn(
+              "text-[10px] font-bold px-2 py-0.5 rounded border uppercase tracking-wider tabular-nums",
+              correlationData.nextEarnings.daysUntil <= 3
+                ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                : "bg-slate-800/80 text-slate-300 border-white/10"
+            )}
+            title={`Scheduled ${correlationData.nextEarnings.reportDate}${
+              correlationData.nextEarnings.reportHour
+                ? ` (${correlationData.nextEarnings.reportHour.toUpperCase()})`
+                : ""
+            }`}
+          >
+            {correlationData.nextEarnings.daysUntil === 0
+              ? "Earnings Today"
+              : `Earnings in ${correlationData.nextEarnings.daysUntil}d`}
+            {correlationData.nextEarnings.reportHour
+              ? ` · ${correlationData.nextEarnings.reportHour.toUpperCase()}`
+              : ""}
+          </span>
+        )}
       </h3>
       <p className="text-xs text-slate-400 mb-4">Real-time trade opportunity signals & strategies</p>
 
@@ -58,6 +82,9 @@ export default function OpportunityScanner({ state }: DashboardDataProps) {
             : []),
           ...(has("opening-session")
             ? [{ key: "open-whipsaw", text: "Opening whipsaw window (-10% penalty)", active: true, penalty: true }]
+            : []),
+          ...(has("pre-earnings")
+            ? [{ key: "pre-earnings", text: "Pre-earnings event window (-20% penalty)", active: true, penalty: true }]
             : []),
         ];
 

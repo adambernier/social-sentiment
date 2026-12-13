@@ -74,6 +74,10 @@ MIGRATIONS = (
         "0010_nlp_ingestion_quality",
         Path(__file__).parent / "0010_nlp_ingestion_quality.sql",
     ),
+    Migration(
+        "0011_earnings_calendar",
+        Path(__file__).parent / "0011_earnings_calendar.sql",
+    ),
 )
 
 

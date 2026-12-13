@@ -222,4 +222,62 @@ impl Repository {
         .await?;
         Ok(())
     }
+
+    pub async fn upsert_earnings_events(&self, events: &[EarningsEvent]) -> anyhow::Result<usize> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let mut upserted = 0usize;
+        for ev in events {
+            sqlx::query(
+                r#"
+                INSERT INTO symbol_earnings_calendar (
+                    symbol, report_date, report_hour, quarter, fiscal_year,
+                    eps_estimate, eps_actual, revenue_estimate, revenue_actual,
+                    source, updated_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
+                ON CONFLICT (symbol, report_date) DO UPDATE SET
+                    report_hour = COALESCE(EXCLUDED.report_hour, symbol_earnings_calendar.report_hour),
+                    quarter = COALESCE(EXCLUDED.quarter, symbol_earnings_calendar.quarter),
+                    fiscal_year = COALESCE(EXCLUDED.fiscal_year, symbol_earnings_calendar.fiscal_year),
+                    eps_estimate = COALESCE(EXCLUDED.eps_estimate, symbol_earnings_calendar.eps_estimate),
+                    eps_actual = COALESCE(EXCLUDED.eps_actual, symbol_earnings_calendar.eps_actual),
+                    revenue_estimate = COALESCE(EXCLUDED.revenue_estimate, symbol_earnings_calendar.revenue_estimate),
+                    revenue_actual = COALESCE(EXCLUDED.revenue_actual, symbol_earnings_calendar.revenue_actual),
+                    source = EXCLUDED.source,
+                    updated_at = NOW()
+                "#,
+            )
+            .bind(&ev.symbol)
+            .bind(ev.report_date)
+            .bind(&ev.report_hour)
+            .bind(ev.quarter)
+            .bind(ev.fiscal_year)
+            .bind(ev.eps_estimate)
+            .bind(ev.eps_actual)
+            .bind(ev.revenue_estimate)
+            .bind(ev.revenue_actual)
+            .bind(&ev.source)
+            .execute(&self.pool)
+            .await?;
+            upserted += 1;
+        }
+        Ok(upserted)
+    }
+}
+
+/// Normalized per-symbol earnings calendar entry stored in `symbol_earnings_calendar`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EarningsEvent {
+    pub symbol: String,
+    pub report_date: chrono::NaiveDate,
+    pub report_hour: Option<String>,
+    pub quarter: Option<i16>,
+    pub fiscal_year: Option<i16>,
+    pub eps_estimate: Option<f64>,
+    pub eps_actual: Option<f64>,
+    pub revenue_estimate: Option<f64>,
+    pub revenue_actual: Option<f64>,
+    pub source: String,
 }

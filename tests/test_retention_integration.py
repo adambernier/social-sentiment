@@ -51,6 +51,7 @@ def retention_database():
             "0008_index_optimization.sql",
             "0009_signal_history.sql",
             "0010_nlp_ingestion_quality.sql",
+            "0011_earnings_calendar.sql",
         ):
             conn.execute((migrations_dir / migration_name).read_text())
 

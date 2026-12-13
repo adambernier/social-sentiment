@@ -105,6 +105,7 @@ pub async fn run(provider: Provider) -> Result<()> {
     let pool = PgPoolOptions::new()
         .max_connections(2)
         .connect_lazy(&config.database_dsn)?;
+    let earnings_repo = Repository::new(pool.clone());
     let registry = TrackedSymbolRegistry::new(Repository::new(pool));
     if let Err(error) = registry.refresh().await {
         warn!(%error, "initial symbol refresh failed; retry loop will recover");
@@ -128,6 +129,15 @@ pub async fn run(provider: Provider) -> Result<()> {
         backoff: PerSymbolBackoff::new(poll_interval, maximum_backoff),
     };
     let client = build_client(provider)?;
+    let earnings_task = if provider == Provider::Finnhub {
+        Some(spawn_finnhub_earnings_sync(
+            client.clone(),
+            earnings_repo,
+            Arc::clone(&state.limiter),
+        ))
+    } else {
+        None
+    };
     if provider == Provider::Reddit {
         reddit_startup_drain(&client, &mut state.cursor).await;
     }
@@ -168,8 +178,103 @@ pub async fn run(provider: Provider) -> Result<()> {
         }
     }
     refresh_task.abort();
+    if let Some(task) = earnings_task {
+        task.abort();
+    }
     info!(provider = provider.name(), "producer stopped");
     Ok(())
+}
+
+/// Periodically sync historical (120d lookback) + upcoming (90d lookahead) earnings calendar
+/// entries from Finnhub `/api/v1/calendar/earnings` into `symbol_earnings_calendar`.
+fn spawn_finnhub_earnings_sync(
+    client: Client,
+    repo: Repository,
+    limiter: Arc<RateLimiter>,
+) -> tokio::task::JoinHandle<()> {
+    let interval = Duration::from_secs(env_u64("FINNHUB_EARNINGS_POLL_INTERVAL", 21_600));
+    tokio::spawn(async move {
+        loop {
+            sync_finnhub_earnings_once(&client, &repo, &limiter).await;
+            tokio::time::sleep(interval).await;
+        }
+    })
+}
+
+async fn sync_finnhub_earnings_once(
+    client: &Client,
+    repo: &Repository,
+    limiter: &Arc<RateLimiter>,
+) {
+    let token = env::var("FINNHUB_API_KEY").unwrap_or_default();
+    if token.is_empty() {
+        return;
+    }
+    let symbols = match repo.active_symbols().await {
+        Ok(rows) => rows,
+        Err(error) => {
+            warn!(%error, "earnings sync failed to load active_symbols");
+            return;
+        }
+    };
+
+    let today = Utc::now().date_naive();
+    let from = (today - chrono::Duration::days(120))
+        .format("%Y-%m-%d")
+        .to_string();
+    let to = (today + chrono::Duration::days(90))
+        .format("%Y-%m-%d")
+        .to_string();
+
+    let mut total_upserted = 0usize;
+    for row in symbols {
+        if row.symbol.starts_with('^') || row.symbol.ends_with("=F") {
+            continue;
+        }
+        limiter.acquire().await;
+        let url = format!(
+            "https://finnhub.io/api/v1/calendar/earnings?from={from}&to={to}&symbol={}&token={token}",
+            row.symbol
+        );
+        match client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                Ok(body) => {
+                    match adapters::finnhub::parse_earnings_calendar(&body, Some(&row.symbol)) {
+                        Ok(events) => match repo.upsert_earnings_events(&events).await {
+                            Ok(n) => total_upserted += n,
+                            Err(error) => warn!(
+                                symbol = %row.symbol,
+                                %error,
+                                "failed to upsert earnings calendar events"
+                            ),
+                        },
+                        Err(error) => warn!(
+                            symbol = %row.symbol,
+                            %error,
+                            "failed to parse Finnhub earnings calendar payload"
+                        ),
+                    }
+                }
+                Err(error) => warn!(symbol = %row.symbol, %error, "failed reading earnings body"),
+            },
+            Ok(resp) => {
+                warn!(
+                    symbol = %row.symbol,
+                    status = %resp.status(),
+                    "Finnhub earnings calendar request returned non-success"
+                );
+            }
+            Err(error) => {
+                warn!(symbol = %row.symbol, %error, "Finnhub earnings calendar request failed");
+            }
+        }
+    }
+    info!(
+        events_upserted = total_upserted,
+        from = %from,
+        to = %to,
+        "completed Finnhub earnings calendar sync"
+    );
 }
 
 async fn run_session(

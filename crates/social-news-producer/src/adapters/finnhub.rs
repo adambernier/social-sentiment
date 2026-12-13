@@ -1,8 +1,9 @@
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use serde_json::Value;
 use social_sentiment_core::{
     cleaner::{distinct_cashtag_count, hash_canonical_url},
     producer::{AdapterOutcome, ProviderStatus},
+    repository::EarningsEvent,
     symbols::SymbolConfig,
 };
 
@@ -105,4 +106,121 @@ pub fn parse(
         });
     }
     AdapterOutcome::success(items)
+}
+
+/// Parse a Finnhub `/api/v1/calendar/earnings` response payload into normalized `EarningsEvent` rows.
+pub fn parse_earnings_calendar(
+    payload: &[u8],
+    expected_symbol: Option<&str>,
+) -> anyhow::Result<Vec<EarningsEvent>> {
+    let root: Value = serde_json::from_slice(payload)?;
+    let Some(entries) = root.get("earningsCalendar").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let expected_upper = expected_symbol.map(|s| s.trim().to_uppercase());
+    let mut events = Vec::new();
+    for entry in entries {
+        let Some(sym_raw) = entry.get("symbol").and_then(Value::as_str) else {
+            continue;
+        };
+        let symbol = sym_raw.trim().to_uppercase();
+        if symbol.is_empty() {
+            continue;
+        }
+        if let Some(ref want) = expected_upper {
+            if &symbol != want {
+                continue;
+            }
+        }
+        let Some(date_str) = entry.get("date").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(report_date) = NaiveDate::parse_from_str(date_str.trim(), "%Y-%m-%d") else {
+            continue;
+        };
+        let report_hour = entry
+            .get("hour")
+            .and_then(Value::as_str)
+            .map(|h| h.trim().to_lowercase())
+            .filter(|h| matches!(h.as_str(), "bmo" | "amc" | "dmh"));
+        let quarter = entry
+            .get("quarter")
+            .and_then(Value::as_i64)
+            .filter(|q| (1..=4).contains(q))
+            .map(|q| q as i16);
+        let fiscal_year = entry
+            .get("year")
+            .and_then(Value::as_i64)
+            .filter(|y| (2000..=2100).contains(y))
+            .map(|y| y as i16);
+        let finite_f64 = |key: &str| {
+            entry
+                .get(key)
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+        };
+        events.push(EarningsEvent {
+            symbol,
+            report_date,
+            report_hour,
+            quarter,
+            fiscal_year,
+            eps_estimate: finite_f64("epsEstimate"),
+            eps_actual: finite_f64("epsActual"),
+            revenue_estimate: finite_f64("revenueEstimate"),
+            revenue_actual: finite_f64("revenueActual"),
+            source: "finnhub".to_string(),
+        });
+    }
+    Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_finnhub_earnings_calendar_and_filters_invalid_fields() {
+        let payload = br#"{
+            "earningsCalendar": [
+                {
+                    "date": "2026-11-19",
+                    "epsActual": 0.81,
+                    "epsEstimate": 0.75,
+                    "hour": "AMC",
+                    "quarter": 3,
+                    "revenueActual": 35082000000.0,
+                    "revenueEstimate": 33160000000.0,
+                    "symbol": "NVDA",
+                    "year": 2026
+                },
+                {
+                    "date": "2027-02-24",
+                    "epsActual": null,
+                    "epsEstimate": 0.88,
+                    "hour": "",
+                    "quarter": 4,
+                    "symbol": "NVDA",
+                    "year": 2026
+                },
+                {
+                    "date": "2026-11-20",
+                    "hour": "bmo",
+                    "symbol": "AMD",
+                    "year": 2026
+                }
+            ]
+        }"#;
+        let events = parse_earnings_calendar(payload, Some("NVDA")).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0].report_date,
+            NaiveDate::from_ymd_opt(2026, 11, 19).unwrap()
+        );
+        assert_eq!(events[0].report_hour.as_deref(), Some("amc"));
+        assert_eq!(events[0].quarter, Some(3));
+        assert_eq!(events[0].eps_actual, Some(0.81));
+        assert_eq!(events[1].report_hour, None);
+        assert_eq!(events[1].eps_actual, None);
+    }
 }
