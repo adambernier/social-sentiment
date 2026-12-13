@@ -61,6 +61,9 @@ export interface CorrelationBucket {
   signalReturnPct?: number | null; signalBarrierPct?: number | null;
   signalHorizonBars?: number | null; effectiveSampleSize?: number | null;
   sentimentZScore?: number | null;
+  rvol?: number | null;
+  newsSentiment?: number | null;
+  socialSentiment?: number | null;
 }
 export interface ClosedRegion { start: string; end: string; }
 export interface LagSweepValue { lag: number; r: number; }

@@ -8,9 +8,9 @@ use social_sentiment_math::bounds::{
 };
 use social_sentiment_math::market::SectorRelativeScore;
 use social_sentiment_math::scoring::{
-    compute_opportunity_v2, evaluate_triple_barrier, BarrierEvaluation, ChecklistItem,
-    OpportunityInputs, OpportunityResult, TRIPLE_BARRIER_DOWN_MULT, TRIPLE_BARRIER_MIN_MOVE,
-    TRIPLE_BARRIER_UP_MULT,
+    compute_opportunity_v2, compute_opportunity_v3, evaluate_triple_barrier, BarrierEvaluation,
+    ChecklistItem, OpportunityInputs, OpportunityResult, OpportunityV3Inputs,
+    TRIPLE_BARRIER_DOWN_MULT, TRIPLE_BARRIER_MIN_MOVE, TRIPLE_BARRIER_UP_MULT,
 };
 use social_sentiment_math::timeseries::{
     decayed_sentiment_series, rolling_hourly_volatility, trailing_trading_support_resistance,
@@ -132,6 +132,7 @@ pub struct EvaluatedBar {
     pub has_catalyst_topic: bool,
     pub vix_price: Option<f64>,
     pub prod_opportunity: OpportunityResult,
+    pub prod_v3_opportunity: OpportunityResult,
     /// Forward triple-barrier evaluation if this bar were triggered as a buy signal.
     pub forward_barrier: BarrierEvaluation,
     /// Realized excess return (`symbol_ret_pct - future_ret_pct`) at the exact barrier exit bar.
@@ -359,6 +360,24 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             prev_sentiments,
         });
 
+        let prod_v3_opportunity = compute_opportunity_v3(&OpportunityV3Inputs {
+            price: prices[i],
+            support,
+            resistance,
+            sentiment: decayed[i],
+            sentiment_sma,
+            sample_count: sample_counts[i],
+            effective_sample_size: eff_sizes[i],
+            sample_variance: sample_vars[i],
+            news_sentiment: news_sent[i],
+            social_sentiment: social_sent[i],
+            sentiment_z_score,
+            rvol,
+            vix_price: pit_vix,
+            pe_relative: pit_pe,
+            et_hour: is_open[i].then_some(et_hour),
+        });
+
         // Ex-post forward triple-barrier evaluation (open-session bars only).
         let mut forward_open_prices = Vec::with_capacity(horizon_bars);
         let mut forward_future_prices = Vec::with_capacity(horizon_bars);
@@ -421,6 +440,7 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             has_catalyst_topic: has_catalyst[i],
             vix_price: pit_vix,
             prod_opportunity,
+            prod_v3_opportunity,
             forward_barrier,
             forward_excess_return_pct,
         });

@@ -204,6 +204,34 @@ const CorrelationTooltip = ({
                 </span>
               </div>
             )}
+            {(typeof data.newsSentiment === "number" ||
+              typeof data.socialSentiment === "number") && (
+              <div className="mt-1 flex items-center justify-between gap-4 text-[10px] text-slate-400 tabular-nums">
+                <span>News / Social</span>
+                <span className="text-slate-200 font-semibold">
+                  {typeof data.newsSentiment === "number"
+                    ? `${data.newsSentiment > 0 ? "+" : ""}${Math.round(data.newsSentiment * 100)}%`
+                    : "—"}
+                  {" / "}
+                  {typeof data.socialSentiment === "number"
+                    ? `${data.socialSentiment > 0 ? "+" : ""}${Math.round(data.socialSentiment * 100)}%`
+                    : "—"}
+                </span>
+              </div>
+            )}
+            {typeof data.rvol === "number" && (
+              <div className="mt-1 flex items-center justify-between gap-4 text-[10px] text-slate-400 tabular-nums">
+                <span>Hour-of-Day RVOL</span>
+                <span
+                  className={cn(
+                    "font-semibold",
+                    data.rvol >= 1.2 ? "text-emerald-300" : "text-slate-200",
+                  )}
+                >
+                  {data.rvol.toFixed(2)}×
+                </span>
+              </div>
+            )}
           </div>
         )}
       {data.buySignal && (

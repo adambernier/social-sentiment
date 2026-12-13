@@ -619,6 +619,10 @@ def test_api_sql_cold_hot_tier_unions_and_hot_hourly_aggregation(retention_datab
             weighted_sig,
             sig_sum,
             sig_sq_sum,
+            news_w,
+            news_ws,
+            social_w,
+            social_ws,
         ) = hot_rows[0]
         assert b_hour == hot_hour
         assert (pos_cnt, neu_cnt, neg_cnt) == (1, 0, 1)
@@ -629,6 +633,10 @@ def test_api_sql_cold_hot_tier_unions_and_hot_hourly_aggregation(retention_datab
         assert weighted_sig == pytest.approx(w1 * s1 + w2 * s2)
         assert sig_sum == pytest.approx(s1 + s2)
         assert sig_sq_sum == pytest.approx(s1 * s1 + s2 * s2)
+        assert news_w == pytest.approx(w2)
+        assert news_ws == pytest.approx(w2 * s2)
+        assert social_w == pytest.approx(w1)
+        assert social_ws == pytest.approx(w1 * s1)
 
 
 def test_storage_bulk_unnest_insert_handles_duplicates_and_null_topics(

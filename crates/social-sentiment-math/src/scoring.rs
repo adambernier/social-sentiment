@@ -42,6 +42,24 @@ pub const TRIPLE_BARRIER_HORIZON_OPEN_BARS: usize = 6;
 /// Default minimum spacing in regular-session hours between emitted buy arrows.
 pub const SIGNAL_COOLDOWN_OPEN_BARS: usize = 4;
 
+/// V3 threshold below which negative news penalizes a bullish setup (`news_sentiment < -0.10`).
+pub const V3_NEGATIVE_NEWS_THRESHOLD: f64 = -0.10;
+
+/// V3 strong ticker-relative 28d sentiment shock threshold (`z >= 1.0`).
+pub const V3_STRONG_SENTIMENT_Z: f64 = 1.0;
+
+/// V3 moderate ticker-relative 28d sentiment shock threshold (`z >= 0.5`).
+pub const V3_MODERATE_SENTIMENT_Z: f64 = 0.5;
+
+/// V3 hour-of-day relative volume absorption threshold (`RVOL >= 1.2`).
+pub const V3_RVOL_ABSORPTION_THRESHOLD: f64 = 1.2;
+
+/// V3 low-volatility chop regime threshold (`VIX < 18.0`).
+pub const V3_LOW_VIX_THRESHOLD: f64 = 18.0;
+
+/// V3 opening-hour whipsaw cutoff in US/Eastern (`et_hour < 11`, i.e. 09:00–10:59 ET).
+pub const V3_OPENING_WHIPSAW_END_ET_HOUR: u32 = 11;
+
 /// Discrete opportunity classification tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpportunityClass {
@@ -148,9 +166,17 @@ pub enum ChecklistItem {
     BullishSentimentDivergence,
     UndervaluedRelativeToSector,
     FairlyValuedRelativeToSector,
+    NewsSocialConsensus,
+    NegativeNewsContradiction,
+    StrongSentimentShock,
+    ModerateSentimentShock,
+    VolumeAbsorption,
+    LowVixRegimePenalty,
+    OpeningWhipsawPenalty,
 }
 
 impl ChecklistItem {
+    /// Legacy `v1` / `v2` point weight (`×10` gives percentage points).
     pub const fn points(self) -> f64 {
         match self {
             Self::PriceNearSupport | Self::BullishSentimentCrossoverPositiveSma => 3.0,
@@ -158,6 +184,28 @@ impl ChecklistItem {
             Self::BullishSentimentDivergence | Self::UndervaluedRelativeToSector => 2.0,
             Self::FairlyValuedRelativeToSector => 1.0,
             Self::PriceNearResistance => -2.0,
+            Self::NewsSocialConsensus | Self::StrongSentimentShock => 2.0,
+            Self::ModerateSentimentShock => 1.0,
+            Self::VolumeAbsorption => 1.5,
+            Self::NegativeNewsContradiction => -1.5,
+            Self::LowVixRegimePenalty | Self::OpeningWhipsawPenalty => -1.0,
+        }
+    }
+
+    /// Empirically calibrated `v3` point weight (`×10` gives percentage points).
+    pub const fn points_v3(self) -> f64 {
+        match self {
+            Self::PriceNearSupport | Self::BullishSentimentCrossoverPositiveSma => 2.5,
+            Self::PriceApproachingSupport | Self::VolumeAbsorption => 1.5,
+            Self::PriceNearResistance | Self::NegativeNewsContradiction => -1.5,
+            Self::NewsSocialConsensus | Self::StrongSentimentShock => 2.0,
+            Self::BullishSentimentCrossoverNegativeSma
+            | Self::UndervaluedRelativeToSector
+            | Self::ModerateSentimentShock => 1.0,
+            Self::FairlyValuedRelativeToSector => 0.5,
+            Self::LowVixRegimePenalty | Self::OpeningWhipsawPenalty => -1.0,
+            // Retired in v3 after 90-day walk-forward ablation
+            Self::BullishSentimentDivergence => 0.0,
         }
     }
 
@@ -177,6 +225,17 @@ impl ChecklistItem {
             }
             Self::UndervaluedRelativeToSector => "Undervalued relative to sector benchmarks",
             Self::FairlyValuedRelativeToSector => "Fairly valued relative to sector benchmarks",
+            Self::NewsSocialConsensus => "News & social cross-channel bullish consensus",
+            Self::NegativeNewsContradiction => {
+                "Negative news contradicting social chatter (penalty)"
+            }
+            Self::StrongSentimentShock => "Strong 28d ticker-relative sentiment shock (z >= 1.0)",
+            Self::ModerateSentimentShock => {
+                "Moderate 28d ticker-relative sentiment shock (z >= 0.5)"
+            }
+            Self::VolumeAbsorption => "Above-average hour-of-day volume absorption (RVOL >= 1.2)",
+            Self::LowVixRegimePenalty => "Low-volatility chop regime (VIX < 18 penalty)",
+            Self::OpeningWhipsawPenalty => "Opening-session whipsaw window (09-10 ET penalty)",
         }
     }
 }
@@ -574,6 +633,195 @@ pub fn compute_opportunity_v2(inputs: &OpportunityInputs<'_>) -> OpportunityResu
     }
 }
 
+/// Inputs for the walk-forward validated `v3` multi-factor opportunity scorer.
+#[derive(Debug, Clone, Copy)]
+pub struct OpportunityV3Inputs {
+    pub price: Option<f64>,
+    pub support: Option<f64>,
+    pub resistance: Option<f64>,
+    pub sentiment: f64,
+    pub sentiment_sma: f64,
+    pub sample_count: u64,
+    pub effective_sample_size: f64,
+    pub sample_variance: Option<f64>,
+    pub news_sentiment: Option<f64>,
+    pub social_sentiment: Option<f64>,
+    pub sentiment_z_score: Option<f64>,
+    pub rvol: Option<f64>,
+    pub vix_price: Option<f64>,
+    pub pe_relative: Option<SectorRelativeScore>,
+    /// US/Eastern hour (`0..=23`) for opening-session whipsaw penalty; `None` skips session penalty.
+    pub et_hour: Option<u32>,
+}
+
+/// Walk-forward validated `v3` multi-factor opportunity scorer.
+///
+/// Compared to [`compute_opportunity_v2`]:
+/// - Retires the 3-bar falling-knife divergence rule.
+/// - Adds cross-channel News + Social consensus (`+20` / `-15` contradiction penalty).
+/// - Adds 28-day ticker-relative sentiment z-score shocks (`+20` / `+10`).
+/// - Adds hour-of-day relative volume absorption (`RVOL >= 1.2` -> `+15`).
+/// - Applies soft regime penalties (`-10` for `VIX < 18`, `-10` for `09-10 ET`) rather than
+///   hard bans so high-conviction multi-factor setups still fire in calm regimes.
+pub fn compute_opportunity_v3(inputs: &OpportunityV3Inputs) -> OpportunityResult {
+    let mut score: f64 = 0.0;
+    let mut items = Vec::with_capacity(9);
+
+    // 1. Price support & resistance structure
+    if let (Some(p), Some(sup)) = (inputs.price, inputs.support) {
+        let near_limit = sup * SUPPORT_NEAR_BAND;
+        if let Some(item) = classify_support_band(p, sup, near_limit) {
+            score += item.points_v3();
+            items.push(item);
+        }
+    }
+    if let Some(p) = inputs.price {
+        if let Some(item) = classify_resistance_penalty(p, inputs.support, inputs.resistance) {
+            score += item.points_v3();
+            items.push(item);
+        }
+    }
+
+    // 2. CI / sample-size gated sentiment crossover
+    let sentiment_sample_ok = inputs.sample_count >= MIN_SENTIMENT_POSTS
+        && inputs.effective_sample_size.is_finite()
+        && inputs.effective_sample_size >= MIN_EFFECTIVE_SAMPLE_SIZE;
+    let se = sentiment_standard_error(inputs.sample_count, inputs.sample_variance);
+
+    if sentiment_sample_ok && inputs.sentiment.is_finite() && inputs.sentiment_sma.is_finite() {
+        let margin = MIN_CROSSOVER_SPREAD.max(se);
+        let spread = inputs.sentiment - inputs.sentiment_sma;
+        if spread.is_finite() && spread > margin {
+            let item = if inputs.sentiment_sma > 0.0 {
+                ChecklistItem::BullishSentimentCrossoverPositiveSma
+            } else {
+                ChecklistItem::BullishSentimentCrossoverNegativeSma
+            };
+            score += item.points_v3();
+            items.push(item);
+        }
+    }
+
+    // 3. Cross-channel News + Social consensus (or active negative-news contradiction)
+    let news = inputs.news_sentiment.filter(|v| v.is_finite());
+    let social = inputs.social_sentiment.filter(|v| v.is_finite());
+    if let (Some(ns), Some(ss)) = (news, social) {
+        if ns > 0.0 && ss > 0.0 {
+            let item = ChecklistItem::NewsSocialConsensus;
+            score += item.points_v3();
+            items.push(item);
+        } else if ns < V3_NEGATIVE_NEWS_THRESHOLD {
+            let item = ChecklistItem::NegativeNewsContradiction;
+            score += item.points_v3();
+            items.push(item);
+        }
+    } else if let Some(ns) = news {
+        if ns < V3_NEGATIVE_NEWS_THRESHOLD {
+            let item = ChecklistItem::NegativeNewsContradiction;
+            score += item.points_v3();
+            items.push(item);
+        }
+    }
+
+    // 4. Ticker-relative 28d sentiment shock
+    if let Some(z) = inputs.sentiment_z_score.filter(|v| v.is_finite()) {
+        if z >= V3_STRONG_SENTIMENT_Z {
+            let item = ChecklistItem::StrongSentimentShock;
+            score += item.points_v3();
+            items.push(item);
+        } else if z >= V3_MODERATE_SENTIMENT_Z {
+            let item = ChecklistItem::ModerateSentimentShock;
+            score += item.points_v3();
+            items.push(item);
+        }
+    }
+
+    // 5. Hour-of-day relative volume absorption
+    if let Some(rvol) = inputs.rvol.filter(|v| v.is_finite()) {
+        if rvol >= V3_RVOL_ABSORPTION_THRESHOLD {
+            let item = ChecklistItem::VolumeAbsorption;
+            score += item.points_v3();
+            items.push(item);
+        }
+    }
+
+    // 6. Point-in-time sector-relative valuation
+    if let Some(pe_rel) = inputs.pe_relative {
+        let v = pe_rel.value();
+        if v.is_finite() {
+            if v > 0.0 {
+                let item = ChecklistItem::UndervaluedRelativeToSector;
+                score += item.points_v3();
+                items.push(item);
+            } else if v == 0.0 {
+                let item = ChecklistItem::FairlyValuedRelativeToSector;
+                score += item.points_v3();
+                items.push(item);
+            }
+        }
+    }
+
+    // 7. Soft regime penalties (demand stronger conviction in low-VIX chop / opening whipsaw)
+    if let Some(vix_val) = inputs.vix_price.filter(|v| v.is_finite() && *v > 0.0) {
+        if vix_val < V3_LOW_VIX_THRESHOLD {
+            let item = ChecklistItem::LowVixRegimePenalty;
+            score += item.points_v3();
+            items.push(item);
+        }
+    }
+    if let Some(hr) = inputs.et_hour {
+        if hr < V3_OPENING_WHIPSAW_END_ET_HOUR {
+            let item = ChecklistItem::OpeningWhipsawPenalty;
+            score += item.points_v3();
+            items.push(item);
+        }
+    }
+
+    let opportunity_pct = (score * 10.0).clamp(0.0, 100.0);
+
+    let class = if opportunity_pct >= 70.0 {
+        OpportunityClass::StrongBuy
+    } else if opportunity_pct >= 50.0 {
+        OpportunityClass::Accumulate
+    } else if opportunity_pct >= 30.0 {
+        OpportunityClass::HoldNeutral
+    } else {
+        OpportunityClass::CautionOverbought
+    };
+
+    let vix = inputs.vix_price.filter(|v| v.is_finite()).unwrap_or(15.0);
+    let strategy_kind = match class {
+        OpportunityClass::StrongBuy | OpportunityClass::Accumulate => {
+            if vix < 15.0 {
+                OpportunityStrategy::LongCallOption
+            } else if vix <= 22.0 {
+                OpportunityStrategy::LongSharesOrBullCallSpread
+            } else {
+                OpportunityStrategy::SellPutCreditSpreads
+            }
+        }
+        OpportunityClass::HoldNeutral => OpportunityStrategy::HoldOrSellCoveredCalls,
+        OpportunityClass::CautionOverbought => {
+            if vix > 22.0 {
+                OpportunityStrategy::SellCallCreditSpreads
+            } else {
+                OpportunityStrategy::ProtectLongsOrBuyPuts
+            }
+        }
+    };
+
+    OpportunityResult {
+        score: opportunity_pct,
+        class,
+        strategy_kind,
+        classification: class.as_str(),
+        color: class.color(),
+        strategy: strategy_kind.as_str(),
+        description: strategy_kind.description(),
+        items,
+    }
+}
+
 /// Filter raw buy signals so arrows only emit during regular market sessions
 /// (`is_open[i] == true`) with at least `cooldown_open_bars` regular-session bars
 /// separating consecutive emitted signals.
@@ -906,6 +1154,60 @@ mod tests {
             .contains(&ChecklistItem::PriceNearResistance));
         // 30 (crossover) + 20 (divergence) + 20 (PE) - 20 (resistance) = 50
         assert_eq!(at_resistance.score, 50.0);
+    }
+
+    #[test]
+    fn v3_rewards_consensus_shock_and_rvol_and_applies_soft_regime_penalties() {
+        // Support (+25) + news/social consensus (+20) + strong shock (+20) + RVOL (+15) = 80 -> StrongBuy
+        let strong = compute_opportunity_v3(&OpportunityV3Inputs {
+            price: Some(100.0),
+            support: Some(100.0),
+            resistance: Some(115.0),
+            sentiment: 0.2,
+            sentiment_sma: 0.2,
+            sample_count: 12,
+            effective_sample_size: 8.0,
+            sample_variance: Some(0.05),
+            news_sentiment: Some(0.25),
+            social_sentiment: Some(0.30),
+            sentiment_z_score: Some(1.2),
+            rvol: Some(1.4),
+            vix_price: Some(21.0),
+            pe_relative: None,
+            et_hour: Some(13),
+        });
+        assert_eq!(strong.score, 80.0);
+        assert_eq!(strong.class, OpportunityClass::StrongBuy);
+        assert!(strong.items.contains(&ChecklistItem::NewsSocialConsensus));
+        assert!(strong.items.contains(&ChecklistItem::StrongSentimentShock));
+        assert!(strong.items.contains(&ChecklistItem::VolumeAbsorption));
+
+        // Same setup in low-VIX (<18, -10) and opening whipsaw (10 ET, -10) -> 60 (still fires, downgraded)
+        let penalized = compute_opportunity_v3(&OpportunityV3Inputs {
+            price: Some(100.0),
+            support: Some(100.0),
+            resistance: Some(115.0),
+            sentiment: 0.2,
+            sentiment_sma: 0.2,
+            sample_count: 12,
+            effective_sample_size: 8.0,
+            sample_variance: Some(0.05),
+            news_sentiment: Some(0.25),
+            social_sentiment: Some(0.30),
+            sentiment_z_score: Some(1.2),
+            rvol: Some(1.4),
+            vix_price: Some(15.0),
+            pe_relative: None,
+            et_hour: Some(10),
+        });
+        assert_eq!(penalized.score, 60.0);
+        assert_eq!(penalized.class, OpportunityClass::Accumulate);
+        assert!(penalized
+            .items
+            .contains(&ChecklistItem::LowVixRegimePenalty));
+        assert!(penalized
+            .items
+            .contains(&ChecklistItem::OpeningWhipsawPenalty));
     }
 
     #[test]
@@ -1420,6 +1722,102 @@ mod kani_proofs {
                 assert!(item != ChecklistItem::BullishSentimentCrossoverPositiveSma);
                 assert!(item != ChecklistItem::BullishSentimentCrossoverNegativeSma);
                 assert!(item != ChecklistItem::BullishSentimentDivergence);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    #[kani::stub(sqrt_nonneg, stub_sqrt_nonneg)]
+    fn verify_compute_opportunity_v3_soundness_and_checklist_accounting() {
+        let price = if kani::any() {
+            Some(f64::from(kani::any::<f32>()))
+        } else {
+            None
+        };
+        let support = if kani::any() {
+            Some(f64::from(kani::any::<f32>()))
+        } else {
+            None
+        };
+        let resistance = if kani::any() {
+            Some(f64::from(kani::any::<f32>()))
+        } else {
+            None
+        };
+        let sentiment = f64::from(kani::any::<f32>());
+        let sentiment_sma = f64::from(kani::any::<f32>());
+        let sample_count: u64 = kani::any();
+        let effective_sample_size = f64::from(kani::any::<f32>());
+        let sample_variance = if kani::any() {
+            Some(f64::from(kani::any::<f32>()))
+        } else {
+            None
+        };
+        let news_sentiment = if kani::any() {
+            Some(f64::from(kani::any::<f32>()))
+        } else {
+            None
+        };
+        let social_sentiment = if kani::any() {
+            Some(f64::from(kani::any::<f32>()))
+        } else {
+            None
+        };
+        let sentiment_z_score = if kani::any() {
+            Some(f64::from(kani::any::<f32>()))
+        } else {
+            None
+        };
+        let rvol = if kani::any() {
+            Some(f64::from(kani::any::<f32>()))
+        } else {
+            None
+        };
+        let vix_price = if kani::any() {
+            Some(f64::from(kani::any::<f32>()))
+        } else {
+            None
+        };
+        let et_hour = if kani::any() {
+            Some(kani::any::<u32>() % 24)
+        } else {
+            None
+        };
+
+        let res = compute_opportunity_v3(&OpportunityV3Inputs {
+            price,
+            support,
+            resistance,
+            sentiment,
+            sentiment_sma,
+            sample_count,
+            effective_sample_size,
+            sample_variance,
+            news_sentiment,
+            social_sentiment,
+            sentiment_z_score,
+            rvol,
+            vix_price,
+            pe_relative: None,
+            et_hour,
+        });
+
+        assert!(res.score.is_finite() && res.score >= 0.0 && res.score <= 100.0);
+        let expected_raw: f64 = res.items.iter().map(|i| i.points_v3()).sum();
+        let expected_pct = (expected_raw * 10.0).clamp(0.0, 100.0);
+        assert!((res.score - expected_pct).abs() <= 1e-9);
+        assert_eq!(res.class.is_buy_signal(), res.score >= 50.0);
+
+        // Zero/low-sample hours must never emit crossover items, and divergence is retired in v3.
+        let low_sample = sample_count < MIN_SENTIMENT_POSTS
+            || !effective_sample_size.is_finite()
+            || effective_sample_size < MIN_EFFECTIVE_SAMPLE_SIZE;
+        for &item in &res.items {
+            assert!(item != ChecklistItem::BullishSentimentDivergence);
+            if low_sample {
+                assert!(item != ChecklistItem::BullishSentimentCrossoverPositiveSma);
+                assert!(item != ChecklistItem::BullishSentimentCrossoverNegativeSma);
             }
         }
     }

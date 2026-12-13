@@ -134,8 +134,8 @@ pub fn compute_v3_candidate_score(bar: &EvaluatedBar) -> f64 {
             ChecklistItem::BullishSentimentCrossoverNegativeSma => score += 10.0,
             ChecklistItem::UndervaluedRelativeToSector => score += 10.0,
             ChecklistItem::FairlyValuedRelativeToSector => score += 5.0,
-            // Explicitly drop 3-bar falling-knife divergence
-            ChecklistItem::BullishSentimentDivergence => {}
+            // Explicitly drop 3-bar falling-knife divergence and v3-only items (scored below)
+            _ => {}
         }
     }
 
@@ -436,6 +436,11 @@ pub fn evaluate_all(
 
     // 5. Proposed v3 candidate scorer variants (vs prod v2)
     let prod_hr = strategies[2].hit_rate;
+    let v3_prod_soft =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = b.prod_v3_opportunity.score;
+            (s >= 50.0).then_some(s)
+        });
     let v3_50 = collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
         let s = compute_v3_candidate_score(b);
         (s >= 50.0).then_some(s)
@@ -473,7 +478,8 @@ pub fn evaluate_all(
         });
 
     let v3_candidates = vec![
-        summarize_outcomes("prod:v2_score>=50 (ref)", &prod_50_outcomes, prod_hr),
+        summarize_outcomes("legacy:v2_score>=50 (ref)", &prod_50_outcomes, prod_hr),
+        summarize_outcomes("prod:v3_soft_regime>=50", &v3_prod_soft, prod_hr),
         summarize_outcomes("v3:core_score>=50", &v3_50, prod_hr),
         summarize_outcomes("v3:core_score>=60", &v3_60, prod_hr),
         summarize_outcomes("v3:core_score>=70", &v3_70, prod_hr),
@@ -485,7 +491,7 @@ pub fn evaluate_all(
 
     let v3_hr = v3_candidates[1].hit_rate;
     let v3_score_bins = slice_outcomes(
-        &v3_50,
+        &v3_prod_soft,
         |o| {
             if o.buy_score < 60.0 {
                 "50..59".to_string()
@@ -579,8 +585,8 @@ pub fn evaluate_all(
         train_days,
         test_days,
         cooldown_bars,
-        "wf_v3",
-        compute_v3_candidate_score,
+        "wf_v3_prod",
+        |b| b.prod_v3_opportunity.score,
     );
     let walk_forward_v3_guarded = run_walk_forward_with_scorer(
         timelines,
@@ -735,6 +741,16 @@ mod tests {
             has_catalyst_topic: true,
             vix_price: Some(20.0),
             prod_opportunity: OpportunityResult {
+                score: 50.0,
+                class: OpportunityClass::Accumulate,
+                strategy_kind: OpportunityStrategy::LongSharesOrBullCallSpread,
+                classification: "ACCUMULATE",
+                color: "teal",
+                strategy: "",
+                description: "",
+                items: items.clone(),
+            },
+            prod_v3_opportunity: OpportunityResult {
                 score: 50.0,
                 class: OpportunityClass::Accumulate,
                 strategy_kind: OpportunityStrategy::LongSharesOrBullCallSpread,

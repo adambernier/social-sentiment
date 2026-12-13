@@ -38,14 +38,26 @@ export default function OpportunityScanner({ state }: DashboardDataProps) {
         };
         const theme = colorMap[opp.color] || colorMap.slate;
 
-        const nearResistance = opp.checklist.some((s: string) => s.toLowerCase().includes("resistance"));
+        const has = (needle: string) =>
+          opp.checklist.some((s: string) => s.toLowerCase().includes(needle));
         const checklistItems = [
-          { key: "support", text: "Price near support zone", active: opp.checklist.some((s: string) => s.toLowerCase().includes("support")), penalty: false },
-          { key: "crossover", text: "Variance-gated bullish crossover", active: opp.checklist.some((s: string) => s.toLowerCase().includes("crossover")), penalty: false },
-          { key: "divergence", text: "Bullish sentiment divergence", active: opp.checklist.some((s: string) => s.toLowerCase().includes("divergence")), penalty: false },
-          { key: "valuation", text: "Favorable relative valuation", active: opp.checklist.some((s: string) => s.toLowerCase().includes("valued")), penalty: false },
-          ...(nearResistance
-            ? [{ key: "resistance", text: "Price near resistance (-20% penalty)", active: true, penalty: true }]
+          { key: "support", text: "Price near support zone", active: has("support"), penalty: false },
+          { key: "crossover", text: "Variance-gated bullish crossover", active: has("crossover"), penalty: false },
+          { key: "consensus", text: "News & social bullish consensus", active: has("consensus"), penalty: false },
+          { key: "shock", text: "28d ticker-relative sentiment shock", active: has("shock"), penalty: false },
+          { key: "rvol", text: "Volume absorption (RVOL ≥ 1.2×)", active: has("rvol"), penalty: false },
+          { key: "valuation", text: "Favorable relative valuation", active: has("valued"), penalty: false },
+          ...(has("resistance")
+            ? [{ key: "resistance", text: "Price near resistance (-15% penalty)", active: true, penalty: true }]
+            : []),
+          ...(has("contradicting")
+            ? [{ key: "neg-news", text: "Negative news contradiction (-15% penalty)", active: true, penalty: true }]
+            : []),
+          ...(has("low-volatility")
+            ? [{ key: "low-vix", text: "Low-VIX chop regime (-10% penalty)", active: true, penalty: true }]
+            : []),
+          ...(has("opening-session")
+            ? [{ key: "open-whipsaw", text: "Opening whipsaw window (-10% penalty)", active: true, penalty: true }]
             : []),
         ];
 

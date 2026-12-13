@@ -258,6 +258,12 @@ struct CorrelationBucket {
     effective_sample_size: Option<f64>,
     #[serde(rename = "sentimentZScore")]
     sentiment_z_score: Option<f64>,
+    #[serde(rename = "rvol", skip_serializing_if = "Option::is_none")]
+    rvol: Option<f64>,
+    #[serde(rename = "newsSentiment", skip_serializing_if = "Option::is_none")]
+    news_sentiment: Option<f64>,
+    #[serde(rename = "socialSentiment", skip_serializing_if = "Option::is_none")]
+    social_sentiment: Option<f64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1418,13 +1424,14 @@ async fn posts_handler(
     Ok(Json(posts))
 }
 
+use chrono_tz::America::New_York;
 use social_sentiment_math::{
     bounds::{effective_sample_size, sentiment_confidence_interval, DEFAULT_ALPHA},
     market::SectorRelativeScore,
     scoring::{
-        apply_signal_cooldown, compute_opportunity_v2, evaluate_triple_barrier, OpportunityInputs,
-        SIGNAL_COOLDOWN_OPEN_BARS, TRIPLE_BARRIER_DOWN_MULT, TRIPLE_BARRIER_HORIZON_OPEN_BARS,
-        TRIPLE_BARRIER_MIN_MOVE, TRIPLE_BARRIER_UP_MULT,
+        apply_signal_cooldown, compute_opportunity_v3, evaluate_triple_barrier,
+        OpportunityV3Inputs, SIGNAL_COOLDOWN_OPEN_BARS, TRIPLE_BARRIER_DOWN_MULT,
+        TRIPLE_BARRIER_HORIZON_OPEN_BARS, TRIPLE_BARRIER_MIN_MOVE, TRIPLE_BARRIER_UP_MULT,
     },
     timeseries::{
         compute_sentiment_macd, decayed_sentiment_series, pearson, percentile,
@@ -1432,9 +1439,10 @@ use social_sentiment_math::{
     },
 };
 
-/// Hours fetched prior to `cutoff` so signal SMA, MACD, trading-hour S/R, volatility,
-/// and cooldown state are warmed up and invariant to the user's selected `hours` window.
-const SIGNAL_WARMUP_HOURS: i64 = 120;
+/// Hours fetched prior to `cutoff` (`28 days = 672h`) so causal 28d sentiment z-scores,
+/// 20-day same-ET-hour RVOL, SMA, MACD, trading-hour S/R, volatility, and cooldown state
+/// are warmed up and invariant to the user's selected `hours` window.
+const SIGNAL_WARMUP_HOURS: i64 = 28 * 24;
 
 /// Fixed sentiment SMA period (hours) used by both the chart line and opportunity scoring,
 /// preventing historical buy arrows from flipping when switching UI timeframes.
@@ -1445,6 +1453,10 @@ const SIGNAL_SR_OPEN_BARS: usize = 24;
 const SIGNAL_SR_MIN_OPEN_BARS: usize = 4;
 const SIGNAL_VOL_OPEN_BARS: usize = 24;
 const SIGNAL_VOL_MIN_RETURNS: usize = 4;
+const BASELINE_Z_WINDOW_HOURS: usize = 28 * 24;
+const MIN_BASELINE_Z_SAMPLES: usize = 24;
+const RVOL_LOOKBACK_DAYS: usize = 20;
+const RVOL_MIN_SAMPLES: usize = 5;
 
 fn point_in_time_lookup<T: Copy>(
     series: &[(DateTime<Utc>, T)],
@@ -1452,6 +1464,32 @@ fn point_in_time_lookup<T: Copy>(
 ) -> Option<T> {
     let idx = series.partition_point(|(ts, _)| *ts <= target);
     idx.checked_sub(1).map(|i| series[i].1)
+}
+
+fn causal_z_score(
+    current: f64,
+    window: &std::collections::VecDeque<f64>,
+    min_samples: usize,
+) -> Option<f64> {
+    if !current.is_finite() || window.len() < min_samples {
+        return None;
+    }
+    let n = window.len() as f64;
+    let mean = window.iter().sum::<f64>() / n;
+    let var = window
+        .iter()
+        .map(|v| {
+            let d = *v - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (n - 1.0).max(1.0);
+    let std = var.sqrt();
+    if !std.is_finite() || std < 1e-6 {
+        return None;
+    }
+    let z = (current - mean) / std;
+    z.is_finite().then_some(z)
 }
 
 #[derive(Debug, Clone)]
@@ -1462,6 +1500,11 @@ struct BucketAccum {
     weighted_signal: f64,
     unweighted_signal_sum: f64,
     unweighted_signal_sq_sum: f64,
+    news_total_weighted: f64,
+    news_weighted_signal: f64,
+    social_total_weighted: f64,
+    social_weighted_signal: f64,
+    volume: Option<f64>,
 }
 
 /// Populate decayed sentiment, fixed-window SMA/MACD, trailing regular-session S/R,
@@ -1562,27 +1605,48 @@ fn evaluate_signal_timeline(
         }
     }
 
-    // 5. Point-in-time CI-gated & resistance-aware opportunity scoring
+    // 5. Point-in-time v3 multi-factor opportunity scoring (causal z-score, RVOL, news/social consensus)
     let mut raw_buy = vec![false; n];
     let mut last_opp = None;
-    let mut recent_open_prices: Vec<f64> = Vec::with_capacity(n);
+    let mut prior_active_sent: std::collections::VecDeque<f64> =
+        std::collections::VecDeque::with_capacity(BASELINE_Z_WINDOW_HOURS + 1);
+    let mut prior_vol_by_et_hour: std::collections::HashMap<u32, std::collections::VecDeque<f64>> =
+        std::collections::HashMap::new();
 
     for i in 0..n {
-        if is_open[i] {
-            if let Some(p) = raw_prices[i].filter(|v| v.is_finite() && *v > 0.0) {
-                recent_open_prices.push(p);
-            }
-        }
-        let price_window_start = recent_open_prices.len().saturating_sub(3);
-        let prev_prices = &recent_open_prices[price_window_start..];
-        let sent_start = i.saturating_sub(2);
-        let prev_sentiments = &decayed[sent_start..=i];
+        let et_hour = accum[i].bucket_time.with_timezone(&New_York).hour();
+        let news_sentiment = (accum[i].news_total_weighted > 0.0)
+            .then_some(accum[i].news_weighted_signal / accum[i].news_total_weighted);
+        let social_sentiment = (accum[i].social_total_weighted > 0.0)
+            .then_some(accum[i].social_weighted_signal / accum[i].social_total_weighted);
+        let sentiment_z = raw_sentiment[i]
+            .and_then(|s| causal_z_score(s, &prior_active_sent, MIN_BASELINE_Z_SAMPLES));
+        let rvol = if is_open[i] {
+            accum[i]
+                .volume
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .and_then(|v| {
+                    let hist = prior_vol_by_et_hour.get(&et_hour)?;
+                    if hist.len() < RVOL_MIN_SAMPLES {
+                        return None;
+                    }
+                    let mean = hist.iter().sum::<f64>() / hist.len() as f64;
+                    (mean > 0.0 && mean.is_finite()).then_some(v / mean)
+                })
+        } else {
+            None
+        };
+
+        buckets[i].news_sentiment = news_sentiment;
+        buckets[i].social_sentiment = social_sentiment;
+        buckets[i].sentiment_z_score = sentiment_z;
+        buckets[i].rvol = rvol;
 
         let pit_vix = point_in_time_lookup(vix_history, accum[i].bucket_time);
         let pit_pe = point_in_time_lookup(pe_history, accum[i].bucket_time);
         let (bucket_sup, bucket_res) = trailing_sr[i].unzip();
 
-        let opp = compute_opportunity_v2(&OpportunityInputs {
+        let opp = compute_opportunity_v3(&OpportunityV3Inputs {
             price: raw_prices[i],
             support: bucket_sup,
             resistance: bucket_res,
@@ -1591,10 +1655,13 @@ fn evaluate_signal_timeline(
             sample_count: sample_counts[i],
             effective_sample_size: eff_sizes[i],
             sample_variance: sample_vars[i],
+            news_sentiment,
+            social_sentiment,
+            sentiment_z_score: sentiment_z,
+            rvol,
             vix_price: pit_vix,
             pe_relative: pit_pe,
-            prev_prices,
-            prev_sentiments,
+            et_hour: is_open[i].then_some(et_hour),
         });
 
         buckets[i].buy_score = Some(opp.score);
@@ -1609,6 +1676,23 @@ fn evaluate_signal_timeline(
                 description: opp.description.to_string(),
                 checklist: opp.checklist_strings(),
             });
+        }
+
+        // Update strictly-prior causal buffers AFTER evaluating bar `i`.
+        if let Some(s) = raw_sentiment[i] {
+            if prior_active_sent.len() == BASELINE_Z_WINDOW_HOURS {
+                prior_active_sent.pop_front();
+            }
+            prior_active_sent.push_back(s);
+        }
+        if is_open[i] {
+            if let Some(v) = accum[i].volume.filter(|v| v.is_finite() && *v > 0.0) {
+                let hist = prior_vol_by_et_hour.entry(et_hour).or_default();
+                if hist.len() == RVOL_LOOKBACK_DAYS {
+                    hist.pop_front();
+                }
+                hist.push_back(v);
+            }
         }
     }
 
@@ -1701,7 +1785,15 @@ const HOT_POSTS_HOURLY_SQL: &str = r#"
         COALESCE(SUM(derived.weight * derived.signal), 0.0)::DOUBLE PRECISION
             AS weighted_signal_sum,
         COALESCE(SUM(derived.signal), 0.0)::DOUBLE PRECISION AS signal_sum,
-        COALESCE(SUM(derived.signal * derived.signal), 0.0)::DOUBLE PRECISION AS signal_sq_sum
+        COALESCE(SUM(derived.signal * derived.signal), 0.0)::DOUBLE PRECISION AS signal_sq_sum,
+        COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('finnhub', 'alpaca')), 0.0)::DOUBLE PRECISION
+            AS news_total_weighted,
+        COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('finnhub', 'alpaca')), 0.0)::DOUBLE PRECISION
+            AS news_weighted_signal,
+        COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION
+            AS social_total_weighted,
+        COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION
+            AS social_weighted_signal
     FROM posts AS p
     CROSS JOIN LATERAL (
         SELECT
@@ -1913,6 +2005,7 @@ async fn correlation_handler(
                     symbol,
                     bucket_hour,
                     close_price,
+                    last_volume::DOUBLE PRECISION AS volume,
                     had_regular_session AS is_market_open,
                     last_observed_at
                 FROM market_hourly_facts
@@ -1924,6 +2017,7 @@ async fn correlation_handler(
                     symbol,
                     date_trunc('hour', timestamp, 'UTC') AS bucket_hour,
                     (array_agg(price ORDER BY timestamp DESC))[1] AS close_price,
+                    (array_agg(volume ORDER BY timestamp DESC))[1]::DOUBLE PRECISION AS volume,
                     bool_or(market_session = 'regular') AS is_market_open,
                     MAX(timestamp) AS last_observed_at
                 FROM stock_quotes
@@ -1936,6 +2030,8 @@ async fn correlation_handler(
                     bucket_hour,
                     (array_agg(close_price ORDER BY last_observed_at DESC))[1]
                         AS close_price,
+                    (array_agg(volume ORDER BY last_observed_at DESC))[1]
+                        AS volume,
                     bool_or(is_market_open) AS is_market_open
                 FROM hourly_sources
                 GROUP BY symbol, bucket_hour
@@ -1945,6 +2041,7 @@ async fn correlation_handler(
                     symbol,
                     bucket_hour,
                     close_price,
+                    volume,
                     is_market_open,
                     lag(bucket_hour) OVER (
                         PARTITION BY symbol ORDER BY bucket_hour
@@ -1958,6 +2055,7 @@ async fn correlation_handler(
                 symbol,
                 bucket_hour,
                 close_price AS price,
+                volume,
                 CASE
                     WHEN previous_hour = bucket_hour - INTERVAL '1 hour'
                          AND previous_close <> 0
@@ -2005,7 +2103,15 @@ async fn correlation_handler(
                     )::double precision AS total_weight_sq,
                     COALESCE(SUM(weighted_signal_sum), 0.0)::double precision AS weighted_signal_sum,
                     COALESCE(SUM(signal_sum), 0.0)::double precision AS signal_sum,
-                    COALESCE(SUM(signal_sq_sum), 0.0)::double precision AS signal_sq_sum
+                    COALESCE(SUM(signal_sq_sum), 0.0)::double precision AS signal_sq_sum,
+                    COALESCE(SUM(weight_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca')), 0.0)::double precision
+                        AS news_total_weighted,
+                    COALESCE(SUM(weighted_signal_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca')), 0.0)::double precision
+                        AS news_weighted_signal,
+                    COALESCE(SUM(weight_sum) FILTER (WHERE platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::double precision
+                        AS social_total_weighted,
+                    COALESCE(SUM(weighted_signal_sum) FILTER (WHERE platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::double precision
+                        AS social_weighted_signal
                 FROM hourly_sentiment_facts
                 WHERE symbol = $1 AND bucket_hour >= $2
                   AND ($3::TEXT IS NULL OR platform = $3)
@@ -2035,7 +2141,11 @@ async fn correlation_handler(
                     (legacy.positive_weighted - legacy.negative_weighted)::double precision
                         AS weighted_signal_sum,
                     (legacy.positive_count - legacy.negative_count)::double precision AS signal_sum,
-                    (legacy.positive_count + legacy.negative_count)::double precision AS signal_sq_sum
+                    (legacy.positive_count + legacy.negative_count)::double precision AS signal_sq_sum,
+                    0.0::double precision AS news_total_weighted,
+                    0.0::double precision AS news_weighted_signal,
+                    0.0::double precision AS social_total_weighted,
+                    0.0::double precision AS social_weighted_signal
                 FROM hourly_sentiment_agg AS legacy
                 WHERE legacy.symbol = $1
                   AND legacy.bucket_hour >= $2
@@ -2059,6 +2169,10 @@ async fn correlation_handler(
                 weighted_signal_sum,
                 signal_sum,
                 signal_sq_sum,
+                news_total_weighted,
+                news_weighted_signal,
+                social_total_weighted,
+                social_weighted_signal,
                 (weighted_signal_sum / NULLIF(total_weighted, 0))::double precision AS sentiment_index
             FROM canonical
             UNION ALL
@@ -2075,6 +2189,10 @@ async fn correlation_handler(
                 weighted_signal_sum,
                 signal_sum,
                 signal_sq_sum,
+                news_total_weighted,
+                news_weighted_signal,
+                social_total_weighted,
+                social_weighted_signal,
                 (weighted_signal_sum / NULLIF(total_weighted, 0))::double precision AS sentiment_index
             FROM legacy
             ORDER BY bucket_hour
@@ -2281,6 +2399,11 @@ async fn correlation_handler(
             weighted_signal: 0.0,
             unweighted_signal_sum: 0.0,
             unweighted_signal_sq_sum: 0.0,
+            news_total_weighted: 0.0,
+            news_weighted_signal: 0.0,
+            social_total_weighted: 0.0,
+            social_weighted_signal: 0.0,
+            volume: None,
         });
         full_buckets.push(CorrelationBucket {
             timestamp: ts_str,
@@ -2315,6 +2438,9 @@ async fn correlation_handler(
             signal_horizon_bars: None,
             effective_sample_size: None,
             sentiment_z_score: None,
+            rvol: None,
+            news_sentiment: None,
+            social_sentiment: None,
         });
     }
 
@@ -2331,6 +2457,7 @@ async fn correlation_handler(
         let sym: String = row.get("symbol");
         let b_hour: DateTime<Utc> = row.get("bucket_hour");
         let price: f64 = row.get("price");
+        let volume: Option<f64> = row.get("volume");
         let price_change: Option<f64> = row.get("price_change");
         let is_market_open: bool = row.get("is_market_open");
 
@@ -2349,6 +2476,7 @@ async fn correlation_handler(
                 full_buckets[idx].price_change = price_change;
                 full_buckets[idx].raw_price = Some(price);
                 full_buckets[idx].is_market_open = is_market_open;
+                accum[idx].volume = volume;
             }
         } else if primary_future_symbol.as_deref() == Some(&sym) {
             future_market_data.push(HourlyMarketRow {
@@ -2407,6 +2535,10 @@ async fn correlation_handler(
             accum[idx].weighted_signal = ws;
             accum[idx].unweighted_signal_sum = row.get("signal_sum");
             accum[idx].unweighted_signal_sq_sum = row.get("signal_sq_sum");
+            accum[idx].news_total_weighted = row.get("news_total_weighted");
+            accum[idx].news_weighted_signal = row.get("news_weighted_signal");
+            accum[idx].social_total_weighted = row.get("social_total_weighted");
+            accum[idx].social_weighted_signal = row.get("social_weighted_signal");
         }
     }
 
@@ -2427,11 +2559,16 @@ async fn correlation_handler(
             accum[idx].weighted_signal += row.get::<f64, _>("weighted_signal_sum");
             accum[idx].unweighted_signal_sum += row.get::<f64, _>("signal_sum");
             accum[idx].unweighted_signal_sq_sum += row.get::<f64, _>("signal_sq_sum");
+            accum[idx].news_total_weighted += row.get::<f64, _>("news_total_weighted");
+            accum[idx].news_weighted_signal += row.get::<f64, _>("news_weighted_signal");
+            accum[idx].social_total_weighted += row.get::<f64, _>("social_total_weighted");
+            accum[idx].social_weighted_signal += row.get::<f64, _>("social_weighted_signal");
         }
     }
 
     // 4. Evaluate decayed sentiment, fixed SMA/MACD, trailing S/R, volatility,
-    //    point-in-time CI-gated opportunity scores, cooldown, and triple-barrier outcomes.
+    //    causal 28d z-score & RVOL, point-in-time v3 opportunity scores, cooldown,
+    //    and triple-barrier outcomes.
     let current_opp =
         evaluate_signal_timeline(&mut full_buckets, &accum, &vix_history, &pe_history);
 
@@ -2439,9 +2576,9 @@ async fn correlation_handler(
     let display_start = full_buckets.len().saturating_sub(hours as usize + 1);
     let mut buckets = full_buckets.split_off(display_start);
 
-    // 5b. Populate per-ticker 28-day standardized sentiment z-scores
+    // 5b. Backfill 28-day z-score only if causal window had <24 warmup samples
     for b in &mut buckets {
-        if b.positive + b.neutral + b.negative > 0 {
+        if b.sentiment_z_score.is_none() && b.positive + b.neutral + b.negative > 0 {
             b.sentiment_z_score = compute_sentiment_z_score(b.sentiment_index, sentiment_baseline);
         }
     }
@@ -2772,6 +2909,11 @@ mod tests {
                 unweighted_signal_sum: n * sig_mean,
                 unweighted_signal_sq_sum: n * sig_mean * sig_mean
                     + if n > 1.0 { 0.05 * n } else { 0.0 },
+                news_total_weighted: if pos > 0 { 1.8 } else { 0.0 },
+                news_weighted_signal: if pos > 0 { 1.8 * sig_mean } else { 0.0 },
+                social_total_weighted: if n > 0.0 { n * w } else { 0.0 },
+                social_weighted_signal: if n > 0.0 { n * w * sig_mean } else { 0.0 },
+                volume: is_open.then_some(1_000_000.0 + (i % 7) as f64 * 100_000.0),
             });
             buckets.push(CorrelationBucket {
                 timestamp: t.to_rfc3339().replace("+00:00", "Z"),
@@ -2806,6 +2948,9 @@ mod tests {
                 signal_horizon_bars: None,
                 effective_sample_size: None,
                 sentiment_z_score: None,
+                rvol: None,
+                news_sentiment: None,
+                social_sentiment: None,
             });
         }
         (buckets, accum)
@@ -2816,9 +2961,9 @@ mod tests {
         let start = DateTime::parse_from_rfc3339("2026-08-01T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let total = 300usize; // > 168 + SIGNAL_WARMUP_HOURS (120)
+        let total = 900usize; // > 168 + SIGNAL_WARMUP_HOURS (672)
         let (full_buckets, full_accum) = sample_timeline(start, total);
-        let vix_hist = vec![(start, 16.0)];
+        let vix_hist = vec![(start, 20.0)];
         let pe_hist = vec![(start, SectorRelativeScore::from_stored(0.25).unwrap())];
 
         // Simulate `hours = 168` (warmup 120 + display 169 = 289)
