@@ -34,6 +34,8 @@ pub struct EvalReport {
     pub walk_forward_v3: WalkForwardSummary,
     pub walk_forward_v3_guarded: WalkForwardSummary,
     pub walk_forward_v3_self_audit: WalkForwardSummary,
+    pub walk_forward_v3_lead_hard: WalkForwardSummary,
+    pub walk_forward_v3_lead_soft: WalkForwardSummary,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -623,6 +625,22 @@ pub fn evaluate_all(
             let s = b.prod_v3_opportunity.score;
             (s >= 50.0 && b.trailing_lead_r.is_some_and(|r| r >= 0.10)).then_some(s)
         });
+    let t33_lead_soft_pen15 =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let mut s = b.prod_v3_opportunity.score;
+            if b.trailing_lead_r.is_some_and(|r| r < 0.10) {
+                s = (s - 15.0).max(0.0);
+            }
+            (s >= 50.0).then_some(s)
+        });
+    let t33_lead_soft_pen25 =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let mut s = b.prod_v3_opportunity.score;
+            if b.trailing_lead_r.is_some_and(|r| r < 0.10) {
+                s = (s - 25.0).max(0.0);
+            }
+            (s >= 50.0).then_some(s)
+        });
     let t33_lead_beats_lag =
         collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
             let s = b.prod_v3_opportunity.score;
@@ -690,17 +708,58 @@ pub fn evaluate_all(
                     .is_some_and(|(hr, _)| hr < 0.35);
             (lead_ok && !cold).then_some(s)
         });
+    let t33_lead10_conformal_35 =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = b.prod_v3_opportunity.score;
+            if s < 50.0 || !b.trailing_lead_r.is_some_and(|r| r >= 0.10) {
+                return None;
+            }
+            let p_hat = (s / 100.0).clamp(0.0, 1.0);
+            let pass = causal_mondrian_bad_threshold(&v3_hist_all, b.bucket_time, 28, 0.35, 8)
+                .is_none_or(|q_bad| p_hat > q_bad);
+            pass.then_some(s)
+        });
+    let t33_lead10_conformal_25 =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = b.prod_v3_opportunity.score;
+            if s < 50.0 || !b.trailing_lead_r.is_some_and(|r| r >= 0.10) {
+                return None;
+            }
+            let p_hat = (s / 100.0).clamp(0.0, 1.0);
+            let pass = causal_mondrian_bad_threshold(&v3_hist_all, b.bucket_time, 28, 0.25, 8)
+                .is_none_or(|q_bad| p_hat > q_bad);
+            pass.then_some(s)
+        });
+    let t33_soft15_conformal_25 =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let mut s = b.prod_v3_opportunity.score;
+            if b.trailing_lead_r.is_some_and(|r| r < 0.10) {
+                s = (s - 15.0).max(0.0);
+            }
+            if s < 50.0 {
+                return None;
+            }
+            let p_hat = (s / 100.0).clamp(0.0, 1.0);
+            let pass = causal_mondrian_bad_threshold(&v3_hist_all, b.bucket_time, 28, 0.25, 8)
+                .is_none_or(|q_bad| p_hat > q_bad);
+            pass.then_some(s)
+        });
 
     let predictability_gates = vec![
         summarize_outcomes("prod:v3_soft_regime (ref)", &v3_prod_soft, v3_hr),
         summarize_outcomes("t33:lead_r>0", &t33_lead_pos, v3_hr),
-        summarize_outcomes("t33:lead_r>=0.10", &t33_lead_10, v3_hr),
+        summarize_outcomes("t33:lead_r>=0.10 (Opt A)", &t33_lead_10, v3_hr),
+        summarize_outcomes("t33:lead_pen15 (Opt B)", &t33_lead_soft_pen15, v3_hr),
+        summarize_outcomes("t33:lead_pen25 (Opt B+)", &t33_lead_soft_pen25, v3_hr),
         summarize_outcomes("t33:lead_beats_lag", &t33_lead_beats_lag, v3_hr),
         summarize_outcomes("t52:ticker_audit_block", &t52_self_audit_block, v3_hr),
         summarize_outcomes("t52:ticker_audit_pen15", &t52_self_audit_pen15, v3_hr),
         summarize_outcomes("t52:mondrian_conformal_35", &t52_mondrian_35, v3_hr),
         summarize_outcomes("t52:mondrian_conformal_25", &t52_mondrian_25, v3_hr),
         summarize_outcomes("t33+t52:lead>0+audit_blk", &t33_t52_combo, v3_hr),
+        summarize_outcomes("t33+t52:lead10+conf_35", &t33_lead10_conformal_35, v3_hr),
+        summarize_outcomes("t33+t52:lead10+conf_25", &t33_lead10_conformal_25, v3_hr),
+        summarize_outcomes("t33+t52:pen15+conf_25", &t33_soft15_conformal_25, v3_hr),
     ];
 
     let v3_score_bins = slice_outcomes(
@@ -852,6 +911,39 @@ pub fn evaluate_all(
         },
     );
 
+    let walk_forward_v3_lead_hard = run_walk_forward_with_scorer(
+        timelines,
+        eval_start,
+        eval_end,
+        train_days,
+        test_days,
+        cooldown_bars,
+        "wf_v3_ldA",
+        |b| {
+            if b.trailing_lead_r.is_some_and(|r| r >= 0.10) {
+                b.prod_v3_opportunity.score
+            } else {
+                0.0
+            }
+        },
+    );
+    let walk_forward_v3_lead_soft = run_walk_forward_with_scorer(
+        timelines,
+        eval_start,
+        eval_end,
+        train_days,
+        test_days,
+        cooldown_bars,
+        "wf_v3_ldB",
+        |b| {
+            let mut s = b.prod_v3_opportunity.score;
+            if b.trailing_lead_r.is_some_and(|r| r < 0.10) {
+                s = (s - 15.0).max(0.0);
+            }
+            s
+        },
+    );
+
     EvalReport {
         eval_start,
         eval_end,
@@ -875,6 +967,8 @@ pub fn evaluate_all(
         walk_forward_v3,
         walk_forward_v3_guarded,
         walk_forward_v3_self_audit,
+        walk_forward_v3_lead_hard,
+        walk_forward_v3_lead_soft,
     }
 }
 

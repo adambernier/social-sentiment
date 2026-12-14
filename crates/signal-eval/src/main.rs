@@ -329,8 +329,9 @@ async fn main() -> Result<()> {
         report.walk_forward.oos_calibrated.clone(),
         report.walk_forward_v3.oos_fixed_50.clone(),
         report.walk_forward_v3.oos_calibrated.clone(),
+        report.walk_forward_v3_lead_hard.oos_fixed_50.clone(),
+        report.walk_forward_v3_lead_soft.oos_fixed_50.clone(),
         report.walk_forward_v3_self_audit.oos_fixed_50.clone(),
-        report.walk_forward_v3_self_audit.oos_calibrated.clone(),
         report.walk_forward_v3_guarded.oos_fixed_50.clone(),
         report.walk_forward_v3_guarded.oos_calibrated.clone(),
     ];
