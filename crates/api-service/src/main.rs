@@ -1,5 +1,6 @@
 mod admin;
 mod api_error;
+mod conformal_cal;
 mod docs;
 mod global_context;
 
@@ -28,6 +29,7 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing::{error, info, warn};
 
 const DEFAULT_STATS_CACHE_TTL_SECONDS: u64 = 15;
+const DEFAULT_CONFORMAL_CACHE_TTL_SECONDS: u64 = 600;
 
 #[derive(Clone)]
 pub(crate) struct TtlCache<T> {
@@ -84,6 +86,14 @@ fn stats_cache_ttl_from_env() -> Duration {
     Duration::from_secs(seconds)
 }
 
+fn conformal_cache_ttl_from_env() -> Duration {
+    let seconds = std::env::var("API_CONFORMAL_CACHE_TTL_SECONDS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_CONFORMAL_CACHE_TTL_SECONDS);
+    Duration::from_secs(seconds)
+}
+
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) pool: PgPool,
@@ -93,6 +103,7 @@ pub(crate) struct AppState {
     pub(crate) global_context_enabled: bool,
     pub(crate) leaderboard_cache: TtlCache<Vec<LeaderboardEntry>>,
     sources_cache: TtlCache<Vec<SourceHealth>>,
+    conformal_cache: TtlCache<conformal_cal::ConformalCalibrationSnapshot>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -268,6 +279,15 @@ struct CorrelationBucket {
     days_to_earnings: Option<i32>,
     #[serde(rename = "trailingLeadR", skip_serializing_if = "Option::is_none")]
     trailing_lead_r: Option<f64>,
+    #[serde(rename = "conformalTier", skip_serializing_if = "Option::is_none")]
+    conformal_tier: Option<String>,
+    #[serde(
+        rename = "conformalThresholdPct",
+        skip_serializing_if = "Option::is_none"
+    )]
+    conformal_threshold_pct: Option<f64>,
+    #[serde(rename = "calibratedHitProb", skip_serializing_if = "Option::is_none")]
+    calibrated_hit_prob: Option<f64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -381,6 +401,11 @@ struct CorrelationResponse {
         default
     )]
     recent_sec_filings: Vec<SecFilingSummary>,
+    #[serde(
+        rename = "conformalCalibration",
+        skip_serializing_if = "Option::is_none"
+    )]
+    conformal_calibration: Option<conformal_cal::ConformalCalibrationSummary>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2666,6 +2691,9 @@ async fn correlation_handler(
             social_sentiment: None,
             days_to_earnings: None,
             trailing_lead_r: None,
+            conformal_tier: None,
+            conformal_threshold_pct: None,
+            calibrated_hit_prob: None,
         });
     }
 
@@ -2932,6 +2960,38 @@ async fn correlation_handler(
         format!("Requested history begins before {boundary}; earlier buckets are reported as unavailable zeros.")
     });
 
+    // 10. Strictly causal Mondrian conformal tiering & calibrated hit probability (Track 5.2)
+    let conformal_calibration =
+        if let Some(snapshot) = get_or_refresh_conformal_snapshot(&state).await {
+            for bucket in &mut buckets {
+                if bucket.buy_signal != Some(true) {
+                    continue;
+                }
+                let Some(score) = bucket.buy_score else {
+                    continue;
+                };
+                let Ok(ts) = DateTime::parse_from_rfc3339(&bucket.timestamp)
+                    .map(|dt| dt.with_timezone(&Utc))
+                else {
+                    continue;
+                };
+                let (q_bad, _) = snapshot.q_bad_at(ts, conformal_cal::CONFORMAL_WINDOW_DAYS);
+                let tier = social_sentiment_math::conformal::evaluate_conformal_signal_tier(
+                    score,
+                    bucket.trailing_lead_r,
+                    q_bad,
+                );
+                bucket.conformal_tier = Some(tier.as_str().to_string());
+                bucket.conformal_threshold_pct = q_bad.map(|q| q * 100.0);
+                bucket.calibrated_hit_prob =
+                    snapshot.calibrated_hit_prob_at(ts, tier).map(|(p, _, _)| p);
+            }
+            let latest_lead_r = buckets.last().and_then(|b| b.trailing_lead_r);
+            Some(snapshot.summarize_at(now, current_opp.as_ref().map(|o| o.score), latest_lead_r))
+        } else {
+            None
+        };
+
     Ok(Json(CorrelationResponse {
         data: buckets,
         closed_regions,
@@ -2956,7 +3016,40 @@ async fn correlation_handler(
         coverage_notice,
         next_earnings,
         recent_sec_filings,
+        conformal_calibration,
     }))
+}
+
+async fn get_or_refresh_conformal_snapshot(
+    state: &AppState,
+) -> Option<conformal_cal::ConformalCalibrationSnapshot> {
+    if let Some(cached) = state.conformal_cache.get().await {
+        return Some(cached);
+    }
+    match conformal_cal::build_conformal_snapshot(&state.pool, &state.vix_symbol).await {
+        Ok(snapshot) => {
+            state.conformal_cache.set(snapshot.clone()).await;
+            Some(snapshot)
+        }
+        Err(error) => {
+            warn!(%error, "failed to compute conformal calibration snapshot");
+            None
+        }
+    }
+}
+
+async fn conformal_calibration_handler(
+    State(state): State<AppState>,
+) -> Result<Json<conformal_cal::ConformalCalibrationSummary>, (StatusCode, String)> {
+    let snapshot = get_or_refresh_conformal_snapshot(&state)
+        .await
+        .ok_or_else(|| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "conformal calibration snapshot unavailable".to_string(),
+            )
+        })?;
+    Ok(Json(snapshot.summarize_at(Utc::now(), None, None)))
 }
 
 async fn postgres_listener(database_dsn: String, post_events: broadcast::Sender<String>) {
@@ -3041,6 +3134,7 @@ async fn main() -> Result<()> {
         post_events.clone(),
     ));
     let cache_ttl = stats_cache_ttl_from_env();
+    let conformal_ttl = conformal_cache_ttl_from_env();
     let state = AppState {
         pool,
         post_events,
@@ -3049,6 +3143,7 @@ async fn main() -> Result<()> {
         global_context_enabled: config.global_context_enabled,
         leaderboard_cache: TtlCache::new(cache_ttl),
         sources_cache: TtlCache::new(cache_ttl),
+        conformal_cache: TtlCache::new(conformal_ttl),
     };
 
     let mut app = Router::new()
@@ -3064,6 +3159,7 @@ async fn main() -> Result<()> {
         .route("/api/stats/leaderboard", get(leaderboard_handler))
         .route("/api/stats/sources", get(sources_handler))
         .route("/api/stats/calibration", get(calibration_handler))
+        .route("/api/stats/conformal", get(conformal_calibration_handler))
         .route("/api/stats/market", get(market_handler))
         .route("/api/stats/market/latest", get(latest_market_handler))
         .route("/api/stats/market/delta", get(market_delta_handler))
@@ -3185,6 +3281,9 @@ mod tests {
                 social_sentiment: None,
                 days_to_earnings: None,
                 trailing_lead_r: None,
+                conformal_tier: None,
+                conformal_threshold_pct: None,
+                calibrated_hit_prob: None,
             });
         }
         (buckets, accum)

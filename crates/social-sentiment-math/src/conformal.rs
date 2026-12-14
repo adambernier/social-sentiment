@@ -9,6 +9,95 @@
 //!   from `raw_post_archive_staging` (`cohort = 'probability'`).
 
 use crate::postprocess::{select_topic_index, SentimentLabel};
+use crate::scoring::V3_MIN_LEAD_CORRELATION;
+use crate::timeseries::sqrt_nonneg;
+
+/// Default miscoverage level `alpha` for the Mondrian false-alarm ceiling (`1 - alpha = 65%`).
+pub const DEFAULT_MONDRIAN_BAD_ALPHA: f64 = 0.35;
+/// Minimum resolved losing (`Bad`) signals required in the trailing window before computing `q_bad`.
+pub const DEFAULT_MONDRIAN_MIN_BAD_SAMPLES: usize = 8;
+/// 95% two-sided normal quantile (`Phi^-1(0.975)`) used for Wilson score intervals.
+pub const WILSON_Z_95: f64 = 1.959_963_984_540_054;
+
+/// Two-tier Mondrian conformal conviction classification for a `v3` buy signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConformalSignalTier {
+    /// Clears `score >= 50`, `trailing_lead_r >= 0.10`, and strictly exceeds the trailing
+    /// Mondrian false-alarm quantile `q_bad` (`score / 100 > q_bad`).
+    HighConviction,
+    /// Clears `score >= 50`, but either does not exceed `q_bad`, lacks leading sentiment
+    /// (`trailing_lead_r < 0.10`), or lacks enough trailing calibration history.
+    Standard,
+    /// Below the `score >= 50` buy threshold.
+    Abstain,
+}
+
+impl ConformalSignalTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HighConviction => "high_conviction",
+            Self::Standard => "standard",
+            Self::Abstain => "abstain",
+        }
+    }
+}
+
+/// Compute the Mondrian false-alarm score ceiling `q_bad` from a sorted non-decreasing
+/// slice of trailing losing-signal scores in `[0.0, 1.0]`, returning `None` when fewer
+/// than `min_samples` losing signals exist.
+pub fn mondrian_bad_score_threshold(
+    sorted_bad_scores: &[f64],
+    alpha: f64,
+    min_samples: usize,
+) -> Option<f64> {
+    if sorted_bad_scores.len() < min_samples {
+        return None;
+    }
+    split_conformal_quantile(sorted_bad_scores, alpha)
+}
+
+/// Classify a `v3` signal into `HighConviction`, `Standard`, or `Abstain` using its
+/// score (`0..=100`), causal 28d lead correlation, and trailing Mondrian false-alarm ceiling `q_bad`.
+pub fn evaluate_conformal_signal_tier(
+    score_pct: f64,
+    trailing_lead_r: Option<f64>,
+    q_bad: Option<f64>,
+) -> ConformalSignalTier {
+    if !score_pct.is_finite() || score_pct < 50.0 {
+        return ConformalSignalTier::Abstain;
+    }
+    let p_hat = (score_pct / 100.0).clamp(0.0, 1.0);
+    let lead_ok = trailing_lead_r.is_some_and(|r| r.is_finite() && r >= V3_MIN_LEAD_CORRELATION);
+    let conformal_ok =
+        q_bad.is_some_and(|q| q.is_finite() && (0.0..=1.0).contains(&q) && p_hat > q);
+    if lead_ok && conformal_ok {
+        ConformalSignalTier::HighConviction
+    } else {
+        ConformalSignalTier::Standard
+    }
+}
+
+/// Exact empirical hit probability `(point, wilson_low, wilson_high)` in `[0.0, 1.0]`
+/// for `good` successes out of `total` trials (95% Wilson score interval).
+pub fn wilson_hit_probability(good: usize, total: usize) -> Option<(f64, f64, f64)> {
+    if total == 0 || good > total {
+        return None;
+    }
+    let n = total as f64;
+    let p = (good as f64 / n).clamp(0.0, 1.0);
+    let z2 = WILSON_Z_95 * WILSON_Z_95;
+    let denom = 1.0 + z2 / n;
+    let center = (p + z2 / (2.0 * n)) / denom;
+    let rad_arg = (p * (1.0 - p) / n) + (z2 / (4.0 * n * n));
+    let half = (WILSON_Z_95 / denom) * sqrt_nonneg(rad_arg.max(0.0));
+    let low = (center - half).clamp(0.0, p);
+    let high = (center + half).clamp(p, 1.0);
+    if p.is_finite() && low.is_finite() && high.is_finite() {
+        Some((p, low, high))
+    } else {
+        None
+    }
+}
 
 /// Compute the 1-based split-conformal order-statistic rank `ceil((n + 1) * (1 - alpha))`.
 ///
@@ -273,6 +362,40 @@ mod tests {
         let est = horvitz_thompson_mean(&[(1.0, 0.10), (-1.0, 0.50)]).unwrap();
         assert!((est - (2.0 / 3.0)).abs() < 1e-12);
     }
+
+    #[test]
+    fn mondrian_tier_and_wilson_hit_prob_behave_as_specified() {
+        let bad = [0.50, 0.50, 0.50, 0.55, 0.55, 0.55, 0.60, 0.65];
+        // n = 8, alpha = 0.35 => ceil(9 * 0.65) = ceil(5.85) = 6 => index 5 => 0.55
+        let q = mondrian_bad_score_threshold(&bad, 0.35, 8).unwrap();
+        assert!((q - 0.55).abs() < 1e-12);
+        assert!(mondrian_bad_score_threshold(&bad[..7], 0.35, 8).is_none());
+
+        assert_eq!(
+            evaluate_conformal_signal_tier(60.0, Some(0.15), Some(q)),
+            ConformalSignalTier::HighConviction
+        );
+        // Tie with q_bad (`0.55` vs `0.55`) stays Standard (must strictly exceed false-alarm ceiling)
+        assert_eq!(
+            evaluate_conformal_signal_tier(55.0, Some(0.15), Some(q)),
+            ConformalSignalTier::Standard
+        );
+        // Non-leading sentiment stays Standard even with high score
+        assert_eq!(
+            evaluate_conformal_signal_tier(75.0, Some(0.05), Some(q)),
+            ConformalSignalTier::Standard
+        );
+        assert_eq!(
+            evaluate_conformal_signal_tier(45.0, Some(0.25), Some(q)),
+            ConformalSignalTier::Abstain
+        );
+
+        let (p, lo, hi) = wilson_hit_probability(23, 35).unwrap();
+        assert!((p - 23.0 / 35.0).abs() < 1e-12);
+        assert!(lo > 0.48 && lo < p && p < hi && hi < 0.81);
+        assert!(wilson_hit_probability(0, 0).is_none());
+        assert!(wilson_hit_probability(5, 4).is_none());
+    }
 }
 
 #[cfg(kani)]
@@ -422,6 +545,54 @@ mod kani_proofs {
         if let Some(est) = res {
             assert!(est.is_finite());
             assert!((-1.0..=1.0).contains(&est));
+        }
+    }
+
+    #[allow(dead_code)]
+    fn stub_sqrt_nonneg_conformal(x: f64) -> f64 {
+        assert!(x.is_finite() && x >= 0.0);
+        if x == 0.0 {
+            0.0
+        } else {
+            let y: f64 = kani::any();
+            kani::assume(y.is_finite() && y > 0.0);
+            y
+        }
+    }
+
+    #[kani::proof]
+    fn verify_conformal_signal_tier_invariants() {
+        let score_pct: f64 = kani::any();
+        let trailing_lead_r = if kani::any() { Some(kani::any()) } else { None };
+        let q_bad = if kani::any() { Some(kani::any()) } else { None };
+
+        let tier = evaluate_conformal_signal_tier(score_pct, trailing_lead_r, q_bad);
+        if !score_pct.is_finite() || score_pct < 50.0 {
+            assert_eq!(tier, ConformalSignalTier::Abstain);
+        }
+        if tier == ConformalSignalTier::HighConviction {
+            assert!(score_pct.is_finite() && score_pct >= 50.0);
+            let r = trailing_lead_r.expect("HighConviction requires trailing_lead_r");
+            assert!(r.is_finite() && r >= V3_MIN_LEAD_CORRELATION);
+            let q = q_bad.expect("HighConviction requires valid q_bad");
+            assert!(q.is_finite() && (0.0..=1.0).contains(&q));
+            assert!((score_pct / 100.0).clamp(0.0, 1.0) > q);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::stub(sqrt_nonneg, stub_sqrt_nonneg_conformal)]
+    fn verify_wilson_hit_probability_bounds() {
+        let good: u8 = kani::any();
+        let total: u8 = kani::any();
+        kani::assume(total <= 32 && good <= 33);
+        let wp = wilson_hit_probability(usize::from(good), usize::from(total));
+        if total == 0 || good > total {
+            assert!(wp.is_none());
+        } else {
+            let (p, lo, hi) = wp.expect("valid counts must produce Wilson probability");
+            assert!(p.is_finite() && lo.is_finite() && hi.is_finite());
+            assert!(0.0 <= lo && lo <= p && p <= hi && hi <= 1.0);
         }
     }
 }

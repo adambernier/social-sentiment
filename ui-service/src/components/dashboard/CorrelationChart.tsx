@@ -54,10 +54,22 @@ const CustomizedOpportunityDot = (props: OpportunityDotProps) => {
 
   const quality = payload.signalQuality === "bad" ? "bad" : payload.signalQuality === "pending" ? "pending" : "good";
   const accent = quality === "good" ? "#38bdf8" : quality === "bad" ? "#fb923c" : "#94a3b8";
+  const isHighConviction = payload.conformalTier === "high_conviction";
   const r = 6.5;
 
   return (
     <g key={`buy-dot-${payload.timestamp}`}>
+      {isHighConviction && (
+        <circle
+          cx={cx}
+          cy={cy}
+          r={r + 2.8}
+          fill="none"
+          stroke="#fbbf24"
+          strokeWidth={1.3}
+          strokeOpacity={0.9}
+        />
+      )}
       {quality === "pending" && (
         <circle
           cx={cx} cy={cy} r={r} fill="none" stroke={accent} strokeWidth={1.5} strokeOpacity={0.7}
@@ -306,6 +318,34 @@ const CorrelationTooltip = ({
               <span>Vol Barrier</span>
               <span>
                 ±{data.signalBarrierPct.toFixed(2)}% · {data.signalHorizonBars ?? 6}h open
+              </span>
+            </div>
+          )}
+          {data.conformalTier && (
+            <div className="mt-1 flex items-center justify-between text-[10px] tabular-nums">
+              <span className="text-slate-400">Conformal Tier</span>
+              <span
+                className={cn(
+                  "font-bold",
+                  data.conformalTier === "high_conviction"
+                    ? "text-amber-300"
+                    : "text-slate-300",
+                )}
+              >
+                {data.conformalTier === "high_conviction"
+                  ? "★ High Conviction"
+                  : "Standard"}
+                {typeof data.conformalThresholdPct === "number"
+                  ? ` (q=${Math.round(data.conformalThresholdPct)}%)`
+                  : ""}
+              </span>
+            </div>
+          )}
+          {typeof data.calibratedHitProb === "number" && (
+            <div className="mt-0.5 flex items-center justify-between text-[10px] text-slate-400 tabular-nums">
+              <span>28d Calibrated Hit Prob</span>
+              <span className="font-semibold text-emerald-300">
+                {(data.calibratedHitProb * 100).toFixed(0)}%
               </span>
             </div>
           )}

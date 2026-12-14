@@ -91,18 +91,70 @@ export default function OpportunityScanner({ state }: DashboardDataProps) {
             : []),
         ];
 
+        const conformal = correlationData.conformalCalibration;
+
         return (
           <div className="space-y-5">
             <div>
-              <div className="flex items-center justify-between mb-2">
-                <span className={cn("text-[10px] font-bold px-2 py-0.5 rounded border uppercase tracking-wider", theme.bg, theme.text, theme.border)}>
-                  {opp.classification}
-                </span>
-                <span className="text-xs font-bold text-white">{Math.round(opp.score)}% Setup Score</span>
+              <div className="flex items-center justify-between gap-2 mb-2">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className={cn("text-[10px] font-bold px-2 py-0.5 rounded border uppercase tracking-wider", theme.bg, theme.text, theme.border)}>
+                    {opp.classification}
+                  </span>
+                  {conformal?.currentTier === "high_conviction" && (
+                    <span
+                      className="text-[10px] font-bold px-2 py-0.5 rounded border uppercase tracking-wider bg-amber-500/15 text-amber-300 border-amber-400/40"
+                      title={`Exceeds causal 28d Mondrian false-alarm ceiling (${conformal.falseAlarmCeilingPct?.toFixed(0) ?? "--"}%) with leading sentiment`}
+                    >
+                      ★ Conformal
+                    </span>
+                  )}
+                </div>
+                <span className="text-xs font-bold text-white shrink-0">{Math.round(opp.score)}% Setup Score</span>
               </div>
               <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
                 <div className={cn("h-full rounded-full transition-all duration-500", theme.progress)} style={{ width: `${opp.score}%` }}></div>
               </div>
+              {conformal && (conformal.calibratedHitProb != null || conformal.falseAlarmCeilingPct != null) && (
+                <div className="mt-2 flex items-center justify-between gap-2 text-[10px] text-slate-400 tabular-nums">
+                  <span>
+                    {conformal.calibratedHitProb != null ? (
+                      <>
+                        Est. Hit Prob:{" "}
+                        <span className="font-bold text-emerald-300">
+                          {(conformal.calibratedHitProb * 100).toFixed(0)}%
+                        </span>
+                        {conformal.calibratedHitProbLow != null && conformal.calibratedHitProbHigh != null
+                          ? ` [${(conformal.calibratedHitProbLow * 100).toFixed(0)}–${(conformal.calibratedHitProbHigh * 100).toFixed(0)}%]`
+                          : ""}
+                      </>
+                    ) : conformal.trailingHitRate != null ? (
+                      <>
+                        28d Hit:{" "}
+                        <span className="font-semibold text-slate-200">
+                          {(conformal.trailingHitRate * 100).toFixed(0)}%
+                        </span>
+                        {conformal.highConvictionHitRate != null && conformal.highConvictionResolved >= 5
+                          ? ` (★ ${(conformal.highConvictionHitRate * 100).toFixed(0)}%)`
+                          : ""}
+                      </>
+                    ) : (
+                      "28d Calibration"
+                    )}
+                  </span>
+                  {conformal.falseAlarmCeilingPct != null && (
+                    <span
+                      className="text-slate-400"
+                      title={`Mondrian split-conformal false-alarm ceiling (alpha=${conformal.alpha}) across ${conformal.trailingBadSamples} resolved losing signals in last ${conformal.windowDays}d`}
+                    >
+                      q_bad:{" "}
+                      <span className="font-semibold text-slate-200">
+                        {Math.round(conformal.falseAlarmCeilingPct)}%
+                      </span>
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="bg-slate-950/50 border border-white/5 rounded-xl p-4">

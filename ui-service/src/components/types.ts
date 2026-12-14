@@ -66,6 +66,9 @@ export interface CorrelationBucket {
   socialSentiment?: number | null;
   daysToEarnings?: number | null;
   trailingLeadR?: number | null;
+  conformalTier?: "high_conviction" | "standard" | "abstain" | null;
+  conformalThresholdPct?: number | null;
+  calibratedHitProb?: number | null;
 }
 export interface EarningsInfo {
   reportDate: string;
@@ -87,6 +90,27 @@ export interface SecFilingSummary {
   is10b51?: boolean | null;
   dollarValue?: number | null;
 }
+export interface ConformalCalibrationSummary {
+  alpha: number;
+  windowDays: number;
+  computedAt: string;
+  falseAlarmCeilingPct: number | null;
+  trailingBadSamples: number;
+  trailingResolved: number;
+  trailingGood: number;
+  trailingHitRate: number | null;
+  trailingWilsonLow: number | null;
+  trailingWilsonHigh: number | null;
+  highConvictionResolved: number;
+  highConvictionGood: number;
+  highConvictionHitRate: number | null;
+  highConvictionWilsonLow: number | null;
+  highConvictionWilsonHigh: number | null;
+  currentTier?: "high_conviction" | "standard" | "abstain" | null;
+  calibratedHitProb?: number | null;
+  calibratedHitProbLow?: number | null;
+  calibratedHitProbHigh?: number | null;
+}
 export interface ClosedRegion { start: string; end: string; }
 export interface LagSweepValue { lag: number; r: number; }
 export interface CorrelationData {
@@ -96,6 +120,7 @@ export interface CorrelationData {
   opportunity: OpportunityData | null;
   nextEarnings?: EarningsInfo | null;
   recentSecFilings?: SecFilingSummary[];
+  conformalCalibration?: ConformalCalibrationSummary | null;
 }
 
 export interface GlobalLagRelationship {
