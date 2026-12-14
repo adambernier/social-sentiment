@@ -286,6 +286,29 @@ struct EarningsInfo {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+struct SecFilingSummary {
+    #[serde(rename = "accessionNumber")]
+    accession_number: String,
+    #[serde(rename = "formType")]
+    form_type: String,
+    #[serde(rename = "acceptedAt")]
+    accepted_at: String,
+    items: Vec<String>,
+    #[serde(rename = "filingUrl")]
+    filing_url: String,
+    #[serde(rename = "insiderName", skip_serializing_if = "Option::is_none")]
+    insider_name: Option<String>,
+    #[serde(rename = "insiderTitle", skip_serializing_if = "Option::is_none")]
+    insider_title: Option<String>,
+    #[serde(rename = "transactionCode", skip_serializing_if = "Option::is_none")]
+    transaction_code: Option<String>,
+    #[serde(rename = "is10b51", skip_serializing_if = "Option::is_none")]
+    is_10b5_1: Option<bool>,
+    #[serde(rename = "dollarValue", skip_serializing_if = "Option::is_none")]
+    dollar_value: Option<f64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 struct CalibrationEntry {
     platform: String,
     total_labeled: i64,
@@ -352,6 +375,12 @@ struct CorrelationResponse {
     coverage_notice: Option<String>,
     #[serde(rename = "nextEarnings", skip_serializing_if = "Option::is_none")]
     next_earnings: Option<EarningsInfo>,
+    #[serde(
+        rename = "recentSecFilings",
+        skip_serializing_if = "Vec::is_empty",
+        default
+    )]
+    recent_sec_filings: Vec<SecFilingSummary>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2479,6 +2508,30 @@ async fn correlation_handler(
         Ok::<_, (StatusCode, String)>(rows)
     };
 
+    let sec_filings_fut = async {
+        let rows = sqlx::query(
+            r#"
+            SELECT accession_number, form_type, accepted_at, items, filing_url,
+                   insider_name, insider_title, transaction_code, is_10b5_1, dollar_value
+            FROM sec_filings
+            WHERE symbol = $1
+              AND accepted_at >= NOW() - INTERVAL '30 days'
+              AND (
+                  form_type NOT IN ('4', '4/A')
+                  OR transaction_code = 'P'
+                  OR (transaction_code = 'S' AND is_10b5_1 IS NOT TRUE)
+              )
+            ORDER BY accepted_at DESC
+            LIMIT 6
+            "#,
+        )
+        .bind(&symbol)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal_error)?;
+        Ok::<_, (StatusCode, String)>(rows)
+    };
+
     let (
         (primary_future_symbol, hourly_market_rows),
         agg_rows,
@@ -2489,6 +2542,7 @@ async fn correlation_handler(
         coverage_start,
         sentiment_baseline,
         earnings_rows,
+        sec_filing_rows,
     ) = tokio::try_join!(
         market_fut,
         agg_fut,
@@ -2499,7 +2553,27 @@ async fn correlation_handler(
         coverage_fut,
         sentiment_baseline_fut,
         earnings_fut,
+        sec_filings_fut,
     )?;
+
+    let recent_sec_filings: Vec<SecFilingSummary> = sec_filing_rows
+        .into_iter()
+        .map(|row| {
+            let accepted_at: DateTime<Utc> = row.get("accepted_at");
+            SecFilingSummary {
+                accession_number: row.get("accession_number"),
+                form_type: row.get("form_type"),
+                accepted_at: accepted_at.to_rfc3339().replace("+00:00", "Z"),
+                items: row.get("items"),
+                filing_url: row.get("filing_url"),
+                insider_name: row.get("insider_name"),
+                insider_title: row.get("insider_title"),
+                transaction_code: row.get("transaction_code"),
+                is_10b5_1: row.get("is_10b5_1"),
+                dollar_value: row.get("dollar_value"),
+            }
+        })
+        .collect();
 
     let earnings_calendar: Vec<(chrono::NaiveDate, Option<String>)> = earnings_rows
         .iter()
@@ -2881,6 +2955,7 @@ async fn correlation_handler(
         },
         coverage_notice,
         next_earnings,
+        recent_sec_filings,
     }))
 }
 

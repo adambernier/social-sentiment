@@ -21,6 +21,7 @@ pub struct EvalReport {
     pub strategies: Vec<EvalSummary>,
     pub v3_candidates: Vec<EvalSummary>,
     pub predictability_gates: Vec<EvalSummary>,
+    pub sec_edgar_slices: Vec<EvalSummary>,
     pub v3_score_bins: Vec<EvalSummary>,
     pub v3_by_symbol: Vec<EvalSummary>,
     pub v3_by_earnings_window: Vec<EvalSummary>,
@@ -769,6 +770,72 @@ pub fn evaluate_all(
         summarize_outcomes("t33+t52:pen15+conf_25", &t33_soft15_conformal_25, v3_hr),
     ];
 
+    // 5c. Track 4.4 SEC EDGAR filing-window slices (strictly causal `accepted_at <= bucket_time`)
+    let sec_v3_insider_buy =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = b.prod_v3_opportunity.score;
+            (s >= 50.0 && b.sec_flags.insider_buy_14d).then_some(s)
+        });
+    let sec_v3_8k_catalyst =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = b.prod_v3_opportunity.score;
+            (s >= 50.0 && b.sec_flags.catalyst_8k_3d).then_some(s)
+        });
+    let sec_v3_disc_sell =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = b.prod_v3_opportunity.score;
+            (s >= 50.0 && b.sec_flags.discretionary_sell_14d).then_some(s)
+        });
+    let sec_v3_10b5_1_sell =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = b.prod_v3_opportunity.score;
+            (s >= 50.0 && b.sec_flags.scheduled_sell_14d).then_some(s)
+        });
+    let sec_v3_dilution =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = b.prod_v3_opportunity.score;
+            (s >= 50.0 && b.sec_flags.dilution_7d).then_some(s)
+        });
+    let sec_v3_adverse =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = b.prod_v3_opportunity.score;
+            (s >= 50.0 && b.sec_flags.adverse_8k_7d).then_some(s)
+        });
+    let sec_v3_block_risk =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = b.prod_v3_opportunity.score;
+            (s >= 50.0 && !b.sec_flags.dilution_7d && !b.sec_flags.adverse_8k_7d).then_some(s)
+        });
+    let sec_core_insider_buy =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = compute_v3_candidate_score(b);
+            (s >= 50.0 && b.sec_flags.insider_buy_14d).then_some(s)
+        });
+    let sec_core_8k_catalyst =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = compute_v3_candidate_score(b);
+            (s >= 50.0 && b.sec_flags.catalyst_8k_3d).then_some(s)
+        });
+    let sec_core_dilution =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = compute_v3_candidate_score(b);
+            (s >= 50.0 && b.sec_flags.dilution_7d).then_some(s)
+        });
+
+    let sec_edgar_slices = vec![
+        summarize_outcomes("prod:v3_soft_regime (ref)", &v3_prod_soft, v3_hr),
+        summarize_outcomes("sec:v3+insider_buy_14d", &sec_v3_insider_buy, v3_hr),
+        summarize_outcomes("sec:v3+8k_catalyst_3d", &sec_v3_8k_catalyst, v3_hr),
+        summarize_outcomes("sec:v3+disc_sell_14d", &sec_v3_disc_sell, v3_hr),
+        summarize_outcomes("sec:v3+10b5_1_sell_14d", &sec_v3_10b5_1_sell, v3_hr),
+        summarize_outcomes("sec:v3+dilution_7d", &sec_v3_dilution, v3_hr),
+        summarize_outcomes("sec:v3+adverse_8k_7d", &sec_v3_adverse, v3_hr),
+        summarize_outcomes("sec:v3_block_dilut_adv", &sec_v3_block_risk, v3_hr),
+        summarize_outcomes("sec:core+insider_buy_14d", &sec_core_insider_buy, v3_hr),
+        summarize_outcomes("sec:core+8k_catalyst_3d", &sec_core_8k_catalyst, v3_hr),
+        summarize_outcomes("sec:core+dilution_7d", &sec_core_dilution, v3_hr),
+    ];
+
     let v3_score_bins = slice_outcomes(
         &v3_prod_soft,
         |o| {
@@ -961,6 +1028,7 @@ pub fn evaluate_all(
         strategies,
         v3_candidates,
         predictability_gates,
+        sec_edgar_slices,
         v3_score_bins,
         v3_by_symbol,
         v3_by_earnings_window,
@@ -1051,6 +1119,7 @@ mod tests {
             pe_history: Vec::new(),
             vix_history: Vec::new(),
             earnings_calendar: Vec::new(),
+            sec_filings: Vec::new(),
         };
         let tl = build_symbol_timeline(&hist, 6);
         let wf = run_walk_forward(&[tl], start + Duration::days(5), end, 21, 7, 4);
@@ -1095,6 +1164,7 @@ mod tests {
             vix_price: Some(20.0),
             days_to_earnings: None,
             days_since_earnings: None,
+            sec_flags: crate::features::SecWindowFlags::default(),
             trailing_lead_r: None,
             trailing_lag_abs_r: None,
             prod_opportunity: OpportunityResult {

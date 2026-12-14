@@ -106,6 +106,7 @@ pub async fn run(provider: Provider) -> Result<()> {
         .max_connections(2)
         .connect_lazy(&config.database_dsn)?;
     let earnings_repo = Repository::new(pool.clone());
+    let sec_repo = Repository::new(pool.clone());
     let registry = TrackedSymbolRegistry::new(Repository::new(pool));
     if let Err(error) = registry.refresh().await {
         warn!(%error, "initial symbol refresh failed; retry loop will recover");
@@ -135,6 +136,11 @@ pub async fn run(provider: Provider) -> Result<()> {
             earnings_repo,
             Arc::clone(&state.limiter),
         ))
+    } else {
+        None
+    };
+    let sec_edgar_task = if provider == Provider::Finnhub && sec_edgar_enabled() {
+        Some(spawn_sec_edgar_sync(sec_repo))
     } else {
         None
     };
@@ -179,6 +185,9 @@ pub async fn run(provider: Provider) -> Result<()> {
     }
     refresh_task.abort();
     if let Some(task) = earnings_task {
+        task.abort();
+    }
+    if let Some(task) = sec_edgar_task {
         task.abort();
     }
     info!(provider = provider.name(), "producer stopped");
@@ -274,6 +283,251 @@ async fn sync_finnhub_earnings_once(
         from = %from,
         to = %to,
         "completed Finnhub earnings calendar sync"
+    );
+}
+
+fn sec_edgar_enabled() -> bool {
+    !matches!(
+        env::var("SEC_EDGAR_ENABLED")
+            .unwrap_or_else(|_| "true".to_owned())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+fn sec_edgar_user_agent() -> String {
+    let custom = env::var("SEC_EDGAR_USER_AGENT").unwrap_or_default();
+    if !custom.trim().is_empty() {
+        return custom.trim().to_owned();
+    }
+    let email = env::var("ACME_EMAIL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "admin@social-sentiment.local".to_owned());
+    format!("SocialSentiment/1.0 ({email})")
+}
+
+/// Periodically sync SEC EDGAR filings (Form 4, 8-K, 6-K, 424B5, S-3) into `sec_filings`,
+/// automatically backfilling `SEC_EDGAR_LOOKBACK_DAYS` (default 180d) on startup while
+/// staying well below SEC's 10 req/sec fair-access ceiling.
+fn spawn_sec_edgar_sync(repo: Repository) -> tokio::task::JoinHandle<()> {
+    let interval = Duration::from_secs(env_u64("SEC_EDGAR_POLL_INTERVAL", 1_800));
+    let lookback_days = env_u64("SEC_EDGAR_LOOKBACK_DAYS", 180) as i64;
+    let max_form4_xml = env_u64("SEC_EDGAR_MAX_FORM4_XML_PER_SYMBOL", 60) as usize;
+    let user_agent = sec_edgar_user_agent();
+    tokio::spawn(async move {
+        let client = match Client::builder()
+            .user_agent(user_agent.clone())
+            .timeout(Duration::from_secs(30))
+            .build()
+        {
+            Ok(c) => c,
+            Err(error) => {
+                warn!(%error, "failed to build SEC EDGAR HTTP client");
+                return;
+            }
+        };
+        // Conservative 4 req/sec (240/min), well below SEC EDGAR's 10 req/sec fair-access limit.
+        let limiter = Arc::new(RateLimiter::new(240.0, Duration::from_secs(60)));
+        info!(
+            user_agent = %user_agent,
+            lookback_days,
+            poll_interval_seconds = interval.as_secs(),
+            "SEC EDGAR background sync started"
+        );
+        loop {
+            sync_sec_edgar_once(&client, &repo, &limiter, lookback_days, max_form4_xml).await;
+            tokio::time::sleep(interval).await;
+        }
+    })
+}
+
+async fn sync_sec_edgar_once(
+    client: &Client,
+    repo: &Repository,
+    limiter: &Arc<RateLimiter>,
+    lookback_days: i64,
+    max_form4_xml_per_symbol: usize,
+) {
+    let symbols = match repo.active_symbols().await {
+        Ok(rows) => rows,
+        Err(error) => {
+            warn!(%error, "SEC EDGAR sync failed to load active_symbols");
+            return;
+        }
+    };
+
+    limiter.acquire().await;
+    let cik_map = match client
+        .get(adapters::sec_edgar::SEC_COMPANY_TICKERS_URL)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+            Ok(bytes) => match adapters::sec_edgar::parse_company_tickers(&bytes) {
+                Ok(map) => map,
+                Err(error) => {
+                    warn!(%error, "failed to parse SEC company_tickers.json");
+                    return;
+                }
+            },
+            Err(error) => {
+                warn!(%error, "failed reading SEC company_tickers.json body");
+                return;
+            }
+        },
+        Ok(resp) => {
+            warn!(
+                status = %resp.status(),
+                "SEC company_tickers.json returned non-success"
+            );
+            return;
+        }
+        Err(error) => {
+            warn!(%error, "SEC company_tickers.json request failed");
+            return;
+        }
+    };
+
+    let cutoff = Utc::now() - chrono::Duration::days(lookback_days);
+    let mut total_upserted = 0usize;
+    let mut total_form4_xml = 0usize;
+    let mut symbols_matched = 0usize;
+
+    for row in symbols {
+        if row.symbol.starts_with('^') || row.symbol.ends_with("=F") {
+            continue;
+        }
+        let sym_upper = row.symbol.trim().to_ascii_uppercase();
+        let Some(cik10) = cik_map.get(&sym_upper) else {
+            // Expected for ETFs (SMH, QQQI, SPCX) which do not file Form 4 / 8-K.
+            continue;
+        };
+        symbols_matched += 1;
+
+        let existing = match repo.existing_sec_accessions(&sym_upper).await {
+            Ok(set) => set,
+            Err(error) => {
+                warn!(symbol = %sym_upper, %error, "failed loading existing SEC accessions");
+                std::collections::HashSet::new()
+            }
+        };
+
+        limiter.acquire().await;
+        let sub_url = adapters::sec_edgar::submissions_url(cik10);
+        let mut filings = match client.get(&sub_url).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                Ok(bytes) => {
+                    match adapters::sec_edgar::parse_submissions(&bytes, &sym_upper, cik10, cutoff)
+                    {
+                        Ok(list) => list,
+                        Err(error) => {
+                            warn!(symbol = %sym_upper, %error, "failed parsing SEC submissions JSON");
+                            continue;
+                        }
+                    }
+                }
+                Err(error) => {
+                    warn!(symbol = %sym_upper, %error, "failed reading SEC submissions body");
+                    continue;
+                }
+            },
+            Ok(resp) => {
+                warn!(
+                    symbol = %sym_upper,
+                    status = %resp.status(),
+                    "SEC submissions endpoint returned non-success"
+                );
+                continue;
+            }
+            Err(error) => {
+                warn!(symbol = %sym_upper, %error, "SEC submissions request failed");
+                continue;
+            }
+        };
+
+        // Keep only filings not yet persisted in `sec_filings` so periodic syncs never
+        // re-download immutable Form 4 XML documents.
+        filings.retain(|f| !existing.contains(&f.accession_number));
+        if filings.is_empty() {
+            continue;
+        }
+
+        let mut form4_fetched = 0usize;
+        for filing in &mut filings {
+            if !adapters::sec_edgar::is_form4(&filing.form_type)
+                || form4_fetched >= max_form4_xml_per_symbol
+            {
+                continue;
+            }
+            let Some(ref primary_doc) = filing.primary_doc else {
+                continue;
+            };
+            let raw_doc = adapters::sec_edgar::raw_xml_document_path(primary_doc);
+            if !raw_doc.to_ascii_lowercase().ends_with(".xml") {
+                continue;
+            }
+            let xml_url = adapters::sec_edgar::archive_document_url(
+                cik10,
+                &filing.accession_number,
+                &raw_doc,
+            );
+            limiter.acquire().await;
+            match client.get(&xml_url).send().await {
+                Ok(resp) if resp.status().is_success() => match resp.text().await {
+                    Ok(xml) => {
+                        let details = adapters::sec_edgar::parse_form4_xml(&xml);
+                        adapters::sec_edgar::apply_form4_details(filing, details);
+                        form4_fetched += 1;
+                        total_form4_xml += 1;
+                    }
+                    Err(error) => {
+                        warn!(
+                            symbol = %sym_upper,
+                            accession = %filing.accession_number,
+                            %error,
+                            "failed reading Form 4 XML body"
+                        );
+                    }
+                },
+                Ok(resp) => {
+                    warn!(
+                        symbol = %sym_upper,
+                        accession = %filing.accession_number,
+                        status = %resp.status(),
+                        "Form 4 XML fetch returned non-success"
+                    );
+                }
+                Err(error) => {
+                    warn!(
+                        symbol = %sym_upper,
+                        accession = %filing.accession_number,
+                        %error,
+                        "Form 4 XML fetch failed"
+                    );
+                }
+            }
+        }
+
+        match repo.upsert_sec_filings(&filings).await {
+            Ok(n) => total_upserted += n,
+            Err(error) => warn!(
+                symbol = %sym_upper,
+                %error,
+                "failed to upsert SEC filings"
+            ),
+        }
+    }
+
+    info!(
+        symbols_matched,
+        filings_upserted = total_upserted,
+        form4_xml_parsed = total_form4_xml,
+        lookback_days,
+        "completed SEC EDGAR sync"
     );
 }
 

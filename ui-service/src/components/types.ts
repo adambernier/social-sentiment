@@ -75,6 +75,18 @@ export interface EarningsInfo {
   quarter?: number | null;
   fiscalYear?: number | null;
 }
+export interface SecFilingSummary {
+  accessionNumber: string;
+  formType: string;
+  acceptedAt: string;
+  items: string[];
+  filingUrl: string;
+  insiderName?: string | null;
+  insiderTitle?: string | null;
+  transactionCode?: string | null;
+  is10b51?: boolean | null;
+  dollarValue?: number | null;
+}
 export interface ClosedRegion { start: string; end: string; }
 export interface LagSweepValue { lag: number; r: number; }
 export interface CorrelationData {
@@ -83,6 +95,7 @@ export interface CorrelationData {
   maxR: number; bestLag: number; lagSweeps?: LagSweepValue[]; correlationText: string; correlationStrength: string;
   opportunity: OpportunityData | null;
   nextEarnings?: EarningsInfo | null;
+  recentSecFilings?: SecFilingSummary[];
 }
 
 export interface GlobalLagRelationship {

@@ -137,6 +137,60 @@ export default function OpportunityScanner({ state }: DashboardDataProps) {
                 </div>
               ))}
             </div>
+
+            {correlationData.recentSecFilings && correlationData.recentSecFilings.length > 0 && (
+              <div className="pt-3 border-t border-white/5 space-y-2">
+                <div className="text-[9px] font-bold text-slate-500 uppercase tracking-wider">
+                  Recent SEC Filings (30d)
+                </div>
+                <div className="space-y-1.5">
+                  {correlationData.recentSecFilings.slice(0, 4).map((f) => {
+                    const isBuy = (f.formType === "4" || f.formType === "4/A") && f.transactionCode === "P";
+                    const isSell = (f.formType === "4" || f.formType === "4/A") && f.transactionCode === "S";
+                    const isDilution =
+                      ["424B5", "S-3", "S-3ASR", "S-3/A"].includes(f.formType) ||
+                      f.items.includes("3.02");
+                    const isAdverse = f.items.some((it) => ["1.05", "2.06", "4.02", "5.02"].includes(it));
+                    const badgeClass = isBuy
+                      ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                      : isDilution || isAdverse || isSell
+                        ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                        : "bg-indigo-500/15 text-indigo-300 border-indigo-500/30";
+                    const fmtUsd = (v?: number | null) =>
+                      v == null || v <= 0
+                        ? ""
+                        : v >= 1_000_000
+                          ? `$${(v / 1_000_000).toFixed(1)}M`
+                          : `$${Math.round(v / 1_000)}k`;
+                    const detail = isBuy
+                      ? `Buy ${fmtUsd(f.dollarValue)} · ${f.insiderTitle || f.insiderName || "Insider"}`
+                      : isSell
+                        ? `Sale ${fmtUsd(f.dollarValue)} · ${f.insiderTitle || f.insiderName || "Insider"}`
+                        : f.items.length > 0
+                          ? `Items ${f.items.join(", ")}`
+                          : f.formType;
+                    const dateLabel = f.acceptedAt.slice(5, 10);
+                    return (
+                      <a
+                        key={f.accessionNumber}
+                        href={f.filingUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex items-center justify-between gap-2 text-[11px] px-2 py-1.5 rounded-lg bg-slate-950/60 border border-white/5 hover:border-white/15 transition-colors"
+                      >
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          <span className={cn("text-[9px] font-bold px-1.5 py-0.5 rounded border shrink-0 uppercase", badgeClass)}>
+                            {f.formType}
+                          </span>
+                          <span className="text-slate-300 truncate">{detail}</span>
+                        </span>
+                        <span className="text-[10px] text-slate-500 tabular-nums shrink-0">{dateLabel}</span>
+                      </a>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         );
       })()}

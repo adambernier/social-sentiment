@@ -78,6 +78,10 @@ MIGRATIONS = (
         "0011_earnings_calendar",
         Path(__file__).parent / "0011_earnings_calendar.sql",
     ),
+    Migration(
+        "0012_sec_filings",
+        Path(__file__).parent / "0012_sec_filings.sql",
+    ),
 )
 
 

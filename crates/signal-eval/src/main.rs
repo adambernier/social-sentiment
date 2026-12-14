@@ -277,6 +277,11 @@ async fn main() -> Result<()> {
         &report.predictability_gates,
     );
     print_summary_table(
+        "Track 4.4 SEC EDGAR Filing Windows (Lift vs Live v3)",
+        "vsV3",
+        &report.sec_edgar_slices,
+    );
+    print_summary_table(
         "Proposed v3 (`score >= 50`) Calibration by Score Bin (Lift vs v3 Overall)",
         "vsV3",
         &report.v3_score_bins,

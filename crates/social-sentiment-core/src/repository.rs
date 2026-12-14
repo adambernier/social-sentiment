@@ -265,6 +265,106 @@ impl Repository {
         }
         Ok(upserted)
     }
+
+    /// Return the set of SEC accession numbers already persisted for `symbol` so
+    /// periodic syncs can skip re-fetching immutable Form 4 XML documents.
+    pub async fn existing_sec_accessions(
+        &self,
+        symbol: &str,
+    ) -> Result<std::collections::HashSet<String>, sqlx::Error> {
+        let rows = sqlx::query(
+            r#"
+            SELECT accession_number
+            FROM sec_filings
+            WHERE symbol = $1
+            "#,
+        )
+        .bind(symbol)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| r.get::<String, _>("accession_number"))
+            .collect())
+    }
+
+    pub async fn upsert_sec_filings(&self, filings: &[SecFiling]) -> anyhow::Result<usize> {
+        if filings.is_empty() {
+            return Ok(0);
+        }
+        let mut upserted = 0usize;
+        for f in filings {
+            let shares = f.shares.filter(|v| v.is_finite() && *v >= 0.0);
+            let price = f.price_per_share.filter(|v| v.is_finite() && *v >= 0.0);
+            let dollar = f.dollar_value.filter(|v| v.is_finite() && *v >= 0.0);
+            sqlx::query(
+                r#"
+                INSERT INTO sec_filings (
+                    symbol, accession_number, cik, form_type, filing_date, accepted_at,
+                    items, primary_doc, primary_doc_description, filing_url,
+                    insider_name, insider_title, is_officer, is_director, is_ten_percent_owner,
+                    transaction_code, is_10b5_1, shares, price_per_share, dollar_value,
+                    source, updated_at
+                )
+                VALUES (
+                    $1, $2, $3, $4, $5, $6,
+                    $7, $8, $9, $10,
+                    $11, $12, $13, $14, $15,
+                    $16, $17, $18, $19, $20,
+                    $21, NOW()
+                )
+                ON CONFLICT (symbol, accession_number) DO UPDATE SET
+                    form_type = EXCLUDED.form_type,
+                    filing_date = EXCLUDED.filing_date,
+                    accepted_at = EXCLUDED.accepted_at,
+                    items = CASE
+                        WHEN cardinality(EXCLUDED.items) > 0 THEN EXCLUDED.items
+                        ELSE sec_filings.items
+                    END,
+                    primary_doc = COALESCE(EXCLUDED.primary_doc, sec_filings.primary_doc),
+                    primary_doc_description = COALESCE(EXCLUDED.primary_doc_description, sec_filings.primary_doc_description),
+                    filing_url = EXCLUDED.filing_url,
+                    insider_name = COALESCE(EXCLUDED.insider_name, sec_filings.insider_name),
+                    insider_title = COALESCE(EXCLUDED.insider_title, sec_filings.insider_title),
+                    is_officer = COALESCE(EXCLUDED.is_officer, sec_filings.is_officer),
+                    is_director = COALESCE(EXCLUDED.is_director, sec_filings.is_director),
+                    is_ten_percent_owner = COALESCE(EXCLUDED.is_ten_percent_owner, sec_filings.is_ten_percent_owner),
+                    transaction_code = COALESCE(EXCLUDED.transaction_code, sec_filings.transaction_code),
+                    is_10b5_1 = COALESCE(EXCLUDED.is_10b5_1, sec_filings.is_10b5_1),
+                    shares = COALESCE(EXCLUDED.shares, sec_filings.shares),
+                    price_per_share = COALESCE(EXCLUDED.price_per_share, sec_filings.price_per_share),
+                    dollar_value = COALESCE(EXCLUDED.dollar_value, sec_filings.dollar_value),
+                    source = EXCLUDED.source,
+                    updated_at = NOW()
+                "#,
+            )
+            .bind(&f.symbol)
+            .bind(&f.accession_number)
+            .bind(&f.cik)
+            .bind(&f.form_type)
+            .bind(f.filing_date)
+            .bind(f.accepted_at)
+            .bind(&f.items)
+            .bind(&f.primary_doc)
+            .bind(&f.primary_doc_description)
+            .bind(&f.filing_url)
+            .bind(&f.insider_name)
+            .bind(&f.insider_title)
+            .bind(f.is_officer)
+            .bind(f.is_director)
+            .bind(f.is_ten_percent_owner)
+            .bind(&f.transaction_code)
+            .bind(f.is_10b5_1)
+            .bind(shares)
+            .bind(price)
+            .bind(dollar)
+            .bind(&f.source)
+            .execute(&self.pool)
+            .await?;
+            upserted += 1;
+        }
+        Ok(upserted)
+    }
 }
 
 /// Normalized per-symbol earnings calendar entry stored in `symbol_earnings_calendar`.
@@ -279,5 +379,31 @@ pub struct EarningsEvent {
     pub eps_actual: Option<f64>,
     pub revenue_estimate: Option<f64>,
     pub revenue_actual: Option<f64>,
+    pub source: String,
+}
+
+/// Normalized SEC EDGAR filing stored in `sec_filings`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SecFiling {
+    pub symbol: String,
+    pub accession_number: String,
+    pub cik: String,
+    pub form_type: String,
+    pub filing_date: chrono::NaiveDate,
+    pub accepted_at: DateTime<Utc>,
+    pub items: Vec<String>,
+    pub primary_doc: Option<String>,
+    pub primary_doc_description: Option<String>,
+    pub filing_url: String,
+    pub insider_name: Option<String>,
+    pub insider_title: Option<String>,
+    pub is_officer: Option<bool>,
+    pub is_director: Option<bool>,
+    pub is_ten_percent_owner: Option<bool>,
+    pub transaction_code: Option<String>,
+    pub is_10b5_1: Option<bool>,
+    pub shares: Option<f64>,
+    pub price_per_share: Option<f64>,
+    pub dollar_value: Option<f64>,
     pub source: String,
 }

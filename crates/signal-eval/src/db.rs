@@ -5,8 +5,8 @@
 //! historical VIX, and point-in-time `stock_metrics_history` snapshots.
 
 use crate::features::{
-    is_catalyst_topic, MarketBar, SentimentBar, SymbolHistory, BASELINE_Z_WINDOW_HOURS,
-    SIGNAL_WARMUP_HOURS,
+    is_catalyst_topic, MarketBar, SecFilingRecord, SentimentBar, SymbolHistory,
+    BASELINE_Z_WINDOW_HOURS, SIGNAL_WARMUP_HOURS,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Timelike, Utc};
@@ -430,6 +430,36 @@ pub async fn load_histories(
             .push((report_date, report_hour));
     }
 
+    // 8. Per-symbol SEC EDGAR filings (`sec_filings`, sorted ascending by exact `accepted_at`)
+    let sec_rows = sqlx::query(
+        r#"
+        SELECT symbol, accepted_at, form_type, items, transaction_code, is_10b5_1
+        FROM sec_filings
+        WHERE symbol = ANY($1)
+          AND accepted_at >= $2 - INTERVAL '14 days'
+          AND accepted_at <= ($3 + INTERVAL '1 hour')
+        ORDER BY symbol, accepted_at ASC
+        "#,
+    )
+    .bind(&sym_names)
+    .bind(fetch_start)
+    .bind(end_hour)
+    .fetch_all(pool)
+    .await
+    .context("failed to query sec_filings")?;
+
+    let mut sec_by_sym: HashMap<String, Vec<SecFilingRecord>> = HashMap::new();
+    for row in sec_rows {
+        let sym: String = row.get("symbol");
+        sec_by_sym.entry(sym).or_default().push(SecFilingRecord {
+            accepted_at: row.get("accepted_at"),
+            form_type: row.get("form_type"),
+            items: row.get("items"),
+            transaction_code: row.get("transaction_code"),
+            is_10b5_1: row.get("is_10b5_1"),
+        });
+    }
+
     let mut histories = Vec::with_capacity(symbols.len());
     for info in symbols {
         let market = market_by_sym.get(&info.symbol).cloned().unwrap_or_default();
@@ -442,6 +472,7 @@ pub async fn load_histories(
         let sentiment = sent_by_sym.remove(&info.symbol).unwrap_or_default();
         let pe_history = pe_by_sym.remove(&info.symbol).unwrap_or_default();
         let earnings_calendar = earnings_by_sym.remove(&info.symbol).unwrap_or_default();
+        let sec_filings = sec_by_sym.remove(&info.symbol).unwrap_or_default();
 
         histories.push(SymbolHistory {
             symbol: info.symbol.clone(),
@@ -453,6 +484,7 @@ pub async fn load_histories(
             pe_history,
             vix_history: vix_history.clone(),
             earnings_calendar,
+            sec_filings,
         });
     }
 

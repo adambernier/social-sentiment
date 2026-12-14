@@ -92,6 +92,33 @@ impl SentimentBar {
     }
 }
 
+/// Normalized SEC EDGAR filing record used for strictly causal filing-window slicing.
+#[derive(Debug, Clone)]
+pub struct SecFilingRecord {
+    pub accepted_at: DateTime<Utc>,
+    pub form_type: String,
+    pub items: Vec<String>,
+    pub transaction_code: Option<String>,
+    pub is_10b5_1: Option<bool>,
+}
+
+/// Strictly causal (`accepted_at <= bucket_time`) trailing SEC EDGAR filing flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SecWindowFlags {
+    /// Open-market Form 4 purchase (`P`) accepted within trailing 14 days.
+    pub insider_buy_14d: bool,
+    /// Non-10b5-1 discretionary Form 4 sale (`S`, `is_10b5_1 == Some(false)`) in trailing 14 days.
+    pub discretionary_sell_14d: bool,
+    /// Scheduled 10b5-1 Form 4 sale (`S`, `is_10b5_1 == Some(true)`) in trailing 14 days.
+    pub scheduled_sell_14d: bool,
+    /// Material catalyst 8-K (`1.01`, `2.02`, `7.01`, `8.01`) or `6-K` accepted within trailing 72h.
+    pub catalyst_8k_3d: bool,
+    /// Equity dilution / shelf offering (`424B5`, `S-3`, `S-3ASR`, `S-3/A`, or `8-K` Item `3.02`) in trailing 7 days.
+    pub dilution_7d: bool,
+    /// Adverse material event (`8-K` Item `1.05`, `2.06`, `4.02`, or `5.02`) in trailing 7 days.
+    pub adverse_8k_7d: bool,
+}
+
 /// All raw inputs required to construct a causal hourly timeline for one symbol.
 #[derive(Debug, Clone)]
 pub struct SymbolHistory {
@@ -104,6 +131,7 @@ pub struct SymbolHistory {
     pub pe_history: Vec<(DateTime<Utc>, SectorRelativeScore)>,
     pub vix_history: Vec<(DateTime<Utc>, f64)>,
     pub earnings_calendar: Vec<(chrono::NaiveDate, Option<String>)>,
+    pub sec_filings: Vec<SecFilingRecord>,
 }
 
 /// Strictly causal features + production v2 scoring + forward triple-barrier outcome
@@ -135,6 +163,8 @@ pub struct EvaluatedBar {
     pub vix_price: Option<f64>,
     pub days_to_earnings: Option<i32>,
     pub days_since_earnings: Option<i32>,
+    /// Strictly causal trailing SEC EDGAR filing flags (`accepted_at <= bucket_time`).
+    pub sec_flags: SecWindowFlags,
     /// Strictly causal trailing 28d max positive lead correlation `r(sent_t, ret_{t+lag})` for `lag in 1..=4`.
     pub trailing_lead_r: Option<f64>,
     /// Strictly causal trailing 28d max absolute chasing correlation `|r(sent_t, ret_{t+lag})|` for `lag in -4..=-1`.
@@ -171,6 +201,67 @@ pub fn earnings_proximity(
         }
     }
     (next_days, prev_days)
+}
+
+/// Evaluate strictly causal trailing SEC EDGAR filing flags at `bucket_time`.
+/// Only filings with `accepted_at <= bucket_time` are visible (zero lookahead).
+pub fn causal_sec_window_flags(
+    filings: &[SecFilingRecord],
+    bucket_time: DateTime<Utc>,
+) -> SecWindowFlags {
+    let mut flags = SecWindowFlags::default();
+    if filings.is_empty() {
+        return flags;
+    }
+    let cutoff_14d = bucket_time - chrono::Duration::days(14);
+    let cutoff_7d = bucket_time - chrono::Duration::days(7);
+    let cutoff_3d = bucket_time - chrono::Duration::hours(72);
+
+    // `filings` is sorted ascending by `accepted_at`; stop at first filing > `bucket_time`.
+    let end = filings.partition_point(|f| f.accepted_at <= bucket_time);
+    for f in filings[..end].iter().rev() {
+        if f.accepted_at < cutoff_14d {
+            break;
+        }
+        let form = f.form_type.as_str();
+        if matches!(form, "4" | "4/A") {
+            match f.transaction_code.as_deref() {
+                Some("P") => flags.insider_buy_14d = true,
+                Some("S") => match f.is_10b5_1 {
+                    Some(false) => flags.discretionary_sell_14d = true,
+                    Some(true) => flags.scheduled_sell_14d = true,
+                    None => {}
+                },
+                _ => {}
+            }
+        }
+        if f.accepted_at >= cutoff_7d {
+            if matches!(form, "424B5" | "S-3" | "S-3ASR" | "S-3/A") {
+                flags.dilution_7d = true;
+            }
+            if matches!(form, "8-K" | "8-K/A") {
+                if f.items.iter().any(|it| it == "3.02") {
+                    flags.dilution_7d = true;
+                }
+                if f.items
+                    .iter()
+                    .any(|it| matches!(it.as_str(), "1.05" | "2.06" | "4.02" | "5.02"))
+                {
+                    flags.adverse_8k_7d = true;
+                }
+            }
+        }
+        if f.accepted_at >= cutoff_3d
+            && (matches!(form, "6-K" | "6-K/A")
+                || (matches!(form, "8-K" | "8-K/A")
+                    && f.items
+                        .iter()
+                        .any(|it| matches!(it.as_str(), "1.01" | "2.02" | "7.01" | "8.01"))))
+        {
+            flags.catalyst_8k_3d = true;
+        }
+    }
+    flags
 }
 
 /// Strictly causal trailing lead vs. lag correlation at index `i`:
@@ -450,6 +541,7 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
         let pit_pe = point_in_time_lookup(&history.pe_history, ts);
         let (days_to_earnings, days_since_earnings) =
             earnings_proximity(&history.earnings_calendar, ts);
+        let sec_flags = causal_sec_window_flags(&history.sec_filings, ts);
         let (support, resistance) = trailing_sr[i].unzip();
 
         let (trailing_lead_r, trailing_lag_abs_r) = if is_open[i] {
@@ -567,6 +659,7 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             vix_price: pit_vix,
             days_to_earnings,
             days_since_earnings,
+            sec_flags,
             trailing_lead_r,
             trailing_lag_abs_r,
             prod_opportunity,
@@ -715,6 +808,7 @@ mod tests {
             pe_history: Vec::new(),
             vix_history: Vec::new(),
             earnings_calendar: Vec::new(),
+            sec_filings: Vec::new(),
         };
 
         // Perturb ONLY future bars (>= 30) dramatically.
@@ -768,5 +862,35 @@ mod tests {
                 tl_b[i].prod_opportunity.score
             );
         }
+    }
+
+    #[test]
+    fn causal_sec_window_flags_enforces_strict_acceptance_timestamp() {
+        let t0 = DateTime::parse_from_rfc3339("2026-11-10T15:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let filings = vec![
+            SecFilingRecord {
+                accepted_at: t0 - chrono::Duration::days(2),
+                form_type: "4".to_string(),
+                items: vec![],
+                transaction_code: Some("P".to_string()),
+                is_10b5_1: Some(false),
+            },
+            SecFilingRecord {
+                accepted_at: t0 + chrono::Duration::seconds(1),
+                form_type: "424B5".to_string(),
+                items: vec![],
+                transaction_code: None,
+                is_10b5_1: None,
+            },
+        ];
+        let at_t0 = causal_sec_window_flags(&filings, t0);
+        assert!(at_t0.insider_buy_14d);
+        assert!(!at_t0.dilution_7d, "future filing must never leak into t0");
+
+        let after_t0 = causal_sec_window_flags(&filings, t0 + chrono::Duration::seconds(1));
+        assert!(after_t0.insider_buy_14d);
+        assert!(after_t0.dilution_7d);
     }
 }
