@@ -358,7 +358,7 @@ const CorrelationTooltip = ({
 export default function CorrelationChart({ state, setters }: DashboardDataProps) {
   const { symbol, hours, chartView, correlationData, showSR, selectedHour, hideExtended, hasHydrated } = state;
   const { setChartView, setSelectedHour, setHideExtended } = setters;
-  const [showCiBand, setShowCiBand] = React.useState(true);
+  const [showCiBand, setShowCiBand] = React.useState(false);
 
   const displayData = React.useMemo<DisplayCorrelationBucket[]>(() => {
     if (!correlationData?.data) return [];
@@ -558,6 +558,13 @@ export default function CorrelationChart({ state, setters }: DashboardDataProps)
             </svg>
             Signal missed
           </div>
+          <div className="flex items-center gap-1" title="High-conviction Mondrian conformal signal — score strictly exceeds causal 28d false-alarm ceiling (q_bad) with leading sentiment">
+            <svg width="15" height="15" viewBox="0 0 15 15" className="shrink-0">
+              <circle cx="7.5" cy="7.5" r="6.4" fill="none" stroke="#fbbf24" strokeWidth="1.2" />
+              <circle cx="7.5" cy="7.5" r="4.3" fill="#0f172a" stroke="#38bdf8" strokeWidth="1" />
+            </svg>
+            Conformal
+          </div>
           {signalStats.resolved > 0 && (
             <span
               className={cn(
@@ -686,7 +693,7 @@ export default function CorrelationChart({ state, setters }: DashboardDataProps)
                     name="95% Confidence Band"
                     stroke="none"
                     fill="#818cf8"
-                    fillOpacity={0.14}
+                    fillOpacity={0.10}
                     connectNulls={false}
                     isAnimationActive={false}
                   />
@@ -731,14 +738,14 @@ export default function CorrelationChart({ state, setters }: DashboardDataProps)
           </div>
           <div className="h-[90px]">
             <ResponsiveContainer width="100%" height="100%">
-              <ComposedChart data={correlationData.data} margin={{ top: 0, right: 10, bottom: 0, left: -20 }}>
+              <ComposedChart data={displayData} margin={{ top: 0, right: 10, bottom: 0, left: -20 }}>
                 <CartesianGrid stroke="#1e293b" vertical={false} strokeDasharray="3 3" />
                 <XAxis dataKey="timestamp" tickFormatter={formatXAxis} stroke="#64748b" tickLine={false} axisLine={false} dy={6} minTickGap={40} tick={{ fontSize: 10 }} />
                 <YAxis stroke="#64748b" tickLine={false} axisLine={false} tick={{ fontSize: 10 }} domain={['auto', 'auto']} />
                 <Tooltip contentStyle={{ backgroundColor: 'rgba(15, 23, 42, 0.9)', borderColor: '#334155', borderRadius: '8px', backdropFilter: 'blur(8px)' }} labelFormatter={(l) => format(new Date(l), "MMM d, yyyy h:mm a")} itemStyle={{ fontSize: '13px' }} formatter={(v) => [typeof v === 'number' ? v.toFixed(2) : v, "Momentum"]} />
                 <ReferenceLine y={0} stroke="#475569" />
                 <Bar dataKey="sentimentHist" name="Sentiment Momentum" isAnimationActive={false}>
-                  {correlationData.data.map((entry, idx) => (
+                  {displayData.map((entry, idx) => (
                     <Cell key={idx} fill={(entry.sentimentHist ?? 0) >= 0 ? "#10b981" : "#f43f5e"} />
                   ))}
                 </Bar>
