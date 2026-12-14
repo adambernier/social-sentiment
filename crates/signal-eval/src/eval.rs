@@ -5,8 +5,9 @@ use crate::features::{ablated_score_without, DroppedRule, EvaluatedBar};
 use crate::stats::{summarize_outcomes, EvalSummary, SignalOutcome};
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
+use social_sentiment_math::conformal::split_conformal_quantile;
 use social_sentiment_math::scoring::{apply_signal_cooldown, ChecklistItem, SignalQuality};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Full structured report produced by `signal-eval`.
 #[derive(Debug, Clone, Serialize)]
@@ -19,6 +20,7 @@ pub struct EvalReport {
     pub cooldown_bars: usize,
     pub strategies: Vec<EvalSummary>,
     pub v3_candidates: Vec<EvalSummary>,
+    pub predictability_gates: Vec<EvalSummary>,
     pub v3_score_bins: Vec<EvalSummary>,
     pub v3_by_symbol: Vec<EvalSummary>,
     pub v3_by_earnings_window: Vec<EvalSummary>,
@@ -31,6 +33,7 @@ pub struct EvalReport {
     pub walk_forward: WalkForwardSummary,
     pub walk_forward_v3: WalkForwardSummary,
     pub walk_forward_v3_guarded: WalkForwardSummary,
+    pub walk_forward_v3_self_audit: WalkForwardSummary,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -279,6 +282,107 @@ where
     }
 }
 
+/// Resolved historical `v3` trade record used strictly causally (`resolved_at < t`)
+/// for Track 5.2 self-auditing and Mondrian split-conformal abstention.
+#[derive(Debug, Clone, Copy)]
+struct ResolvedSignal {
+    emitted_at: DateTime<Utc>,
+    resolved_at: DateTime<Utc>,
+    score: f64,
+    is_good: bool,
+}
+
+/// Build the strictly causal pool of emitted `v3` signals per symbol (with cooldown applied),
+/// recording exact `resolved_at` timestamps so calibration at time `t` NEVER sees unresolved trades.
+fn build_causal_v3_history(
+    timelines: &[Vec<EvaluatedBar>],
+    cooldown_bars: usize,
+) -> (HashMap<String, Vec<ResolvedSignal>>, Vec<ResolvedSignal>) {
+    let mut by_sym: HashMap<String, Vec<ResolvedSignal>> = HashMap::new();
+    let mut all = Vec::new();
+    for tl in timelines {
+        if tl.is_empty() {
+            continue;
+        }
+        let raw_buy: Vec<bool> = tl
+            .iter()
+            .map(|b| b.prod_v3_opportunity.score >= 50.0)
+            .collect();
+        let is_open: Vec<bool> = tl.iter().map(|b| b.is_market_open).collect();
+        let emitted = apply_signal_cooldown(&raw_buy, &is_open, cooldown_bars);
+        for (i, bar) in tl.iter().enumerate() {
+            if !emitted[i] {
+                continue;
+            }
+            let (Some(resolved_at), is_good) = (
+                bar.forward_resolved_at,
+                match bar.forward_barrier.quality {
+                    SignalQuality::Good => true,
+                    SignalQuality::Bad => false,
+                    SignalQuality::Pending => continue,
+                },
+            ) else {
+                continue;
+            };
+            let rec = ResolvedSignal {
+                emitted_at: bar.bucket_time,
+                resolved_at,
+                score: bar.prod_v3_opportunity.score,
+                is_good,
+            };
+            by_sym.entry(bar.symbol.clone()).or_default().push(rec);
+            all.push(rec);
+        }
+    }
+    (by_sym, all)
+}
+
+/// Strictly causal per-ticker trailing `window_days` resolved hit rate prior to `now` (`resolved_at < now`).
+fn causal_ticker_trailing_hit_rate(
+    history: &HashMap<String, Vec<ResolvedSignal>>,
+    symbol: &str,
+    now: DateTime<Utc>,
+    window_days: i64,
+    min_resolved: usize,
+) -> Option<(f64, usize)> {
+    let records = history.get(symbol)?;
+    let cutoff = now - Duration::days(window_days);
+    let mut total = 0usize;
+    let mut good = 0usize;
+    for rec in records {
+        if rec.emitted_at >= cutoff && rec.resolved_at < now {
+            total += 1;
+            if rec.is_good {
+                good += 1;
+            }
+        }
+    }
+    (total >= min_resolved).then_some((good as f64 / total as f64, total))
+}
+
+/// Strictly causal Mondrian split-conformal false-positive bound using `split_conformal_quantile`:
+/// collects `p_hat = score / 100` of strictly resolved `Bad` signals in `[now - window_days, now)`
+/// and returns the minimum `p_hat` threshold (`q_bad`) that bounds `Bad` leakage at level `alpha_bad`.
+fn causal_mondrian_bad_threshold(
+    all_history: &[ResolvedSignal],
+    now: DateTime<Utc>,
+    window_days: i64,
+    alpha_bad: f64,
+    min_bad: usize,
+) -> Option<f64> {
+    let cutoff = now - Duration::days(window_days);
+    let mut bad_p_hats: Vec<f64> = all_history
+        .iter()
+        .filter(|rec| !rec.is_good && rec.emitted_at >= cutoff && rec.resolved_at < now)
+        .map(|rec| (rec.score / 100.0).clamp(0.0, 1.0))
+        .collect();
+    if bad_p_hats.len() < min_bad {
+        return None;
+    }
+    bad_p_hats.sort_by(f64::total_cmp);
+    split_conformal_quantile(&bad_p_hats, alpha_bad)
+}
+
 /// Strictly walk-forward threshold calibration for production `v2`.
 pub fn run_walk_forward(
     timelines: &[Vec<EvaluatedBar>],
@@ -505,6 +609,100 @@ pub fn evaluate_all(
     ];
 
     let v3_hr = v3_candidates[1].hit_rate;
+
+    // 5b. Track 3.3 (Causal 28d Lead/Lag) & Track 5.2 (Causal Self-Audit / Conformal Abstention) gates
+    let (v3_hist_by_sym, v3_hist_all) = build_causal_v3_history(timelines, cooldown_bars);
+
+    let t33_lead_pos =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = b.prod_v3_opportunity.score;
+            (s >= 50.0 && b.trailing_lead_r.is_none_or(|r| r > 0.0)).then_some(s)
+        });
+    let t33_lead_10 =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = b.prod_v3_opportunity.score;
+            (s >= 50.0 && b.trailing_lead_r.is_some_and(|r| r >= 0.10)).then_some(s)
+        });
+    let t33_lead_beats_lag =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = b.prod_v3_opportunity.score;
+            let ok = match (b.trailing_lead_r, b.trailing_lag_abs_r) {
+                (Some(lead), Some(lag)) => lead > 0.0 && lead >= lag,
+                (Some(lead), None) => lead > 0.0,
+                _ => true,
+            };
+            (s >= 50.0 && ok).then_some(s)
+        });
+
+    let t52_self_audit_block =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = b.prod_v3_opportunity.score;
+            if s < 50.0 {
+                return None;
+            }
+            let cold =
+                causal_ticker_trailing_hit_rate(&v3_hist_by_sym, &b.symbol, b.bucket_time, 28, 4)
+                    .is_some_and(|(hr, _)| hr < 0.35);
+            (!cold).then_some(s)
+        });
+    let t52_self_audit_pen15 =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let mut s = b.prod_v3_opportunity.score;
+            let cold =
+                causal_ticker_trailing_hit_rate(&v3_hist_by_sym, &b.symbol, b.bucket_time, 28, 4)
+                    .is_some_and(|(hr, _)| hr < 0.35);
+            if cold {
+                s = (s - 15.0).max(0.0);
+            }
+            (s >= 50.0).then_some(s)
+        });
+    let t52_mondrian_35 =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = b.prod_v3_opportunity.score;
+            if s < 50.0 {
+                return None;
+            }
+            let p_hat = (s / 100.0).clamp(0.0, 1.0);
+            let pass = causal_mondrian_bad_threshold(&v3_hist_all, b.bucket_time, 28, 0.35, 8)
+                .is_none_or(|q_bad| p_hat > q_bad);
+            pass.then_some(s)
+        });
+    let t52_mondrian_25 =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = b.prod_v3_opportunity.score;
+            if s < 50.0 {
+                return None;
+            }
+            let p_hat = (s / 100.0).clamp(0.0, 1.0);
+            let pass = causal_mondrian_bad_threshold(&v3_hist_all, b.bucket_time, 28, 0.25, 8)
+                .is_none_or(|q_bad| p_hat > q_bad);
+            pass.then_some(s)
+        });
+    let t33_t52_combo =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = b.prod_v3_opportunity.score;
+            if s < 50.0 {
+                return None;
+            }
+            let lead_ok = b.trailing_lead_r.is_none_or(|r| r > 0.0);
+            let cold =
+                causal_ticker_trailing_hit_rate(&v3_hist_by_sym, &b.symbol, b.bucket_time, 28, 4)
+                    .is_some_and(|(hr, _)| hr < 0.35);
+            (lead_ok && !cold).then_some(s)
+        });
+
+    let predictability_gates = vec![
+        summarize_outcomes("prod:v3_soft_regime (ref)", &v3_prod_soft, v3_hr),
+        summarize_outcomes("t33:lead_r>0", &t33_lead_pos, v3_hr),
+        summarize_outcomes("t33:lead_r>=0.10", &t33_lead_10, v3_hr),
+        summarize_outcomes("t33:lead_beats_lag", &t33_lead_beats_lag, v3_hr),
+        summarize_outcomes("t52:ticker_audit_block", &t52_self_audit_block, v3_hr),
+        summarize_outcomes("t52:ticker_audit_pen15", &t52_self_audit_pen15, v3_hr),
+        summarize_outcomes("t52:mondrian_conformal_35", &t52_mondrian_35, v3_hr),
+        summarize_outcomes("t52:mondrian_conformal_25", &t52_mondrian_25, v3_hr),
+        summarize_outcomes("t33+t52:lead>0+audit_blk", &t33_t52_combo, v3_hr),
+    ];
+
     let v3_score_bins = slice_outcomes(
         &v3_prod_soft,
         |o| {
@@ -634,6 +832,26 @@ pub fn evaluate_all(
         },
     );
 
+    let walk_forward_v3_self_audit = run_walk_forward_with_scorer(
+        timelines,
+        eval_start,
+        eval_end,
+        train_days,
+        test_days,
+        cooldown_bars,
+        "wf_v3_aud",
+        |b| {
+            let mut s = b.prod_v3_opportunity.score;
+            let cold =
+                causal_ticker_trailing_hit_rate(&v3_hist_by_sym, &b.symbol, b.bucket_time, 28, 4)
+                    .is_some_and(|(hr, _)| hr < 0.35);
+            if cold {
+                s = (s - 15.0).max(0.0);
+            }
+            s
+        },
+    );
+
     EvalReport {
         eval_start,
         eval_end,
@@ -643,6 +861,7 @@ pub fn evaluate_all(
         cooldown_bars,
         strategies,
         v3_candidates,
+        predictability_gates,
         v3_score_bins,
         v3_by_symbol,
         v3_by_earnings_window,
@@ -655,6 +874,7 @@ pub fn evaluate_all(
         walk_forward,
         walk_forward_v3,
         walk_forward_v3_guarded,
+        walk_forward_v3_self_audit,
     }
 }
 
@@ -774,6 +994,8 @@ mod tests {
             vix_price: Some(20.0),
             days_to_earnings: None,
             days_since_earnings: None,
+            trailing_lead_r: None,
+            trailing_lag_abs_r: None,
             prod_opportunity: OpportunityResult {
                 score: 50.0,
                 class: OpportunityClass::Accumulate,
@@ -800,6 +1022,7 @@ mod tests {
                 barrier_pct: None,
                 bars_observed: 0,
             },
+            forward_resolved_at: None,
             forward_excess_return_pct: None,
         };
 

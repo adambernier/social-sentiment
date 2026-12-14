@@ -272,6 +272,11 @@ async fn main() -> Result<()> {
         &report.v3_candidates,
     );
     print_summary_table(
+        "Track 3.3 (Lead/Lag) & Track 5.2 (Self-Audit / Conformal) Gates (Lift vs Live v3)",
+        "vsV3",
+        &report.predictability_gates,
+    );
+    print_summary_table(
         "Proposed v3 (`score >= 50`) Calibration by Score Bin (Lift vs v3 Overall)",
         "vsV3",
         &report.v3_score_bins,
@@ -324,6 +329,8 @@ async fn main() -> Result<()> {
         report.walk_forward.oos_calibrated.clone(),
         report.walk_forward_v3.oos_fixed_50.clone(),
         report.walk_forward_v3.oos_calibrated.clone(),
+        report.walk_forward_v3_self_audit.oos_fixed_50.clone(),
+        report.walk_forward_v3_self_audit.oos_calibrated.clone(),
         report.walk_forward_v3_guarded.oos_fixed_50.clone(),
         report.walk_forward_v3_guarded.oos_calibrated.clone(),
     ];

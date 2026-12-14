@@ -13,7 +13,8 @@ use social_sentiment_math::scoring::{
     TRIPLE_BARRIER_DOWN_MULT, TRIPLE_BARRIER_MIN_MOVE, TRIPLE_BARRIER_UP_MULT,
 };
 use social_sentiment_math::timeseries::{
-    decayed_sentiment_series, rolling_hourly_volatility, trailing_trading_support_resistance,
+    decayed_sentiment_series, pearson, rolling_hourly_volatility, simple_return,
+    trailing_trading_support_resistance,
 };
 use std::collections::{HashMap, VecDeque};
 
@@ -134,10 +135,16 @@ pub struct EvaluatedBar {
     pub vix_price: Option<f64>,
     pub days_to_earnings: Option<i32>,
     pub days_since_earnings: Option<i32>,
+    /// Strictly causal trailing 28d max positive lead correlation `r(sent_t, ret_{t+lag})` for `lag in 1..=4`.
+    pub trailing_lead_r: Option<f64>,
+    /// Strictly causal trailing 28d max absolute chasing correlation `|r(sent_t, ret_{t+lag})|` for `lag in -4..=-1`.
+    pub trailing_lag_abs_r: Option<f64>,
     pub prod_opportunity: OpportunityResult,
     pub prod_v3_opportunity: OpportunityResult,
     /// Forward triple-barrier evaluation if this bar were triggered as a buy signal.
     pub forward_barrier: BarrierEvaluation,
+    /// Timestamp when `forward_barrier` resolved (used to enforce strict `resolved_at < t` causality in self-auditing).
+    pub forward_resolved_at: Option<DateTime<Utc>>,
     /// Realized excess return (`symbol_ret_pct - future_ret_pct`) at the exact barrier exit bar.
     pub forward_excess_return_pct: Option<f64>,
 }
@@ -164,6 +171,59 @@ pub fn earnings_proximity(
         }
     }
     (next_days, prev_days)
+}
+
+/// Strictly causal trailing lead vs. lag correlation at index `i`:
+/// uses ONLY pairs `(decayed[t], open_returns[t + lag])` where BOTH `t < i` and `t + lag < i`
+/// within the trailing `window_hours` window (zero lookahead).
+pub fn causal_lead_lag_correlation(
+    decayed: &[f64],
+    open_returns: &[Option<f64>],
+    i: usize,
+    window_hours: usize,
+    min_pairs: usize,
+) -> (Option<f64>, Option<f64>) {
+    if i < 6 {
+        return (None, None);
+    }
+    let start = i.saturating_sub(window_hours);
+    let mut best_lead: Option<f64> = None;
+    let mut best_lag_abs: Option<f64> = None;
+
+    for lag in 1..=4_usize {
+        let mut pairs = Vec::new();
+        for (t, &s) in decayed.iter().enumerate().take(i).skip(start) {
+            let target = t + lag;
+            if target >= i {
+                break;
+            }
+            if let Some(r) = open_returns[target] {
+                pairs.push((s, r));
+            }
+        }
+        if pairs.len() >= min_pairs {
+            if let Some(c) = pearson(&pairs) {
+                best_lead = Some(best_lead.map_or(c, |prev| prev.max(c)));
+            }
+        }
+    }
+
+    for lag in 1..=4_usize {
+        let mut pairs = Vec::new();
+        for (t, &s) in decayed.iter().enumerate().take(i).skip(start + lag) {
+            if let Some(r) = open_returns[t - lag] {
+                pairs.push((s, r));
+            }
+        }
+        if pairs.len() >= min_pairs {
+            if let Some(c) = pearson(&pairs) {
+                let a = c.abs();
+                best_lag_abs = Some(best_lag_abs.map_or(a, |prev| prev.max(a)));
+            }
+        }
+    }
+
+    (best_lead, best_lag_abs)
 }
 
 /// Point-in-time lookup: returns the most recent value at or before `target` (zero lookahead).
@@ -299,6 +359,24 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
         SIGNAL_VOL_MIN_RETURNS,
     );
 
+    // Adjacent regular-session intraday 1h returns (strictly backward-looking at index `k`).
+    let mut open_returns: Vec<Option<f64>> = vec![None; n];
+    let mut prev_open_for_ret: Option<f64> = None;
+    for k in 0..n {
+        if is_open[k] {
+            if let Some(p) = prices[k] {
+                if let Some(prev) = prev_open_for_ret {
+                    open_returns[k] = simple_return(prev, p);
+                }
+                prev_open_for_ret = Some(p);
+            } else {
+                prev_open_for_ret = None;
+            }
+        } else {
+            prev_open_for_ret = None;
+        }
+    }
+
     // Strictly causal sliding state for z-scores, RVOL, and trailing open prices / futures.
     let mut prior_active_sent: VecDeque<f64> = VecDeque::with_capacity(BASELINE_Z_WINDOW_HOURS + 1);
     let mut prior_post_counts: VecDeque<f64> = VecDeque::with_capacity(BASELINE_Z_WINDOW_HOURS + 1);
@@ -408,14 +486,25 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             days_to_earnings,
         });
 
+        // Strictly causal 28d lead/lag correlation (computed on open bars clearing v3 >= 50 or v2 >= 50)
+        let (trailing_lead_r, trailing_lag_abs_r) = if is_open[i]
+            && (prod_v3_opportunity.score >= 50.0 || prod_opportunity.score >= 50.0)
+        {
+            causal_lead_lag_correlation(&decayed, &open_returns, i, BASELINE_Z_WINDOW_HOURS, 10)
+        } else {
+            (None, None)
+        };
+
         // Ex-post forward triple-barrier evaluation (open-session bars only).
         let mut forward_open_prices = Vec::with_capacity(horizon_bars);
         let mut forward_future_prices = Vec::with_capacity(horizon_bars);
+        let mut forward_open_times = Vec::with_capacity(horizon_bars);
         for j in (i + 1)..n {
             if is_open[j] {
                 if let Some(rp) = prices[j] {
                     forward_open_prices.push(rp);
                     forward_future_prices.push(future_prices[j]);
+                    forward_open_times.push(times[j]);
                     if forward_open_prices.len() >= horizon_bars {
                         break;
                     }
@@ -433,6 +522,15 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             TRIPLE_BARRIER_MIN_MOVE,
             &forward_open_prices,
         );
+
+        let forward_resolved_at = (forward_barrier.bars_observed > 0
+            && forward_barrier.quality != social_sentiment_math::scoring::SignalQuality::Pending)
+            .then(|| {
+                forward_open_times
+                    .get(forward_barrier.bars_observed - 1)
+                    .copied()
+            })
+            .flatten();
 
         let forward_excess_return_pct = match (
             forward_barrier.realized_return_pct,
@@ -471,9 +569,12 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             vix_price: pit_vix,
             days_to_earnings,
             days_since_earnings,
+            trailing_lead_r,
+            trailing_lag_abs_r,
             prod_opportunity,
             prod_v3_opportunity,
             forward_barrier,
+            forward_resolved_at,
             forward_excess_return_pct,
         });
 
@@ -662,6 +763,8 @@ mod tests {
             assert_eq!(tl_a[i].sentiment_z_score, tl_b[i].sentiment_z_score);
             assert_eq!(tl_a[i].buzz_z, tl_b[i].buzz_z);
             assert_eq!(tl_a[i].rvol, tl_b[i].rvol);
+            assert_eq!(tl_a[i].trailing_lead_r, tl_b[i].trailing_lead_r);
+            assert_eq!(tl_a[i].trailing_lag_abs_r, tl_b[i].trailing_lag_abs_r);
             assert_eq!(
                 tl_a[i].prod_opportunity.score,
                 tl_b[i].prod_opportunity.score

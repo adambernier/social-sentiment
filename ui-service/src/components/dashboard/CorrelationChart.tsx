@@ -351,6 +351,38 @@ export default function CorrelationChart({ state, setters }: DashboardDataProps)
     return [lo - pad, hi + pad];
   }, [displayData]);
 
+  const signalStats = React.useMemo(() => {
+    let good = 0;
+    let bad = 0;
+    let pending = 0;
+    let retSum = 0;
+    let retCount = 0;
+    let grossWin = 0;
+    let grossLoss = 0;
+    for (const b of correlationData.data) {
+      if (!b.buySignal) continue;
+      if (b.signalQuality === "good") good += 1;
+      else if (b.signalQuality === "bad") bad += 1;
+      else pending += 1;
+      if (
+        (b.signalQuality === "good" || b.signalQuality === "bad") &&
+        typeof b.signalReturnPct === "number" &&
+        Number.isFinite(b.signalReturnPct)
+      ) {
+        retSum += b.signalReturnPct;
+        retCount += 1;
+        if (b.signalReturnPct > 0) grossWin += b.signalReturnPct;
+        else if (b.signalReturnPct < 0) grossLoss += -b.signalReturnPct;
+      }
+    }
+    const resolved = good + bad;
+    const hitRate = resolved > 0 ? good / resolved : null;
+    const avgRet = retCount > 0 ? retSum / retCount : null;
+    const profitFactor =
+      grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? Infinity : null;
+    return { good, bad, pending, resolved, hitRate, avgRet, profitFactor };
+  }, [correlationData.data]);
+
   const formatXAxis = (t: string) => {
     if (hours <= 24) return format(new Date(t), "h:mm a");
     if (hours <= 168) return format(new Date(t), "MMM d, h a");
@@ -468,6 +500,46 @@ export default function CorrelationChart({ state, setters }: DashboardDataProps)
             </svg>
             Signal missed
           </div>
+          {signalStats.resolved > 0 && (
+            <span
+              className={cn(
+                "inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border text-[11px] font-semibold tabular-nums",
+                signalStats.resolved < 5
+                  ? "bg-slate-900/70 text-slate-300 border-white/10"
+                  : (signalStats.hitRate ?? 0) >= 0.45 &&
+                      (signalStats.profitFactor ?? 0) >= 1.15
+                    ? "bg-emerald-500/10 text-emerald-300 border-emerald-500/25"
+                    : (signalStats.profitFactor ?? 1) < 0.9
+                      ? "bg-amber-500/10 text-amber-300 border-amber-500/25"
+                      : "bg-slate-900/70 text-slate-200 border-white/10",
+              )}
+              title={`Visible window triple-barrier scorecard for ${symbol}${
+                signalStats.pending > 0 ? ` (${signalStats.pending} pending)` : ""
+              }${signalStats.resolved < 5 ? " — low sample (<5 resolved)" : ""}`}
+            >
+              <span>
+                {signalStats.good}/{signalStats.resolved} hits (
+                {Math.round((signalStats.hitRate ?? 0) * 100)}%)
+              </span>
+              {signalStats.avgRet !== null && (
+                <span>
+                  · {signalStats.avgRet >= 0 ? "+" : ""}
+                  {signalStats.avgRet.toFixed(2)}% avg
+                </span>
+              )}
+              {signalStats.profitFactor !== null && (
+                <span>
+                  · PF{" "}
+                  {Number.isFinite(signalStats.profitFactor)
+                    ? signalStats.profitFactor.toFixed(2)
+                    : "∞"}
+                </span>
+              )}
+              {signalStats.resolved < 5 && (
+                <span className="text-[10px] text-slate-400 font-normal">(low n)</span>
+              )}
+            </span>
+          )}
           {showSR && (
             <>
               <div className="hidden sm:block h-4 w-px bg-slate-700 mx-1"></div>
