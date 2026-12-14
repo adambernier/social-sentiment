@@ -203,23 +203,28 @@ impl ChecklistItem {
         }
     }
 
-    /// Empirically calibrated `v3` point weight (`×10` gives percentage points).
-    pub const fn points_v3(self) -> f64 {
+    /// Empirically calibrated `v3` weight in exact integer percentage points (`-25..=25`).
+    pub const fn points_v3_pct(self) -> i32 {
         match self {
-            Self::PriceNearSupport | Self::BullishSentimentCrossoverPositiveSma => 2.5,
-            Self::PriceApproachingSupport | Self::VolumeAbsorption => 1.5,
-            Self::PriceNearResistance | Self::NegativeNewsContradiction => -1.5,
-            Self::NewsSocialConsensus | Self::StrongSentimentShock => 2.0,
+            Self::PriceNearSupport | Self::BullishSentimentCrossoverPositiveSma => 25,
+            Self::PriceApproachingSupport | Self::VolumeAbsorption => 15,
+            Self::PriceNearResistance | Self::NegativeNewsContradiction => -15,
+            Self::NewsSocialConsensus | Self::StrongSentimentShock => 20,
             Self::BullishSentimentCrossoverNegativeSma
             | Self::UndervaluedRelativeToSector
-            | Self::ModerateSentimentShock => 1.0,
-            Self::FairlyValuedRelativeToSector => 0.5,
-            Self::LowVixRegimePenalty | Self::OpeningWhipsawPenalty => -1.0,
-            Self::PreEarningsWindowPenalty => -2.0,
-            Self::NonLeadingSentimentPenalty => -2.5,
+            | Self::ModerateSentimentShock => 10,
+            Self::FairlyValuedRelativeToSector => 5,
+            Self::LowVixRegimePenalty | Self::OpeningWhipsawPenalty => -10,
+            Self::PreEarningsWindowPenalty => -20,
+            Self::NonLeadingSentimentPenalty => -25,
             // Retired in v3 after 90-day walk-forward ablation
-            Self::BullishSentimentDivergence => 0.0,
+            Self::BullishSentimentDivergence => 0,
         }
+    }
+
+    /// Empirically calibrated `v3` point weight (`×10` gives percentage points).
+    pub const fn points_v3(self) -> f64 {
+        (self.points_v3_pct() as f64) / 10.0
     }
 
     pub const fn as_str(self) -> &'static str {
@@ -685,20 +690,20 @@ pub struct OpportunityV3Inputs {
 /// - Applies soft regime penalties (`-10` for `VIX < 18`, `-10` for `09-10 ET`) rather than
 ///   hard bans so high-conviction multi-factor setups still fire in calm regimes.
 pub fn compute_opportunity_v3(inputs: &OpportunityV3Inputs) -> OpportunityResult {
-    let mut score: f64 = 0.0;
-    let mut items = Vec::with_capacity(9);
+    let mut score_pct: i32 = 0;
+    let mut items = Vec::with_capacity(11);
 
     // 1. Price support & resistance structure
     if let (Some(p), Some(sup)) = (inputs.price, inputs.support) {
         let near_limit = sup * SUPPORT_NEAR_BAND;
         if let Some(item) = classify_support_band(p, sup, near_limit) {
-            score += item.points_v3();
+            score_pct += item.points_v3_pct();
             items.push(item);
         }
     }
     if let Some(p) = inputs.price {
         if let Some(item) = classify_resistance_penalty(p, inputs.support, inputs.resistance) {
-            score += item.points_v3();
+            score_pct += item.points_v3_pct();
             items.push(item);
         }
     }
@@ -718,7 +723,7 @@ pub fn compute_opportunity_v3(inputs: &OpportunityV3Inputs) -> OpportunityResult
             } else {
                 ChecklistItem::BullishSentimentCrossoverNegativeSma
             };
-            score += item.points_v3();
+            score_pct += item.points_v3_pct();
             items.push(item);
         }
     }
@@ -729,17 +734,17 @@ pub fn compute_opportunity_v3(inputs: &OpportunityV3Inputs) -> OpportunityResult
     if let (Some(ns), Some(ss)) = (news, social) {
         if ns > 0.0 && ss > 0.0 {
             let item = ChecklistItem::NewsSocialConsensus;
-            score += item.points_v3();
+            score_pct += item.points_v3_pct();
             items.push(item);
         } else if ns < V3_NEGATIVE_NEWS_THRESHOLD {
             let item = ChecklistItem::NegativeNewsContradiction;
-            score += item.points_v3();
+            score_pct += item.points_v3_pct();
             items.push(item);
         }
     } else if let Some(ns) = news {
         if ns < V3_NEGATIVE_NEWS_THRESHOLD {
             let item = ChecklistItem::NegativeNewsContradiction;
-            score += item.points_v3();
+            score_pct += item.points_v3_pct();
             items.push(item);
         }
     }
@@ -748,11 +753,11 @@ pub fn compute_opportunity_v3(inputs: &OpportunityV3Inputs) -> OpportunityResult
     if let Some(z) = inputs.sentiment_z_score.filter(|v| v.is_finite()) {
         if z >= V3_STRONG_SENTIMENT_Z {
             let item = ChecklistItem::StrongSentimentShock;
-            score += item.points_v3();
+            score_pct += item.points_v3_pct();
             items.push(item);
         } else if z >= V3_MODERATE_SENTIMENT_Z {
             let item = ChecklistItem::ModerateSentimentShock;
-            score += item.points_v3();
+            score_pct += item.points_v3_pct();
             items.push(item);
         }
     }
@@ -761,7 +766,7 @@ pub fn compute_opportunity_v3(inputs: &OpportunityV3Inputs) -> OpportunityResult
     if let Some(rvol) = inputs.rvol.filter(|v| v.is_finite()) {
         if rvol >= V3_RVOL_ABSORPTION_THRESHOLD {
             let item = ChecklistItem::VolumeAbsorption;
-            score += item.points_v3();
+            score_pct += item.points_v3_pct();
             items.push(item);
         }
     }
@@ -772,11 +777,11 @@ pub fn compute_opportunity_v3(inputs: &OpportunityV3Inputs) -> OpportunityResult
         if v.is_finite() {
             if v > 0.0 {
                 let item = ChecklistItem::UndervaluedRelativeToSector;
-                score += item.points_v3();
+                score_pct += item.points_v3_pct();
                 items.push(item);
             } else if v == 0.0 {
                 let item = ChecklistItem::FairlyValuedRelativeToSector;
-                score += item.points_v3();
+                score_pct += item.points_v3_pct();
                 items.push(item);
             }
         }
@@ -786,14 +791,14 @@ pub fn compute_opportunity_v3(inputs: &OpportunityV3Inputs) -> OpportunityResult
     if let Some(vix_val) = inputs.vix_price.filter(|v| v.is_finite() && *v > 0.0) {
         if vix_val < V3_LOW_VIX_THRESHOLD {
             let item = ChecklistItem::LowVixRegimePenalty;
-            score += item.points_v3();
+            score_pct += item.points_v3_pct();
             items.push(item);
         }
     }
     if let Some(hr) = inputs.et_hour {
         if hr < V3_OPENING_WHIPSAW_END_ET_HOUR {
             let item = ChecklistItem::OpeningWhipsawPenalty;
-            score += item.points_v3();
+            score_pct += item.points_v3_pct();
             items.push(item);
         }
     }
@@ -802,7 +807,7 @@ pub fn compute_opportunity_v3(inputs: &OpportunityV3Inputs) -> OpportunityResult
     if let Some(days) = inputs.days_to_earnings {
         if (0..=V3_PRE_EARNINGS_GUARD_DAYS).contains(&days) {
             let item = ChecklistItem::PreEarningsWindowPenalty;
-            score += item.points_v3();
+            score_pct += item.points_v3_pct();
             items.push(item);
         }
     }
@@ -811,12 +816,12 @@ pub fn compute_opportunity_v3(inputs: &OpportunityV3Inputs) -> OpportunityResult
     if let Some(lead_r) = inputs.trailing_lead_r.filter(|v| v.is_finite()) {
         if lead_r < V3_MIN_LEAD_CORRELATION {
             let item = ChecklistItem::NonLeadingSentimentPenalty;
-            score += item.points_v3();
+            score_pct += item.points_v3_pct();
             items.push(item);
         }
     }
 
-    let opportunity_pct = (score * 10.0).clamp(0.0, 100.0);
+    let opportunity_pct = score_pct.clamp(0, 100) as f64;
 
     let class = if opportunity_pct >= 70.0 {
         OpportunityClass::StrongBuy
@@ -1783,26 +1788,14 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(6)]
     #[kani::stub(sqrt_nonneg, stub_sqrt_nonneg)]
-    fn verify_compute_opportunity_v3_soundness_and_checklist_accounting() {
-        let price = if kani::any() {
-            Some(f64::from(kani::any::<f32>()))
-        } else {
-            None
-        };
-        let support = if kani::any() {
-            Some(f64::from(kani::any::<f32>()))
-        } else {
-            None
-        };
-        let resistance = if kani::any() {
-            Some(f64::from(kani::any::<f32>()))
-        } else {
-            None
-        };
-        let sentiment = f64::from(kani::any::<f32>());
-        let sentiment_sma = f64::from(kani::any::<f32>());
+    fn verify_compute_opportunity_v3_core_and_gating() {
+        let price = if kani::any() { Some(kani::any()) } else { None };
+        let support = if kani::any() { Some(kani::any()) } else { None };
+        let resistance = if kani::any() { Some(kani::any()) } else { None };
+        let sentiment: f64 = kani::any();
+        let sentiment_sma: f64 = kani::any();
         let sample_count: u64 = kani::any();
         let effective_sample_size = f64::from(kani::any::<f32>());
         let sample_variance = if kani::any() {
@@ -1810,46 +1803,8 @@ mod kani_proofs {
         } else {
             None
         };
-        let news_sentiment = if kani::any() {
-            Some(f64::from(kani::any::<f32>()))
-        } else {
-            None
-        };
-        let social_sentiment = if kani::any() {
-            Some(f64::from(kani::any::<f32>()))
-        } else {
-            None
-        };
-        let sentiment_z_score = if kani::any() {
-            Some(f64::from(kani::any::<f32>()))
-        } else {
-            None
-        };
-        let rvol = if kani::any() {
-            Some(f64::from(kani::any::<f32>()))
-        } else {
-            None
-        };
-        let vix_price = if kani::any() {
-            Some(f64::from(kani::any::<f32>()))
-        } else {
-            None
-        };
-        let et_hour = if kani::any() {
-            Some(kani::any::<u32>() % 24)
-        } else {
-            None
-        };
-        let days_to_earnings = if kani::any() {
-            Some(kani::any::<i32>())
-        } else {
-            None
-        };
-        let trailing_lead_r = if kani::any() {
-            Some(f64::from(kani::any::<f32>()))
-        } else {
-            None
-        };
+        let news_sentiment = if kani::any() { Some(kani::any()) } else { None };
+        let social_sentiment = if kani::any() { Some(kani::any()) } else { None };
 
         let res = compute_opportunity_v3(&OpportunityV3Inputs {
             price,
@@ -1862,8 +1817,162 @@ mod kani_proofs {
             sample_variance,
             news_sentiment,
             social_sentiment,
+            sentiment_z_score: None,
+            rvol: None,
+            vix_price: None,
+            pe_relative: None,
+            et_hour: None,
+            days_to_earnings: None,
+            trailing_lead_r: None,
+        });
+
+        assert!(res.score.is_finite() && res.score >= 0.0 && res.score <= 100.0);
+        assert!(res.items.len() <= 4);
+        assert_eq!(res.class.is_buy_signal(), res.score >= 50.0);
+
+        let low_sample = sample_count < MIN_SENTIMENT_POSTS
+            || !effective_sample_size.is_finite()
+            || effective_sample_size < MIN_EFFECTIVE_SAMPLE_SIZE;
+        let mut expected_pct_int: i32 = 0;
+        for &item in &res.items {
+            expected_pct_int += item.points_v3_pct();
+            assert!(item != ChecklistItem::BullishSentimentDivergence);
+            if low_sample {
+                assert!(item != ChecklistItem::BullishSentimentCrossoverPositiveSma);
+                assert!(item != ChecklistItem::BullishSentimentCrossoverNegativeSma);
+            }
+        }
+        assert_eq!(res.score, expected_pct_int.clamp(0, 100) as f64);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::stub(sqrt_nonneg, stub_sqrt_nonneg)]
+    fn verify_compute_opportunity_v3_shocks_and_valuation() {
+        let strong_core: bool = kani::any();
+        let (
+            price,
+            support,
+            resistance,
+            sentiment,
+            sentiment_sma,
+            sample_count,
+            eff_n,
+            news,
+            social,
+        ) = if strong_core {
+            (
+                Some(100.0),
+                Some(100.0),
+                Some(120.0),
+                0.5,
+                0.1,
+                10_u64,
+                8.0,
+                Some(0.3),
+                Some(0.3),
+            )
+        } else {
+            (None, None, None, 0.0, 0.0, 0_u64, 0.0, None, None)
+        };
+
+        let sentiment_z_score = if kani::any() { Some(kani::any()) } else { None };
+        let rvol = if kani::any() { Some(kani::any()) } else { None };
+        let pe_relative = if kani::any() {
+            SectorRelativeScore::from_stored(kani::any())
+        } else {
+            None
+        };
+
+        let res = compute_opportunity_v3(&OpportunityV3Inputs {
+            price,
+            support,
+            resistance,
+            sentiment,
+            sentiment_sma,
+            sample_count,
+            effective_sample_size: eff_n,
+            sample_variance: None,
+            news_sentiment: news,
+            social_sentiment: social,
             sentiment_z_score,
             rvol,
+            vix_price: None,
+            pe_relative,
+            et_hour: None,
+            days_to_earnings: None,
+            trailing_lead_r: None,
+        });
+
+        assert!(res.score.is_finite() && res.score >= 0.0 && res.score <= 100.0);
+        assert!(res.items.len() <= 6);
+        assert_eq!(res.class.is_buy_signal(), res.score >= 50.0);
+
+        let mut expected_pct_int: i32 = 0;
+        for &item in &res.items {
+            expected_pct_int += item.points_v3_pct();
+            assert!(item != ChecklistItem::BullishSentimentDivergence);
+        }
+        assert_eq!(res.score, expected_pct_int.clamp(0, 100) as f64);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    #[kani::stub(sqrt_nonneg, stub_sqrt_nonneg)]
+    fn verify_compute_opportunity_v3_regime_and_guards() {
+        let strong_core: bool = kani::any();
+        let (
+            price,
+            support,
+            resistance,
+            sentiment,
+            sentiment_sma,
+            sample_count,
+            eff_n,
+            news,
+            social,
+        ) = if strong_core {
+            (
+                Some(100.0),
+                Some(100.0),
+                Some(120.0),
+                0.5,
+                0.1,
+                10_u64,
+                8.0,
+                Some(0.3),
+                Some(0.3),
+            )
+        } else {
+            (None, None, None, 0.0, 0.0, 0_u64, 0.0, None, None)
+        };
+
+        let vix_price = if kani::any() { Some(kani::any()) } else { None };
+        let et_hour = if kani::any() {
+            Some(kani::any::<u32>() % 24)
+        } else {
+            None
+        };
+        let days_to_earnings = if kani::any() {
+            Some(kani::any::<i32>())
+        } else {
+            None
+        };
+        let trailing_lead_r = if kani::any() { Some(kani::any()) } else { None };
+
+        let res = compute_opportunity_v3(&OpportunityV3Inputs {
+            price,
+            support,
+            resistance,
+            sentiment,
+            sentiment_sma,
+            sample_count,
+            effective_sample_size: eff_n,
+            sample_variance: None,
+            news_sentiment: news,
+            social_sentiment: social,
+            sentiment_z_score: None,
+            rvol: None,
             vix_price,
             pe_relative: None,
             et_hour,
@@ -1872,22 +1981,31 @@ mod kani_proofs {
         });
 
         assert!(res.score.is_finite() && res.score >= 0.0 && res.score <= 100.0);
-        let expected_raw: f64 = res.items.iter().map(|i| i.points_v3()).sum();
-        let expected_pct = (expected_raw * 10.0).clamp(0.0, 100.0);
-        assert!((res.score - expected_pct).abs() <= 1e-9);
+        assert!(res.items.len() <= 7);
         assert_eq!(res.class.is_buy_signal(), res.score >= 50.0);
 
-        // Zero/low-sample hours must never emit crossover items, and divergence is retired in v3.
-        let low_sample = sample_count < MIN_SENTIMENT_POSTS
-            || !effective_sample_size.is_finite()
-            || effective_sample_size < MIN_EFFECTIVE_SAMPLE_SIZE;
+        let mut expected_pct_int: i32 = 0;
+        let mut saw_pre_earnings = false;
+        let mut saw_non_leading = false;
         for &item in &res.items {
+            expected_pct_int += item.points_v3_pct();
             assert!(item != ChecklistItem::BullishSentimentDivergence);
-            if low_sample {
-                assert!(item != ChecklistItem::BullishSentimentCrossoverPositiveSma);
-                assert!(item != ChecklistItem::BullishSentimentCrossoverNegativeSma);
+            if item == ChecklistItem::PreEarningsWindowPenalty {
+                saw_pre_earnings = true;
+            }
+            if item == ChecklistItem::NonLeadingSentimentPenalty {
+                saw_non_leading = true;
             }
         }
+        assert_eq!(res.score, expected_pct_int.clamp(0, 100) as f64);
+
+        let expect_pre_earnings =
+            matches!(days_to_earnings, Some(d) if (0..=V3_PRE_EARNINGS_GUARD_DAYS).contains(&d));
+        assert_eq!(saw_pre_earnings, expect_pre_earnings);
+
+        let expect_non_leading =
+            matches!(trailing_lead_r, Some(r) if r.is_finite() && r < V3_MIN_LEAD_CORRELATION);
+        assert_eq!(saw_non_leading, expect_non_leading);
     }
 
     #[kani::proof]
