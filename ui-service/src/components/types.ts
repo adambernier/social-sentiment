@@ -65,6 +65,7 @@ export interface CorrelationBucket {
   newsSentiment?: number | null;
   socialSentiment?: number | null;
   daysToEarnings?: number | null;
+  trailingLeadR?: number | null;
 }
 export interface EarningsInfo {
   reportDate: string;

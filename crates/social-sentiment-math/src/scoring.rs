@@ -63,6 +63,10 @@ pub const V3_OPENING_WHIPSAW_END_ET_HOUR: u32 = 11;
 /// V3 pre-earnings binary-event guard window in calendar days (`0 <= days_to_earnings <= 3`).
 pub const V3_PRE_EARNINGS_GUARD_DAYS: i32 = 3;
 
+/// V3 minimum trailing 28d positive lead correlation (`lag in +1..=+4h`) below which
+/// sentiment-driven buy setups incur a `-25` pt penalty (`Option B+`).
+pub const V3_MIN_LEAD_CORRELATION: f64 = 0.10;
+
 /// Discrete opportunity classification tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpportunityClass {
@@ -177,6 +181,7 @@ pub enum ChecklistItem {
     LowVixRegimePenalty,
     OpeningWhipsawPenalty,
     PreEarningsWindowPenalty,
+    NonLeadingSentimentPenalty,
 }
 
 impl ChecklistItem {
@@ -194,6 +199,7 @@ impl ChecklistItem {
             Self::NegativeNewsContradiction => -1.5,
             Self::LowVixRegimePenalty | Self::OpeningWhipsawPenalty => -1.0,
             Self::PreEarningsWindowPenalty => -2.0,
+            Self::NonLeadingSentimentPenalty => -2.5,
         }
     }
 
@@ -210,6 +216,7 @@ impl ChecklistItem {
             Self::FairlyValuedRelativeToSector => 0.5,
             Self::LowVixRegimePenalty | Self::OpeningWhipsawPenalty => -1.0,
             Self::PreEarningsWindowPenalty => -2.0,
+            Self::NonLeadingSentimentPenalty => -2.5,
             // Retired in v3 after 90-day walk-forward ablation
             Self::BullishSentimentDivergence => 0.0,
         }
@@ -243,6 +250,9 @@ impl ChecklistItem {
             Self::LowVixRegimePenalty => "Low-volatility chop regime (VIX < 18 penalty)",
             Self::OpeningWhipsawPenalty => "Opening-session whipsaw window (09-10 ET penalty)",
             Self::PreEarningsWindowPenalty => "Pre-earnings binary event window (<=3d penalty)",
+            Self::NonLeadingSentimentPenalty => {
+                "Sentiment not leading price (28d lead r < 0.10 penalty)"
+            }
         }
     }
 }
@@ -661,6 +671,8 @@ pub struct OpportunityV3Inputs {
     pub et_hour: Option<u32>,
     /// Calendar days until the next scheduled earnings report (`0..=3` triggers pre-earnings penalty).
     pub days_to_earnings: Option<i32>,
+    /// Strictly causal trailing 28d max positive lead correlation (`lag in +1..=+4h`); `< 0.10` incurs `-25` penalty.
+    pub trailing_lead_r: Option<f64>,
 }
 
 /// Walk-forward validated `v3` multi-factor opportunity scorer.
@@ -790,6 +802,15 @@ pub fn compute_opportunity_v3(inputs: &OpportunityV3Inputs) -> OpportunityResult
     if let Some(days) = inputs.days_to_earnings {
         if (0..=V3_PRE_EARNINGS_GUARD_DAYS).contains(&days) {
             let item = ChecklistItem::PreEarningsWindowPenalty;
+            score += item.points_v3();
+            items.push(item);
+        }
+    }
+
+    // 9. Causal 28d lead-correlation predictability guard (`lead_r < 0.10` -> -25 pts)
+    if let Some(lead_r) = inputs.trailing_lead_r.filter(|v| v.is_finite()) {
+        if lead_r < V3_MIN_LEAD_CORRELATION {
+            let item = ChecklistItem::NonLeadingSentimentPenalty;
             score += item.points_v3();
             items.push(item);
         }
@@ -1194,6 +1215,7 @@ mod tests {
             pe_relative: None,
             et_hour: Some(13),
             days_to_earnings: Some(15),
+            trailing_lead_r: Some(0.18),
         });
         assert_eq!(strong.score, 80.0);
         assert_eq!(strong.class, OpportunityClass::StrongBuy);
@@ -1203,8 +1225,12 @@ mod tests {
         assert!(!strong
             .items
             .contains(&ChecklistItem::PreEarningsWindowPenalty));
+        assert!(!strong
+            .items
+            .contains(&ChecklistItem::NonLeadingSentimentPenalty));
 
-        // Same setup in low-VIX (<18, -10), opening whipsaw (10 ET, -10), and pre-earnings (<=3d, -20) -> 40
+        // Same setup in low-VIX (<18, -10), opening whipsaw (10 ET, -10), pre-earnings (<=3d, -20),
+        // and non-leading sentiment (lead_r = 0.04 < 0.10, -25) -> 15
         let penalized = compute_opportunity_v3(&OpportunityV3Inputs {
             price: Some(100.0),
             support: Some(100.0),
@@ -1222,12 +1248,16 @@ mod tests {
             pe_relative: None,
             et_hour: Some(10),
             days_to_earnings: Some(2),
+            trailing_lead_r: Some(0.04),
         });
-        assert_eq!(penalized.score, 40.0);
-        assert_eq!(penalized.class, OpportunityClass::HoldNeutral);
+        assert_eq!(penalized.score, 15.0);
+        assert_eq!(penalized.class, OpportunityClass::CautionOverbought);
         assert!(penalized
             .items
             .contains(&ChecklistItem::PreEarningsWindowPenalty));
+        assert!(penalized
+            .items
+            .contains(&ChecklistItem::NonLeadingSentimentPenalty));
         assert!(penalized
             .items
             .contains(&ChecklistItem::LowVixRegimePenalty));
@@ -1753,7 +1783,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(11)]
+    #[kani::unwind(12)]
     #[kani::stub(sqrt_nonneg, stub_sqrt_nonneg)]
     fn verify_compute_opportunity_v3_soundness_and_checklist_accounting() {
         let price = if kani::any() {
@@ -1815,6 +1845,11 @@ mod kani_proofs {
         } else {
             None
         };
+        let trailing_lead_r = if kani::any() {
+            Some(f64::from(kani::any::<f32>()))
+        } else {
+            None
+        };
 
         let res = compute_opportunity_v3(&OpportunityV3Inputs {
             price,
@@ -1833,6 +1868,7 @@ mod kani_proofs {
             pe_relative: None,
             et_hour,
             days_to_earnings,
+            trailing_lead_r,
         });
 
         assert!(res.score.is_finite() && res.score >= 0.0 && res.score <= 100.0);

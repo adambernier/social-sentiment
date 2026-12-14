@@ -452,6 +452,12 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             earnings_proximity(&history.earnings_calendar, ts);
         let (support, resistance) = trailing_sr[i].unzip();
 
+        let (trailing_lead_r, trailing_lag_abs_r) = if is_open[i] {
+            causal_lead_lag_correlation(&decayed, &open_returns, i, BASELINE_Z_WINDOW_HOURS, 10)
+        } else {
+            (None, None)
+        };
+
         let prod_opportunity = compute_opportunity_v2(&OpportunityInputs {
             price: prices[i],
             support,
@@ -484,16 +490,8 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             pe_relative: pit_pe,
             et_hour: is_open[i].then_some(et_hour),
             days_to_earnings,
+            trailing_lead_r,
         });
-
-        // Strictly causal 28d lead/lag correlation (computed on open bars clearing v3 >= 50 or v2 >= 50)
-        let (trailing_lead_r, trailing_lag_abs_r) = if is_open[i]
-            && (prod_v3_opportunity.score >= 50.0 || prod_opportunity.score >= 50.0)
-        {
-            causal_lead_lag_correlation(&decayed, &open_returns, i, BASELINE_Z_WINDOW_HOURS, 10)
-        } else {
-            (None, None)
-        };
 
         // Ex-post forward triple-barrier evaluation (open-session bars only).
         let mut forward_open_prices = Vec::with_capacity(horizon_bars);

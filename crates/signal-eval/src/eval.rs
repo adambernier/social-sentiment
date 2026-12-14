@@ -615,19 +615,29 @@ pub fn evaluate_all(
     // 5b. Track 3.3 (Causal 28d Lead/Lag) & Track 5.2 (Causal Self-Audit / Conformal Abstention) gates
     let (v3_hist_by_sym, v3_hist_all) = build_causal_v3_history(timelines, cooldown_bars);
 
+    let v3_score_without_lead_penalty = |b: &EvaluatedBar| -> f64 {
+        let raw: f64 = b
+            .prod_v3_opportunity
+            .items
+            .iter()
+            .filter(|&&i| i != ChecklistItem::NonLeadingSentimentPenalty)
+            .map(|i| i.points_v3())
+            .sum();
+        (raw * 10.0).clamp(0.0, 100.0)
+    };
     let t33_lead_pos =
         collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
-            let s = b.prod_v3_opportunity.score;
+            let s = v3_score_without_lead_penalty(b);
             (s >= 50.0 && b.trailing_lead_r.is_none_or(|r| r > 0.0)).then_some(s)
         });
     let t33_lead_10 =
         collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
-            let s = b.prod_v3_opportunity.score;
+            let s = v3_score_without_lead_penalty(b);
             (s >= 50.0 && b.trailing_lead_r.is_some_and(|r| r >= 0.10)).then_some(s)
         });
     let t33_lead_soft_pen15 =
         collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
-            let mut s = b.prod_v3_opportunity.score;
+            let mut s = v3_score_without_lead_penalty(b);
             if b.trailing_lead_r.is_some_and(|r| r < 0.10) {
                 s = (s - 15.0).max(0.0);
             }
@@ -635,10 +645,7 @@ pub fn evaluate_all(
         });
     let t33_lead_soft_pen25 =
         collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
-            let mut s = b.prod_v3_opportunity.score;
-            if b.trailing_lead_r.is_some_and(|r| r < 0.10) {
-                s = (s - 25.0).max(0.0);
-            }
+            let s = b.prod_v3_opportunity.score;
             (s >= 50.0).then_some(s)
         });
     let t33_lead_beats_lag =
@@ -732,7 +739,7 @@ pub fn evaluate_all(
         });
     let t33_soft15_conformal_25 =
         collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
-            let mut s = b.prod_v3_opportunity.score;
+            let mut s = v3_score_without_lead_penalty(b);
             if b.trailing_lead_r.is_some_and(|r| r < 0.10) {
                 s = (s - 15.0).max(0.0);
             }
@@ -921,7 +928,7 @@ pub fn evaluate_all(
         "wf_v3_ldA",
         |b| {
             if b.trailing_lead_r.is_some_and(|r| r >= 0.10) {
-                b.prod_v3_opportunity.score
+                v3_score_without_lead_penalty(b)
             } else {
                 0.0
             }
@@ -936,7 +943,7 @@ pub fn evaluate_all(
         cooldown_bars,
         "wf_v3_ldB",
         |b| {
-            let mut s = b.prod_v3_opportunity.score;
+            let mut s = v3_score_without_lead_penalty(b);
             if b.trailing_lead_r.is_some_and(|r| r < 0.10) {
                 s = (s - 15.0).max(0.0);
             }

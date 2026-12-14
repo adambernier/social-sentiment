@@ -86,6 +86,9 @@ export default function OpportunityScanner({ state }: DashboardDataProps) {
           ...(has("pre-earnings")
             ? [{ key: "pre-earnings", text: "Pre-earnings event window (-20% penalty)", active: true, penalty: true }]
             : []),
+          ...(has("not leading")
+            ? [{ key: "non-leading", text: "28d sentiment not leading price (-25% penalty)", active: true, penalty: true }]
+            : []),
         ];
 
         return (

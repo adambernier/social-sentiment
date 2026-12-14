@@ -245,6 +245,22 @@ const CorrelationTooltip = ({
                 </span>
               </div>
             )}
+            {typeof data.trailingLeadR === "number" && (
+              <div className="mt-1 flex items-center justify-between gap-4 text-[10px] text-slate-400 tabular-nums">
+                <span>28d Lead r (+1..4h)</span>
+                <span
+                  className={cn(
+                    "font-semibold",
+                    data.trailingLeadR >= 0.1
+                      ? "text-emerald-300"
+                      : "text-amber-300",
+                  )}
+                >
+                  {data.trailingLeadR >= 0 ? "+" : ""}
+                  {data.trailingLeadR.toFixed(2)}
+                </span>
+              </div>
+            )}
           </div>
         )}
       {data.buySignal && (

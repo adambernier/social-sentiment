@@ -266,6 +266,8 @@ struct CorrelationBucket {
     social_sentiment: Option<f64>,
     #[serde(rename = "daysToEarnings", skip_serializing_if = "Option::is_none")]
     days_to_earnings: Option<i32>,
+    #[serde(rename = "trailingLeadR", skip_serializing_if = "Option::is_none")]
+    trailing_lead_r: Option<f64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1454,7 +1456,8 @@ use social_sentiment_math::{
     },
     timeseries::{
         compute_sentiment_macd, decayed_sentiment_series, pearson, percentile,
-        rolling_hourly_volatility, trailing_trading_support_resistance, SENTIMENT_HOURLY_DECAY,
+        rolling_hourly_volatility, simple_return, trailing_trading_support_resistance,
+        SENTIMENT_HOURLY_DECAY,
     },
 };
 
@@ -1524,6 +1527,38 @@ struct BucketAccum {
     social_total_weighted: f64,
     social_weighted_signal: f64,
     volume: Option<f64>,
+}
+
+fn causal_lead_correlation(
+    decayed: &[f64],
+    open_returns: &[Option<f64>],
+    i: usize,
+    window_hours: usize,
+    min_pairs: usize,
+) -> Option<f64> {
+    if i < 6 {
+        return None;
+    }
+    let start = i.saturating_sub(window_hours);
+    let mut best_lead: Option<f64> = None;
+    for lag in 1..=4_usize {
+        let mut pairs = Vec::new();
+        for (t, &s) in decayed.iter().enumerate().take(i).skip(start) {
+            let target = t + lag;
+            if target >= i {
+                break;
+            }
+            if let Some(r) = open_returns[target] {
+                pairs.push((s, r));
+            }
+        }
+        if pairs.len() >= min_pairs {
+            if let Some(c) = pearson(&pairs) {
+                best_lead = Some(best_lead.map_or(c, |prev| prev.max(c)));
+            }
+        }
+    }
+    best_lead
 }
 
 fn days_to_next_earnings(
@@ -1638,6 +1673,24 @@ fn evaluate_signal_timeline(
         SIGNAL_VOL_MIN_RETURNS,
     );
 
+    // Adjacent regular-session intraday 1h returns (strictly backward-looking at index `k`).
+    let mut open_returns: Vec<Option<f64>> = vec![None; n];
+    let mut prev_open_for_ret: Option<f64> = None;
+    for k in 0..n {
+        if is_open[k] {
+            if let Some(p) = raw_prices[k].filter(|v| v.is_finite() && *v > 0.0) {
+                if let Some(prev) = prev_open_for_ret {
+                    open_returns[k] = simple_return(prev, p);
+                }
+                prev_open_for_ret = Some(p);
+            } else {
+                prev_open_for_ret = None;
+            }
+        } else {
+            prev_open_for_ret = None;
+        }
+    }
+
     for i in 0..n {
         if let Some((sup, res)) = trailing_sr[i] {
             buckets[i].support_price = Some(sup);
@@ -1685,7 +1738,13 @@ fn evaluate_signal_timeline(
         let pit_vix = point_in_time_lookup(vix_history, accum[i].bucket_time);
         let pit_pe = point_in_time_lookup(pe_history, accum[i].bucket_time);
         let days_to_earnings = days_to_next_earnings(earnings_calendar, accum[i].bucket_time);
+        let trailing_lead_r = if is_open[i] || i + 1 == n {
+            causal_lead_correlation(&decayed, &open_returns, i, BASELINE_Z_WINDOW_HOURS, 10)
+        } else {
+            None
+        };
         buckets[i].days_to_earnings = days_to_earnings;
+        buckets[i].trailing_lead_r = trailing_lead_r;
         let (bucket_sup, bucket_res) = trailing_sr[i].unzip();
 
         let opp = compute_opportunity_v3(&OpportunityV3Inputs {
@@ -1705,6 +1764,7 @@ fn evaluate_signal_timeline(
             pe_relative: pit_pe,
             et_hour: is_open[i].then_some(et_hour),
             days_to_earnings,
+            trailing_lead_r,
         });
 
         buckets[i].buy_score = Some(opp.score);
@@ -2531,6 +2591,7 @@ async fn correlation_handler(
             news_sentiment: None,
             social_sentiment: None,
             days_to_earnings: None,
+            trailing_lead_r: None,
         });
     }
 
@@ -3048,6 +3109,7 @@ mod tests {
                 news_sentiment: None,
                 social_sentiment: None,
                 days_to_earnings: None,
+                trailing_lead_r: None,
             });
         }
         (buckets, accum)
