@@ -9,7 +9,6 @@ import TelemetryGrid from "./dashboard/TelemetryGrid";
 import LagSweepChart from "./dashboard/LagSweepChart";
 import CorrelationChart from "./dashboard/CorrelationChart";
 import OpportunityScanner from "./dashboard/OpportunityScanner";
-import FundamentalMetrics from "./dashboard/FundamentalMetrics";
 import Feed from "./dashboard/Feed";
 import Sidebar from "./dashboard/Sidebar";
 
@@ -27,22 +26,21 @@ export default function Dashboard() {
       {isInitialHydrating && (
         <div className="fixed top-0 left-0 right-0 h-0.5 bg-gradient-to-r from-indigo-500 via-cyan-400 to-emerald-400 animate-pulse z-50" />
       )}
-      <div className="max-w-[1600px] mx-auto space-y-6">
+      <div className="max-w-[1600px] mx-auto space-y-5">
         <Header {...dashboardData} />
-        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-          <div className="xl:col-span-7 flex flex-col gap-6">
-            <TickerActivity {...dashboardData} />
-            <TelemetryGrid {...dashboardData} />
+        <TickerActivity {...dashboardData} />
+        <TelemetryGrid {...dashboardData} />
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-stretch">
+          <div className="xl:col-span-8 flex flex-col">
+            <CorrelationChart {...dashboardData} />
           </div>
-          <div className="xl:col-span-5 grid grid-cols-1 md:grid-cols-2 gap-6 h-full">
-            <FundamentalMetrics {...dashboardData} />
+          <div className="xl:col-span-4 flex flex-col">
             <OpportunityScanner {...dashboardData} />
           </div>
         </div>
         {GlobalContextPanel ? (
           <GlobalContextPanel symbol={dashboardData.state.symbol} />
         ) : null}
-        <CorrelationChart {...dashboardData} />
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
           <Feed {...dashboardData} />
           <Sidebar {...dashboardData} />

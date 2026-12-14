@@ -449,58 +449,60 @@ export default function CorrelationChart({ state, setters }: DashboardDataProps)
   // and their local values are displayed inside the tooltip for each bucket.
 
   return (
-    <section className="bg-slate-900/40 backdrop-blur-xl border border-white/5 rounded-2xl p-4 sm:p-6 shadow-2xl">
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 mb-6">
-        <div className="flex flex-wrap items-center gap-3">
-          <h2 className="text-lg font-bold flex items-center gap-2 text-white">
-            <BarChart2 className="w-5 h-5 text-indigo-400 shrink-0" />
-            Sentiment vs. Price Correlation
-          </h2>
-          <div className="flex flex-wrap items-center bg-slate-950/60 p-0.5 rounded-lg border border-white/5">
-            <button
-              type="button"
-              onClick={() => setChartView("volume")}
-              className={cn(
-                "px-2.5 py-1 text-xs font-semibold rounded-md transition-all cursor-pointer",
-                chartView === "volume" ? "bg-indigo-500 text-white shadow-md" : "text-slate-400 hover:text-slate-200"
-              )}
-            >
-              Volume
-            </button>
-            <button
-              type="button"
-              onClick={() => setChartView("sentiment")}
-              className={cn(
-                "px-2.5 py-1 text-xs font-semibold rounded-md transition-all cursor-pointer",
-                chartView === "sentiment" ? "bg-indigo-500 text-white shadow-md" : "text-slate-400 hover:text-slate-200"
-              )}
-            >
-              Sentiment Trend
-            </button>
-            <div className="w-px h-4 bg-slate-700/50 mx-1 my-auto"></div>
-            <button
-              type="button"
-              onClick={() => setHideExtended(!hideExtended)}
-              className={cn(
-                "px-2.5 py-1 text-xs font-semibold rounded-md transition-all cursor-pointer",
-                hideExtended ? "bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 shadow-md" : "text-slate-400 hover:text-slate-200"
-              )}
-            >
-              {hideExtended ? "Show All Hours" : "Hide Closed"}
-            </button>
-            {chartView === "sentiment" && (
+    <section className="bg-slate-900/40 backdrop-blur-xl border border-white/5 rounded-2xl p-4 sm:p-6 shadow-2xl h-full flex flex-col">
+      <div className="flex flex-col gap-3 mb-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <h2 className="text-lg font-bold flex items-center gap-2 text-white">
+              <BarChart2 className="w-5 h-5 text-indigo-400 shrink-0" />
+              Sentiment vs. Price Correlation
+            </h2>
+            <div className="flex flex-wrap items-center bg-slate-950/60 p-0.5 rounded-lg border border-white/5">
               <button
                 type="button"
-                onClick={() => setShowCiBand(!showCiBand)}
-                title="Toggle finite-sample 95% Hoeffding / Empirical Bernstein confidence band"
+                onClick={() => setChartView("volume")}
                 className={cn(
                   "px-2.5 py-1 text-xs font-semibold rounded-md transition-all cursor-pointer",
-                  showCiBand ? "bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 shadow-md" : "text-slate-400 hover:text-slate-200"
+                  chartView === "volume" ? "bg-indigo-500 text-white shadow-md" : "text-slate-400 hover:text-slate-200"
                 )}
               >
-                95% CI
+                Volume
               </button>
-            )}
+              <button
+                type="button"
+                onClick={() => setChartView("sentiment")}
+                className={cn(
+                  "px-2.5 py-1 text-xs font-semibold rounded-md transition-all cursor-pointer",
+                  chartView === "sentiment" ? "bg-indigo-500 text-white shadow-md" : "text-slate-400 hover:text-slate-200"
+                )}
+              >
+                Sentiment Trend
+              </button>
+              <div className="w-px h-4 bg-slate-700/50 mx-1 my-auto"></div>
+              <button
+                type="button"
+                onClick={() => setHideExtended(!hideExtended)}
+                className={cn(
+                  "px-2.5 py-1 text-xs font-semibold rounded-md transition-all cursor-pointer",
+                  hideExtended ? "bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 shadow-md" : "text-slate-400 hover:text-slate-200"
+                )}
+              >
+                {hideExtended ? "Show All Hours" : "Hide Closed"}
+              </button>
+              {chartView === "sentiment" && (
+                <button
+                  type="button"
+                  onClick={() => setShowCiBand(!showCiBand)}
+                  title="Toggle finite-sample 95% Hoeffding / Empirical Bernstein confidence band"
+                  className={cn(
+                    "px-2.5 py-1 text-xs font-semibold rounded-md transition-all cursor-pointer",
+                    showCiBand ? "bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 shadow-md" : "text-slate-400 hover:text-slate-200"
+                  )}
+                >
+                  95% CI
+                </button>
+              )}
+            </div>
           </div>
           {selectedHour ? (
             <span className="inline-flex items-center gap-1.5 text-xs bg-indigo-500/20 text-indigo-300 px-2.5 py-1 rounded-md border border-indigo-500/30">
@@ -520,7 +522,7 @@ export default function CorrelationChart({ state, setters }: DashboardDataProps)
             </span>
           )}
         </div>
-        <div className="flex flex-wrap items-center gap-4 text-xs font-medium text-slate-400">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs font-medium text-slate-400">
           {chartView === "volume" ? (
             <>
               <div className="flex items-center gap-1"><div className="w-3 h-3 rounded-sm bg-emerald-500"></div> Positive</div>
@@ -605,7 +607,7 @@ export default function CorrelationChart({ state, setters }: DashboardDataProps)
           )}
         </div>
       </div>
-      <div className="h-[400px]">
+      <div className="flex-1 min-h-[420px]">
         {!hasHydrated ? (
           <div className="w-full h-full rounded-xl bg-slate-950/40 border border-white/5 animate-pulse flex items-center justify-center text-xs text-slate-500">
             Loading correlation chart...
