@@ -73,6 +73,7 @@ pub enum OpportunityClass {
     StrongBuy,
     Accumulate,
     HoldNeutral,
+    NoSetup,
     CautionOverbought,
 }
 
@@ -82,6 +83,7 @@ impl OpportunityClass {
             Self::StrongBuy => "STRONG BUY",
             Self::Accumulate => "ACCUMULATE",
             Self::HoldNeutral => "HOLD / NEUTRAL",
+            Self::NoSetup => "NO SETUP / WAIT",
             Self::CautionOverbought => "CAUTION / OVERBOUGHT",
         }
     }
@@ -90,7 +92,7 @@ impl OpportunityClass {
         match self {
             Self::StrongBuy => "emerald",
             Self::Accumulate => "teal",
-            Self::HoldNeutral => "slate",
+            Self::HoldNeutral | Self::NoSetup => "slate",
             Self::CautionOverbought => "rose",
         }
     }
@@ -108,6 +110,7 @@ pub enum OpportunityStrategy {
     LongSharesOrBullCallSpread,
     SellPutCreditSpreads,
     HoldOrSellCoveredCalls,
+    StandAside,
     ProtectLongsOrBuyPuts,
     SellCallCreditSpreads,
 }
@@ -119,6 +122,7 @@ impl OpportunityStrategy {
             Self::LongSharesOrBullCallSpread => "Long Shares / Bull Call Spread",
             Self::SellPutCreditSpreads => "Sell Put Credit Spreads",
             Self::HoldOrSellCoveredCalls => "Hold / Sell Covered Calls",
+            Self::StandAside => "Stand Aside / Wait for Setup",
             Self::ProtectLongsOrBuyPuts => "Protect Longs / Buy Puts",
             Self::SellCallCreditSpreads => "Sell Call Credit Spreads",
         }
@@ -138,11 +142,14 @@ impl OpportunityStrategy {
             Self::HoldOrSellCoveredCalls => {
                 "Neutral market stance. Capitalize on range-bound behavior using covered call writing."
             }
+            Self::StandAside => {
+                "Insufficient bullish conviction or non-leading sentiment regime. Wait for price support and sentiment confirmation."
+            }
             Self::ProtectLongsOrBuyPuts => {
-                "Overbought stance. Trim shares or buy puts to hedge downside risk."
+                "Price testing resistance without bullish edge. Trim longs or buy puts to hedge downside risk."
             }
             Self::SellCallCreditSpreads => {
-                "High volatility overbought. Sell call credit spreads for fast premium decay."
+                "High volatility at resistance without bullish edge. Defined-risk call credit spreads harvest elevated premium."
             }
         }
     }
@@ -438,6 +445,7 @@ pub fn compute_opportunity(
             }
         }
         OpportunityClass::HoldNeutral => OpportunityStrategy::HoldOrSellCoveredCalls,
+        OpportunityClass::NoSetup => OpportunityStrategy::StandAside,
         OpportunityClass::CautionOverbought => {
             if vix > 22.0 {
                 OpportunityStrategy::SellCallCreditSpreads
@@ -634,6 +642,7 @@ pub fn compute_opportunity_v2(inputs: &OpportunityInputs<'_>) -> OpportunityResu
             }
         }
         OpportunityClass::HoldNeutral => OpportunityStrategy::HoldOrSellCoveredCalls,
+        OpportunityClass::NoSetup => OpportunityStrategy::StandAside,
         OpportunityClass::CautionOverbought => {
             if vix > 22.0 {
                 OpportunityStrategy::SellCallCreditSpreads
@@ -692,6 +701,7 @@ pub struct OpportunityV3Inputs {
 pub fn compute_opportunity_v3(inputs: &OpportunityV3Inputs) -> OpportunityResult {
     let mut score_pct: i32 = 0;
     let mut items = Vec::with_capacity(11);
+    let mut near_resistance = false;
 
     // 1. Price support & resistance structure
     if let (Some(p), Some(sup)) = (inputs.price, inputs.support) {
@@ -705,6 +715,7 @@ pub fn compute_opportunity_v3(inputs: &OpportunityV3Inputs) -> OpportunityResult
         if let Some(item) = classify_resistance_penalty(p, inputs.support, inputs.resistance) {
             score_pct += item.points_v3_pct();
             items.push(item);
+            near_resistance = true;
         }
     }
 
@@ -829,8 +840,10 @@ pub fn compute_opportunity_v3(inputs: &OpportunityV3Inputs) -> OpportunityResult
         OpportunityClass::Accumulate
     } else if opportunity_pct >= 30.0 {
         OpportunityClass::HoldNeutral
-    } else {
+    } else if near_resistance {
         OpportunityClass::CautionOverbought
+    } else {
+        OpportunityClass::NoSetup
     };
 
     let vix = inputs.vix_price.filter(|v| v.is_finite()).unwrap_or(15.0);
@@ -845,6 +858,7 @@ pub fn compute_opportunity_v3(inputs: &OpportunityV3Inputs) -> OpportunityResult
             }
         }
         OpportunityClass::HoldNeutral => OpportunityStrategy::HoldOrSellCoveredCalls,
+        OpportunityClass::NoSetup => OpportunityStrategy::StandAside,
         OpportunityClass::CautionOverbought => {
             if vix > 22.0 {
                 OpportunityStrategy::SellCallCreditSpreads
@@ -1256,7 +1270,9 @@ mod tests {
             trailing_lead_r: Some(0.04),
         });
         assert_eq!(penalized.score, 15.0);
-        assert_eq!(penalized.class, OpportunityClass::CautionOverbought);
+        // Not near resistance -> Stand Aside instead of false "Overbought / Sell Call Spreads"
+        assert_eq!(penalized.class, OpportunityClass::NoSetup);
+        assert_eq!(penalized.strategy_kind, OpportunityStrategy::StandAside);
         assert!(penalized
             .items
             .contains(&ChecklistItem::PreEarningsWindowPenalty));
@@ -1269,6 +1285,33 @@ mod tests {
         assert!(penalized
             .items
             .contains(&ChecklistItem::OpeningWhipsawPenalty));
+
+        // Testing resistance without bullish edge + elevated VIX -> true CautionOverbought
+        let overbought = compute_opportunity_v3(&OpportunityV3Inputs {
+            price: Some(114.0),
+            support: Some(100.0),
+            resistance: Some(115.0),
+            sentiment: -0.1,
+            sentiment_sma: 0.0,
+            sample_count: 10,
+            effective_sample_size: 8.0,
+            sample_variance: Some(0.05),
+            news_sentiment: None,
+            social_sentiment: None,
+            sentiment_z_score: None,
+            rvol: None,
+            vix_price: Some(24.0),
+            pe_relative: None,
+            et_hour: Some(13),
+            days_to_earnings: None,
+            trailing_lead_r: Some(0.15),
+        });
+        assert_eq!(overbought.score, 0.0);
+        assert_eq!(overbought.class, OpportunityClass::CautionOverbought);
+        assert_eq!(
+            overbought.strategy_kind,
+            OpportunityStrategy::SellCallCreditSpreads
+        );
     }
 
     #[test]
@@ -1456,6 +1499,9 @@ mod kani_proofs {
                     OpportunityStrategy::HoldOrSellCoveredCalls
                 );
                 assert!(!res.strategy_kind.is_bullish() && !res.strategy_kind.is_bearish());
+            }
+            OpportunityClass::NoSetup => {
+                unreachable!("legacy v1 never emits NoSetup");
             }
             OpportunityClass::CautionOverbought => {
                 assert!(res.strategy_kind.is_bearish());
@@ -1834,15 +1880,26 @@ mod kani_proofs {
             || !effective_sample_size.is_finite()
             || effective_sample_size < MIN_EFFECTIVE_SAMPLE_SIZE;
         let mut expected_pct_int: i32 = 0;
+        let mut saw_near_resistance = false;
         for &item in &res.items {
             expected_pct_int += item.points_v3_pct();
             assert!(item != ChecklistItem::BullishSentimentDivergence);
+            if item == ChecklistItem::PriceNearResistance {
+                saw_near_resistance = true;
+            }
             if low_sample {
                 assert!(item != ChecklistItem::BullishSentimentCrossoverPositiveSma);
                 assert!(item != ChecklistItem::BullishSentimentCrossoverNegativeSma);
             }
         }
         assert_eq!(res.score, expected_pct_int.clamp(0, 100) as f64);
+        if res.class == OpportunityClass::CautionOverbought {
+            assert!(saw_near_resistance && res.score < 30.0);
+        }
+        if res.strategy_kind.is_bearish() {
+            assert_eq!(res.class, OpportunityClass::CautionOverbought);
+            assert!(saw_near_resistance);
+        }
     }
 
     #[kani::proof]
