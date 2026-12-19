@@ -1509,9 +1509,9 @@ use social_sentiment_math::{
         TRIPLE_BARRIER_HORIZON_OPEN_BARS, TRIPLE_BARRIER_MIN_MOVE, TRIPLE_BARRIER_UP_MULT,
     },
     timeseries::{
-        compute_sentiment_macd, decayed_sentiment_series, pearson, percentile,
+        compute_sentiment_macd, decayed_sentiment_series, pearson, percentile, rolling_hourly_atr,
         rolling_hourly_volatility, simple_return, trailing_trading_support_resistance,
-        SENTIMENT_HOURLY_DECAY,
+        DEFAULT_ATR_MIN_BARS, DEFAULT_ATR_OPEN_BARS, SENTIMENT_HOURLY_DECAY,
     },
 };
 
@@ -1580,6 +1580,8 @@ struct BucketAccum {
     news_weighted_signal: f64,
     social_total_weighted: f64,
     social_weighted_signal: f64,
+    high_price: Option<f64>,
+    low_price: Option<f64>,
     volume: Option<f64>,
 }
 
@@ -1711,14 +1713,24 @@ fn evaluate_signal_timeline(
         buckets[i].sentiment_hist = m.hist;
     }
 
-    // 4. Strictly trailing regular-session S/R and rolling hourly volatility (zero lookahead)
+    // 4. Strictly trailing regular-session S/R, rolling hourly ATR, and volatility (zero lookahead)
     let raw_prices: Vec<Option<f64>> = buckets.iter().map(|b| b.raw_price).collect();
+    let high_prices: Vec<Option<f64>> = accum.iter().map(|a| a.high_price).collect();
+    let low_prices: Vec<Option<f64>> = accum.iter().map(|a| a.low_price).collect();
     let is_open: Vec<bool> = buckets.iter().map(|b| b.is_market_open).collect();
     let trailing_sr = trailing_trading_support_resistance(
         &raw_prices,
         &is_open,
         SIGNAL_SR_OPEN_BARS,
         SIGNAL_SR_MIN_OPEN_BARS,
+    );
+    let trailing_atr = rolling_hourly_atr(
+        &high_prices,
+        &low_prices,
+        &raw_prices,
+        &is_open,
+        DEFAULT_ATR_OPEN_BARS,
+        DEFAULT_ATR_MIN_BARS,
     );
     let trailing_vol = rolling_hourly_volatility(
         &raw_prices,
@@ -1805,6 +1817,7 @@ fn evaluate_signal_timeline(
             price: raw_prices[i],
             support: bucket_sup,
             resistance: bucket_res,
+            atr: trailing_atr[i],
             sentiment: buckets[i].sentiment_index,
             sentiment_sma: buckets[i].sentiment_sma,
             sample_count: sample_counts[i],
@@ -2161,6 +2174,8 @@ async fn correlation_handler(
                 SELECT
                     symbol,
                     bucket_hour,
+                    high_price,
+                    low_price,
                     close_price,
                     last_volume::DOUBLE PRECISION AS volume,
                     had_regular_session AS is_market_open,
@@ -2173,6 +2188,8 @@ async fn correlation_handler(
                 SELECT
                     symbol,
                     date_trunc('hour', timestamp, 'UTC') AS bucket_hour,
+                    MAX(price) AS high_price,
+                    MIN(price) AS low_price,
                     (array_agg(price ORDER BY timestamp DESC))[1] AS close_price,
                     (array_agg(volume ORDER BY timestamp DESC))[1]::DOUBLE PRECISION AS volume,
                     bool_or(market_session = 'regular') AS is_market_open,
@@ -2185,6 +2202,8 @@ async fn correlation_handler(
                 SELECT
                     symbol,
                     bucket_hour,
+                    MAX(high_price) AS high_price,
+                    MIN(low_price) AS low_price,
                     (array_agg(close_price ORDER BY last_observed_at DESC))[1]
                         AS close_price,
                     (array_agg(volume ORDER BY last_observed_at DESC))[1]
@@ -2197,6 +2216,8 @@ async fn correlation_handler(
                 SELECT
                     symbol,
                     bucket_hour,
+                    high_price,
+                    low_price,
                     close_price,
                     volume,
                     is_market_open,
@@ -2211,6 +2232,8 @@ async fn correlation_handler(
             SELECT
                 symbol,
                 bucket_hour,
+                high_price,
+                low_price,
                 close_price AS price,
                 volume,
                 CASE
@@ -2651,6 +2674,8 @@ async fn correlation_handler(
             news_weighted_signal: 0.0,
             social_total_weighted: 0.0,
             social_weighted_signal: 0.0,
+            high_price: None,
+            low_price: None,
             volume: None,
         });
         full_buckets.push(CorrelationBucket {
@@ -2709,6 +2734,8 @@ async fn correlation_handler(
     for row in hourly_market_rows {
         let sym: String = row.get("symbol");
         let b_hour: DateTime<Utc> = row.get("bucket_hour");
+        let high_price: Option<f64> = row.get("high_price");
+        let low_price: Option<f64> = row.get("low_price");
         let price: f64 = row.get("price");
         let volume: Option<f64> = row.get("volume");
         let price_change: Option<f64> = row.get("price_change");
@@ -2729,6 +2756,8 @@ async fn correlation_handler(
                 full_buckets[idx].price_change = price_change;
                 full_buckets[idx].raw_price = Some(price);
                 full_buckets[idx].is_market_open = is_market_open;
+                accum[idx].high_price = high_price;
+                accum[idx].low_price = low_price;
                 accum[idx].volume = volume;
             }
         } else if primary_future_symbol.as_deref() == Some(&sym) {
@@ -3241,6 +3270,8 @@ mod tests {
                 news_weighted_signal: if pos > 0 { 1.8 * sig_mean } else { 0.0 },
                 social_total_weighted: if n > 0.0 { n * w } else { 0.0 },
                 social_weighted_signal: if n > 0.0 { n * w * sig_mean } else { 0.0 },
+                high_price: Some(price + 0.5),
+                low_price: Some((price - 0.5).max(0.01)),
                 volume: is_open.then_some(1_000_000.0 + (i % 7) as f64 * 100_000.0),
             });
             buckets.push(CorrelationBucket {

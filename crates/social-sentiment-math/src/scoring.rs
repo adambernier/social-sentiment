@@ -9,8 +9,17 @@ pub const SUPPORT_NEAR_BAND: f64 = 0.025;
 /// Upper approach band above support (`(2.5%, 5.0%]`).
 pub const SUPPORT_APPROACH_MAX: f64 = 0.05;
 
-/// Resistance proximity band (`>= resistance * (1 - 2.5%)`) that penalizes buy setups.
+/// Resistance proximity band (`±2.5%` around resistance) that penalizes buy setups.
 pub const RESISTANCE_NEAR_BAND: f64 = 0.025;
+
+/// ATR multiplier for volatility-scaled support/resistance proximity bands (`±1.0 ATR`).
+pub const SR_ATR_NEAR_MULT: f64 = 1.0;
+
+/// Minimum ATR-scaled S/R band width as a fraction of the level (`0.5%`).
+pub const SR_ATR_MIN_BAND_PCT: f64 = 0.005;
+
+/// Maximum ATR-scaled S/R band width as a fraction of the level (`5.0%`).
+pub const SR_ATR_MAX_BAND_PCT: f64 = 0.05;
 
 /// Minimum hourly posts required before sentiment crossover/divergence rules can fire.
 pub const MIN_SENTIMENT_POSTS: u64 = 5;
@@ -506,10 +515,64 @@ pub fn sentiment_standard_error(sample_count: u64, sample_variance: Option<f64>)
     }
 }
 
+/// Compute a bounded half-width around a support or resistance level using hourly ATR
+/// when available (`clamped to [0.5%, 5.0%]` of `level`), falling back to `level * fallback_pct`
+/// when `atr` is missing or invalid.
+#[inline]
+pub fn sr_band_width(level: f64, atr: Option<f64>, fallback_pct: f64) -> Option<f64> {
+    if !level.is_finite() || level <= 0.0 || !fallback_pct.is_finite() || fallback_pct < 0.0 {
+        return None;
+    }
+    let width = match atr.filter(|a| a.is_finite() && *a >= 0.0) {
+        Some(a) => {
+            let min_w = level * SR_ATR_MIN_BAND_PCT;
+            let max_w = level * SR_ATR_MAX_BAND_PCT;
+            let scaled = a * SR_ATR_NEAR_MULT;
+            if !min_w.is_finite() || !max_w.is_finite() || !scaled.is_finite() {
+                return None;
+            }
+            scaled.clamp(min_w, max_w)
+        }
+        None => level * fallback_pct,
+    };
+    (width.is_finite() && width >= 0.0).then_some(width)
+}
+
+/// Pure bounded resistance-band classifier: returns `Some(PriceNearResistance)` when
+/// `price` is within `[-near_limit, +near_limit]` of `resistance` (and `resistance` exceeds
+/// `support` by more than `near_limit` when support is present so tight flat bands do not
+/// double-penalize support setups). Clean breakouts strictly above `resistance + near_limit`
+/// return `None`.
+#[inline]
+pub fn classify_resistance_band(
+    p: f64,
+    support: Option<f64>,
+    resistance: Option<f64>,
+    near_limit: f64,
+) -> Option<ChecklistItem> {
+    let res = resistance.filter(|r| r.is_finite() && *r > 0.0)?;
+    if !p.is_finite() || p <= 0.0 || !near_limit.is_finite() || near_limit < 0.0 {
+        return None;
+    }
+    if let Some(sup) = support.filter(|s| s.is_finite() && *s > 0.0) {
+        let sep = res - sup;
+        if !sep.is_finite() || sep <= near_limit {
+            return None;
+        }
+    }
+    let delta = p - res;
+    if delta.is_finite() && delta >= -near_limit && delta <= near_limit {
+        Some(ChecklistItem::PriceNearResistance)
+    } else {
+        None
+    }
+}
+
 /// Pure resistance-penalty classifier: returns `Some(PriceNearResistance)` when
-/// `price` is within `RESISTANCE_NEAR_BAND` (`2.5%`) below or above `resistance`
-/// (and `resistance` strictly exceeds `support` when support is present so tight
-/// flat bands do not double-penalize support setups).
+/// `price` is within the bounded `[resistance - 2.5%, resistance + 2.5%]` zone
+/// (and `resistance` strictly exceeds `support` by more than `2.5%` when support is
+/// present so tight flat bands do not double-penalize support setups). Clean breakouts
+/// strictly above `resistance * (1 + 2.5%)` are not penalized.
 #[inline]
 pub fn classify_resistance_penalty(
     p: f64,
@@ -517,20 +580,8 @@ pub fn classify_resistance_penalty(
     resistance: Option<f64>,
 ) -> Option<ChecklistItem> {
     let res = resistance.filter(|r| r.is_finite() && *r > 0.0)?;
-    if !p.is_finite() || p <= 0.0 {
-        return None;
-    }
-    if let Some(sup) = support.filter(|s| s.is_finite() && *s > 0.0) {
-        if res <= sup * (1.0 + SUPPORT_NEAR_BAND) {
-            return None;
-        }
-    }
-    let threshold = res * (1.0 - RESISTANCE_NEAR_BAND);
-    if threshold.is_finite() && p >= threshold {
-        Some(ChecklistItem::PriceNearResistance)
-    } else {
-        None
-    }
+    let near_limit = res * RESISTANCE_NEAR_BAND;
+    classify_resistance_band(p, support, Some(res), near_limit)
 }
 
 /// CI/sample-size gated and resistance-aware opportunity scorer (`v2`).
@@ -670,6 +721,9 @@ pub struct OpportunityV3Inputs {
     pub price: Option<f64>,
     pub support: Option<f64>,
     pub resistance: Option<f64>,
+    /// Strictly trailing hourly Average True Range (ATR) for volatility-scaled S/R bands;
+    /// `None` falls back to fixed `±2.5%` percentage bands.
+    pub atr: Option<f64>,
     pub sentiment: f64,
     pub sentiment_sma: f64,
     pub sample_count: u64,
@@ -703,19 +757,22 @@ pub fn compute_opportunity_v3(inputs: &OpportunityV3Inputs) -> OpportunityResult
     let mut items = Vec::with_capacity(11);
     let mut near_resistance = false;
 
-    // 1. Price support & resistance structure
+    // 1. Price support & resistance structure (ATR-scaled bands with fixed % fallback)
     if let (Some(p), Some(sup)) = (inputs.price, inputs.support) {
-        let near_limit = sup * SUPPORT_NEAR_BAND;
-        if let Some(item) = classify_support_band(p, sup, near_limit) {
-            score_pct += item.points_v3_pct();
-            items.push(item);
+        if let Some(near_limit) = sr_band_width(sup, inputs.atr, SUPPORT_NEAR_BAND) {
+            if let Some(item) = classify_support_band(p, sup, near_limit) {
+                score_pct += item.points_v3_pct();
+                items.push(item);
+            }
         }
     }
-    if let Some(p) = inputs.price {
-        if let Some(item) = classify_resistance_penalty(p, inputs.support, inputs.resistance) {
-            score_pct += item.points_v3_pct();
-            items.push(item);
-            near_resistance = true;
+    if let (Some(p), Some(res)) = (inputs.price, inputs.resistance) {
+        if let Some(near_limit) = sr_band_width(res, inputs.atr, RESISTANCE_NEAR_BAND) {
+            if let Some(item) = classify_resistance_band(p, inputs.support, Some(res), near_limit) {
+                score_pct += item.points_v3_pct();
+                items.push(item);
+                near_resistance = true;
+            }
         }
     }
 
@@ -1221,6 +1278,7 @@ mod tests {
             price: Some(100.0),
             support: Some(100.0),
             resistance: Some(115.0),
+            atr: None,
             sentiment: 0.2,
             sentiment_sma: 0.2,
             sample_count: 12,
@@ -1254,6 +1312,7 @@ mod tests {
             price: Some(100.0),
             support: Some(100.0),
             resistance: Some(115.0),
+            atr: None,
             sentiment: 0.2,
             sentiment_sma: 0.2,
             sample_count: 12,
@@ -1291,6 +1350,7 @@ mod tests {
             price: Some(114.0),
             support: Some(100.0),
             resistance: Some(115.0),
+            atr: None,
             sentiment: -0.1,
             sentiment_sma: 0.0,
             sample_count: 10,
@@ -1312,6 +1372,118 @@ mod tests {
             overbought.strategy_kind,
             OpportunityStrategy::SellCallCreditSpreads
         );
+    }
+
+    #[test]
+    fn sr_band_width_scales_with_atr_clamps_bounds_and_falls_back_when_none() {
+        // Fallback to percentage when ATR is missing or invalid
+        assert_eq!(sr_band_width(100.0, None, 0.025), Some(2.5));
+        assert_eq!(sr_band_width(100.0, Some(f64::NAN), 0.025), Some(2.5));
+        assert_eq!(sr_band_width(100.0, Some(-1.0), 0.025), Some(2.5));
+        // Invalid level / fallback_pct rejected
+        assert_eq!(sr_band_width(0.0, Some(1.0), 0.025), None);
+        assert_eq!(sr_band_width(100.0, Some(1.0), -0.1), None);
+        // Normal ATR scaling within [0.5%, 5.0%]
+        assert_eq!(sr_band_width(100.0, Some(1.2), 0.025), Some(1.2));
+        // Floor clamp at 0.5%
+        assert_eq!(sr_band_width(100.0, Some(0.1), 0.025), Some(0.5));
+        // Ceiling clamp at 5.0%
+        assert_eq!(sr_band_width(100.0, Some(12.0), 0.025), Some(5.0));
+    }
+
+    #[test]
+    fn resistance_band_penalizes_at_resistance_but_allows_clean_breakout() {
+        // Fixed 2.5% fallback around 115.0 => [112.125, 117.875]
+        assert_eq!(
+            classify_resistance_penalty(114.0, Some(100.0), Some(115.0)),
+            Some(ChecklistItem::PriceNearResistance)
+        );
+        assert_eq!(
+            classify_resistance_penalty(117.0, Some(100.0), Some(115.0)),
+            Some(ChecklistItem::PriceNearResistance)
+        );
+        // Clean breakout strictly above 115.0 * 1.025 = 117.875 must NOT be penalized
+        assert_eq!(
+            classify_resistance_penalty(118.0, Some(100.0), Some(115.0)),
+            None
+        );
+
+        let breakout = compute_opportunity_v3(&OpportunityV3Inputs {
+            price: Some(118.0),
+            support: Some(100.0),
+            resistance: Some(115.0),
+            atr: None,
+            sentiment: -0.1,
+            sentiment_sma: 0.0,
+            sample_count: 10,
+            effective_sample_size: 8.0,
+            sample_variance: Some(0.05),
+            news_sentiment: None,
+            social_sentiment: None,
+            sentiment_z_score: None,
+            rvol: None,
+            vix_price: Some(24.0),
+            pe_relative: None,
+            et_hour: Some(13),
+            days_to_earnings: None,
+            trailing_lead_r: Some(0.15),
+        });
+        assert!(!breakout.items.contains(&ChecklistItem::PriceNearResistance));
+        assert_eq!(breakout.class, OpportunityClass::NoSetup);
+    }
+
+    #[test]
+    fn v3_uses_atr_scaled_support_and_resistance_bands() {
+        let base = OpportunityV3Inputs {
+            price: Some(101.8),
+            support: Some(100.0),
+            resistance: Some(120.0),
+            atr: Some(1.0), // ±1.0 near, (1.0, 2.0] approach
+            sentiment: 0.0,
+            sentiment_sma: 0.0,
+            sample_count: 0,
+            effective_sample_size: 0.0,
+            sample_variance: None,
+            news_sentiment: None,
+            social_sentiment: None,
+            sentiment_z_score: None,
+            rvol: None,
+            vix_price: Some(20.0),
+            pe_relative: None,
+            et_hour: Some(13),
+            days_to_earnings: None,
+            trailing_lead_r: None,
+        };
+        // With tight ATR=1.0, +1.8 above support is approaching (+15), not near (+25)
+        let tight = compute_opportunity_v3(&base);
+        assert_eq!(tight.items, vec![ChecklistItem::PriceApproachingSupport]);
+
+        // With wide ATR=2.0, +1.8 above support is inside the ±2.0 near band (+25)
+        let wide = compute_opportunity_v3(&OpportunityV3Inputs {
+            atr: Some(2.0),
+            ..base
+        });
+        assert_eq!(wide.items, vec![ChecklistItem::PriceNearSupport]);
+
+        // Resistance breakout with tight ATR=1.0: 121.5 > 120.0 + 1.0 => not penalized
+        let res_breakout = compute_opportunity_v3(&OpportunityV3Inputs {
+            price: Some(121.5),
+            atr: Some(1.0),
+            ..base
+        });
+        assert!(!res_breakout
+            .items
+            .contains(&ChecklistItem::PriceNearResistance));
+
+        // Same price with wide ATR=2.0: 121.5 <= 120.0 + 2.0 => still inside resistance zone
+        let res_inside = compute_opportunity_v3(&OpportunityV3Inputs {
+            price: Some(121.5),
+            atr: Some(2.0),
+            ..base
+        });
+        assert!(res_inside
+            .items
+            .contains(&ChecklistItem::PriceNearResistance));
     }
 
     #[test]
@@ -1834,12 +2006,73 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    fn verify_sr_band_width_bounded_and_finite() {
+        let level = f64::from(kani::any::<f32>());
+        let atr = if kani::any() {
+            Some(f64::from(kani::any::<f32>()))
+        } else {
+            None
+        };
+        let fallback_pct = f64::from(kani::any::<f32>());
+        let res = sr_band_width(level, atr, fallback_pct);
+        if !level.is_finite() || level <= 0.0 || !fallback_pct.is_finite() || fallback_pct < 0.0 {
+            assert_eq!(res, None);
+        } else if let Some(w) = res {
+            assert!(w.is_finite() && w >= 0.0);
+            if atr.is_some_and(|a| a.is_finite() && a >= 0.0) {
+                assert!(w >= level * SR_ATR_MIN_BAND_PCT);
+                assert!(w <= level * SR_ATR_MAX_BAND_PCT);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_classify_resistance_band_bounded_and_breakout_safe() {
+        let p = f64::from(kani::any::<f32>());
+        let support = if kani::any() {
+            Some(f64::from(kani::any::<f32>()))
+        } else {
+            None
+        };
+        let resistance = if kani::any() {
+            Some(f64::from(kani::any::<f32>()))
+        } else {
+            None
+        };
+        let near_limit = f64::from(kani::any::<f32>());
+
+        let res = classify_resistance_band(p, support, resistance, near_limit);
+        if let Some(item) = res {
+            assert_eq!(item, ChecklistItem::PriceNearResistance);
+            let r = resistance.expect("Some resistance required");
+            assert!(r.is_finite() && r > 0.0);
+            assert!(p.is_finite() && p > 0.0);
+            assert!(near_limit.is_finite() && near_limit >= 0.0);
+            let delta = p - r;
+            assert!(delta.is_finite() && delta >= -near_limit && delta <= near_limit);
+            if let Some(sup) = support.filter(|s| s.is_finite() && *s > 0.0) {
+                assert!((r - sup).is_finite() && (r - sup) > near_limit);
+            }
+        }
+        // Clean breakouts strictly above `r + near_limit` must never be penalized.
+        if let Some(r) = resistance.filter(|v| v.is_finite() && *v > 0.0) {
+            if p.is_finite() && p > 0.0 && near_limit.is_finite() && near_limit >= 0.0 {
+                let upper = r + near_limit;
+                if upper.is_finite() && p > upper {
+                    assert_eq!(res, None);
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
     #[kani::unwind(6)]
     #[kani::stub(sqrt_nonneg, stub_sqrt_nonneg)]
     fn verify_compute_opportunity_v3_core_and_gating() {
         let price = if kani::any() { Some(kani::any()) } else { None };
         let support = if kani::any() { Some(kani::any()) } else { None };
         let resistance = if kani::any() { Some(kani::any()) } else { None };
+        let atr = if kani::any() { Some(kani::any()) } else { None };
         let sentiment: f64 = kani::any();
         let sentiment_sma: f64 = kani::any();
         let sample_count: u64 = kani::any();
@@ -1856,6 +2089,7 @@ mod kani_proofs {
             price,
             support,
             resistance,
+            atr,
             sentiment,
             sentiment_sma,
             sample_count,
@@ -1945,6 +2179,7 @@ mod kani_proofs {
             price,
             support,
             resistance,
+            atr: None,
             sentiment,
             sentiment_sma,
             sample_count,
@@ -2021,6 +2256,7 @@ mod kani_proofs {
             price,
             support,
             resistance,
+            atr: None,
             sentiment,
             sentiment_sma,
             sample_count,

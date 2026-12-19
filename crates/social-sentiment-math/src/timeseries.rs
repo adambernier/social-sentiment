@@ -371,6 +371,94 @@ pub fn rolling_hourly_volatility(
     out
 }
 
+/// Default trailing regular-session hourly bar count for SMA Average True Range (ATR).
+pub const DEFAULT_ATR_OPEN_BARS: usize = 14;
+
+/// Minimum regular-session true-range observations before emitting hourly ATR.
+pub const DEFAULT_ATR_MIN_BARS: usize = 4;
+
+/// Compute single-bar True Range from finite positive OHLC bounds and an optional
+/// previous regular-session close.
+#[inline]
+pub fn true_range(high: f64, low: f64, prev_close: Option<f64>) -> Option<f64> {
+    if !high.is_finite() || !low.is_finite() || high <= 0.0 || low <= 0.0 || low > high {
+        return None;
+    }
+    let hl = high - low;
+    let tr = match prev_close.filter(|pc| pc.is_finite() && *pc > 0.0) {
+        Some(pc) => hl.max((high - pc).abs()).max((low - pc).abs()),
+        None => hl,
+    };
+    (tr.is_finite() && tr >= 0.0).then_some(tr)
+}
+
+/// Compute strictly trailing (zero-lookahead) fixed-window SMA Average True Range (ATR)
+/// over regular-session hourly OHLC bars.
+///
+/// Resets `prev_open_close` across closed/overnight/weekend bars so multi-hour gaps do not
+/// inflate intraday hourly ATR, and uses a fixed trailing SMA rather than a recursive EMA
+/// so results remain bit-for-bit invariant across display-window switches.
+///
+/// Returns `None` at index `i` until at least `min_bars.max(1)` valid regular-session
+/// true-range samples exist in `0..=i`.
+pub fn rolling_hourly_atr(
+    highs: &[Option<f64>],
+    lows: &[Option<f64>],
+    closes: &[Option<f64>],
+    is_open: &[bool],
+    window_open_bars: usize,
+    min_bars: usize,
+) -> Vec<Option<f64>> {
+    let n = closes.len().min(is_open.len());
+    let mut out = Vec::with_capacity(n);
+    if window_open_bars == 0 {
+        out.resize(n, None);
+        return out;
+    }
+    let req = min_bars.max(1);
+    let mut tr_samples: Vec<f64> = Vec::with_capacity(n);
+    let mut prev_open_close: Option<f64> = None;
+
+    for i in 0..n {
+        if is_open[i] {
+            if let Some(close) = closes[i].filter(|v| v.is_finite() && *v > 0.0) {
+                let hi = highs
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(close)
+                    .max(close);
+                let lo = lows
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(close)
+                    .min(close);
+                if let Some(tr) = true_range(hi, lo, prev_open_close) {
+                    tr_samples.push(tr);
+                }
+                prev_open_close = Some(close);
+            } else {
+                prev_open_close = None;
+            }
+        } else {
+            prev_open_close = None;
+        }
+        if tr_samples.len() < req {
+            out.push(None);
+            continue;
+        }
+        let start = tr_samples.len().saturating_sub(window_open_bars);
+        let slice = &tr_samples[start..];
+        let sum: f64 = slice.iter().sum();
+        let mean = sum / (slice.len() as f64);
+        out.push(mean.is_finite().then_some(mean));
+    }
+    out
+}
+
 /// Pearson correlation with minimum 3 observations (used by API correlation sweeps).
 pub fn pearson(pairs: &[(f64, f64)]) -> Option<f64> {
     pearson_and_beta(pairs, 3).0
@@ -471,6 +559,83 @@ mod tests {
         assert_eq!(vol[2], None); // 0 intraday returns so far (reset across closed bar)
         assert_eq!(vol[3], None); // only 1 intraday return so far (102 -> 100)
         assert!(vol[4].is_some_and(|v| v > 0.03 && v < 0.05));
+    }
+
+    #[test]
+    fn true_range_handles_gaps_and_invalid_inputs() {
+        assert_eq!(true_range(105.0, 100.0, None), Some(5.0));
+        // Gap up from 98 -> max(105-100=5, |105-98|=7, |100-98|=2) = 7
+        assert_eq!(true_range(105.0, 100.0, Some(98.0)), Some(7.0));
+        // Gap down from 110 -> max(105-100=5, |105-110|=5, |100-110|=10) = 10
+        assert_eq!(true_range(105.0, 100.0, Some(110.0)), Some(10.0));
+        // Invalid domains rejected
+        assert_eq!(true_range(99.0, 100.0, None), None);
+        assert_eq!(true_range(0.0, 0.0, None), None);
+        assert_eq!(true_range(f64::NAN, 100.0, Some(100.0)), None);
+        assert_eq!(true_range(105.0, -1.0, None), None);
+        // Invalid prev_close falls back to high - low
+        assert_eq!(true_range(105.0, 100.0, Some(f64::NAN)), Some(5.0));
+    }
+
+    #[test]
+    fn rolling_hourly_atr_ignores_closed_hours_resets_across_gaps_and_is_zero_lookahead() {
+        // Bar 0: open 100..102 (close 101) -> TR = 2.0
+        // Bar 1: closed 50..500 -> ignored, resets prev_open_close
+        // Bar 2: open 120..124 (close 122) -> gap from 101 must NOT inflate TR; TR = 4.0
+        // Bar 3: open 122..126 (close 125) -> prev_open_close = 122 -> TR = 4.0
+        // Bar 4: open 100..300 (close 250) -> must NOT affect bars 0..=3
+        let highs = [
+            Some(102.0),
+            Some(500.0),
+            Some(124.0),
+            Some(126.0),
+            Some(300.0),
+        ];
+        let lows = [
+            Some(100.0),
+            Some(50.0),
+            Some(120.0),
+            Some(122.0),
+            Some(100.0),
+        ];
+        let closes = [
+            Some(101.0),
+            Some(200.0),
+            Some(122.0),
+            Some(125.0),
+            Some(250.0),
+        ];
+        let open = [true, false, true, true, true];
+
+        let atr = rolling_hourly_atr(&highs, &lows, &closes, &open, 2, 2);
+        assert_eq!(atr.len(), 5);
+        assert_eq!(atr[0], None); // only 1 TR sample
+        assert_eq!(atr[1], None); // closed bar ignored
+        assert_eq!(atr[2], Some(3.0)); // mean([2.0, 4.0]) = 3.0
+        assert_eq!(atr[3], Some(4.0)); // rolling window of 2: mean([4.0, 4.0]) = 4.0
+
+        // Perturb bar 4 and verify bars 0..=3 are unchanged
+        let highs_b = [
+            Some(102.0),
+            Some(500.0),
+            Some(124.0),
+            Some(126.0),
+            Some(999.0),
+        ];
+        let atr_b = rolling_hourly_atr(&highs_b, &lows, &closes, &open, 2, 2);
+        assert_eq!(&atr[..4], &atr_b[..4]);
+    }
+
+    #[test]
+    fn rolling_hourly_atr_falls_back_to_close_when_high_low_missing() {
+        let highs = [None, None];
+        let lows = [None, None];
+        let closes = [Some(100.0), Some(103.0)];
+        let open = [true, true];
+        let atr = rolling_hourly_atr(&highs, &lows, &closes, &open, 14, 2);
+        assert_eq!(atr[0], None);
+        // Bar 0: TR = 0.0 (close=high=low=100), Bar 1: TR = |103-100| = 3.0 -> mean = 1.5
+        assert_eq!(atr[1], Some(1.5));
     }
 
     #[test]
@@ -757,6 +922,67 @@ mod kani_proofs {
         assert_eq!(vol[0], None);
         assert_eq!(vol[1], None);
         if let Some(v) = vol[2] {
+            assert!(v.is_finite() && v >= 0.0);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_true_range_nonneg_and_domain_safe() {
+        let high = f64::from(kani::any::<f32>());
+        let low = f64::from(kani::any::<f32>());
+        let prev_close = if kani::any() {
+            Some(f64::from(kani::any::<f32>()))
+        } else {
+            None
+        };
+        let res = true_range(high, low, prev_close);
+        if !high.is_finite() || !low.is_finite() || high <= 0.0 || low <= 0.0 || low > high {
+            assert_eq!(res, None);
+        } else if let Some(tr) = res {
+            assert!(tr.is_finite() && tr >= 0.0);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn verify_rolling_hourly_atr_nonneg_and_zero_lookahead() {
+        let c0: u8 = kani::any();
+        let r0: u8 = kani::any();
+        let c1: u8 = kani::any();
+        let r1: u8 = kani::any();
+        let c2: u8 = kani::any();
+        let r2: u8 = kani::any();
+        let c2_alt: u8 = kani::any();
+        let open: [bool; 3] = [kani::any(), kani::any(), kani::any()];
+
+        let make_bar = |c: u8, r: u8| -> (Option<f64>, Option<f64>, Option<f64>) {
+            let cf = f64::from(c) + 1.0;
+            let rf = f64::from(r);
+            let lo = (cf - rf).max(0.5);
+            let hi = cf + rf;
+            (Some(hi), Some(lo), Some(cf))
+        };
+
+        let (h0, l0, cl0) = make_bar(c0, r0);
+        let (h1, l1, cl1) = make_bar(c1, r1);
+        let (h2, l2, cl2) = make_bar(c2, r2);
+        let (h2b, l2b, cl2b) = make_bar(c2_alt, r2);
+
+        let atr_a = rolling_hourly_atr(&[h0, h1, h2], &[l0, l1, l2], &[cl0, cl1, cl2], &open, 2, 2);
+        let atr_b = rolling_hourly_atr(
+            &[h0, h1, h2b],
+            &[l0, l1, l2b],
+            &[cl0, cl1, cl2b],
+            &open,
+            2,
+            2,
+        );
+
+        assert_eq!(atr_a.len(), 3);
+        assert_eq!(atr_a[0], None);
+        // Zero-lookahead: bar 1 must not depend on bar 2.
+        assert_eq!(atr_a[1], atr_b[1]);
+        for v in atr_a.into_iter().flatten() {
             assert!(v.is_finite() && v >= 0.0);
         }
     }

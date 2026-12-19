@@ -109,6 +109,8 @@ pub async fn load_histories(
             SELECT
                 symbol,
                 bucket_hour,
+                high_price,
+                low_price,
                 close_price,
                 last_volume::DOUBLE PRECISION AS volume,
                 had_regular_session AS is_market_open,
@@ -121,6 +123,8 @@ pub async fn load_histories(
             SELECT
                 symbol,
                 date_trunc('hour', timestamp, 'UTC') AS bucket_hour,
+                MAX(price) AS high_price,
+                MIN(price) AS low_price,
                 (array_agg(price ORDER BY timestamp DESC))[1] AS close_price,
                 (array_agg(volume ORDER BY timestamp DESC))[1]::DOUBLE PRECISION AS volume,
                 bool_or(market_session = 'regular') AS is_market_open,
@@ -132,6 +136,8 @@ pub async fn load_histories(
         SELECT
             symbol,
             bucket_hour,
+            MAX(high_price) AS high_price,
+            MIN(low_price) AS low_price,
             (array_agg(close_price ORDER BY last_observed_at DESC))[1] AS price,
             (array_agg(volume ORDER BY last_observed_at DESC))[1] AS volume,
             bool_or(is_market_open) AS is_market_open
@@ -152,12 +158,16 @@ pub async fn load_histories(
         let sym: String = row.get("symbol");
         let hour: DateTime<Utc> = row.get("bucket_hour");
         let price: Option<f64> = row.get("price");
+        let high: Option<f64> = row.get("high_price");
+        let low: Option<f64> = row.get("low_price");
         let volume: Option<f64> = row.get("volume");
         let is_open: bool = row.get("is_market_open");
         market_by_sym.entry(sym).or_default().insert(
             hour,
             MarketBar {
                 price,
+                high,
+                low,
                 volume,
                 is_market_open: is_open,
             },

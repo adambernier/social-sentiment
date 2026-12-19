@@ -26,8 +26,8 @@ use social_sentiment_math::{
         TRIPLE_BARRIER_HORIZON_OPEN_BARS, TRIPLE_BARRIER_MIN_MOVE, TRIPLE_BARRIER_UP_MULT,
     },
     timeseries::{
-        decayed_sentiment_series, rolling_hourly_volatility, simple_return,
-        trailing_trading_support_resistance,
+        decayed_sentiment_series, rolling_hourly_atr, rolling_hourly_volatility, simple_return,
+        trailing_trading_support_resistance, DEFAULT_ATR_MIN_BARS, DEFAULT_ATR_OPEN_BARS,
     },
 };
 use sqlx::{PgPool, Row};
@@ -268,6 +268,8 @@ struct CalSentimentBar {
 #[derive(Default, Clone)]
 struct CalMarketBar {
     price: Option<f64>,
+    high: Option<f64>,
+    low: Option<f64>,
     volume: Option<f64>,
     is_open: bool,
 }
@@ -313,6 +315,8 @@ pub async fn build_conformal_snapshot(
             SELECT
                 symbol,
                 bucket_hour,
+                high_price,
+                low_price,
                 close_price,
                 last_volume::DOUBLE PRECISION AS volume,
                 had_regular_session AS is_market_open,
@@ -325,6 +329,8 @@ pub async fn build_conformal_snapshot(
             SELECT
                 symbol,
                 date_trunc('hour', timestamp, 'UTC') AS bucket_hour,
+                MAX(price) AS high_price,
+                MIN(price) AS low_price,
                 (array_agg(price ORDER BY timestamp DESC))[1] AS close_price,
                 (array_agg(volume ORDER BY timestamp DESC))[1]::DOUBLE PRECISION AS volume,
                 bool_or(market_session = 'regular') AS is_market_open,
@@ -336,6 +342,8 @@ pub async fn build_conformal_snapshot(
         SELECT
             symbol,
             bucket_hour,
+            MAX(high_price) AS high_price,
+            MIN(low_price) AS low_price,
             (array_agg(close_price ORDER BY last_observed_at DESC))[1] AS price,
             (array_agg(volume ORDER BY last_observed_at DESC))[1] AS volume,
             bool_or(is_market_open) AS is_market_open
@@ -488,6 +496,8 @@ pub async fn build_conformal_snapshot(
             hour,
             CalMarketBar {
                 price: r.get("price"),
+                high: r.get("high_price"),
+                low: r.get("low_price"),
                 volume: r.get("volume"),
                 is_open: r.get("is_market_open"),
             },
@@ -579,6 +589,8 @@ fn replay_symbol_v3_events(
 ) {
     let n = times.len();
     let mut prices: Vec<Option<f64>> = Vec::with_capacity(n);
+    let mut highs: Vec<Option<f64>> = Vec::with_capacity(n);
+    let mut lows: Vec<Option<f64>> = Vec::with_capacity(n);
     let mut volumes: Vec<Option<f64>> = Vec::with_capacity(n);
     let mut is_open: Vec<bool> = Vec::with_capacity(n);
     let mut raw_sentiment: Vec<Option<f64>> = Vec::with_capacity(n);
@@ -591,6 +603,8 @@ fn replay_symbol_v3_events(
     for &ts in times {
         let mb = market.and_then(|m| m.get(&ts));
         prices.push(mb.and_then(|b| b.price.filter(|v| v.is_finite() && *v > 0.0)));
+        highs.push(mb.and_then(|b| b.high.filter(|v| v.is_finite() && *v > 0.0)));
+        lows.push(mb.and_then(|b| b.low.filter(|v| v.is_finite() && *v > 0.0)));
         volumes.push(mb.and_then(|b| b.volume.filter(|v| v.is_finite() && *v > 0.0)));
         is_open.push(mb.is_some_and(|b| b.is_open));
 
@@ -636,6 +650,14 @@ fn replay_symbol_v3_events(
         &is_open,
         SIGNAL_SR_OPEN_BARS,
         SIGNAL_SR_MIN_OPEN_BARS,
+    );
+    let trailing_atr = rolling_hourly_atr(
+        &highs,
+        &lows,
+        &prices,
+        &is_open,
+        DEFAULT_ATR_OPEN_BARS,
+        DEFAULT_ATR_MIN_BARS,
     );
     let trailing_vol = rolling_hourly_volatility(
         &prices,
@@ -705,6 +727,7 @@ fn replay_symbol_v3_events(
                 price: prices[i],
                 support,
                 resistance,
+                atr: trailing_atr[i],
                 sentiment: decayed[i],
                 sentiment_sma,
                 sample_count: sample_counts[i],

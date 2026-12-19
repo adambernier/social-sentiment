@@ -1087,6 +1087,8 @@ mod tests {
                 cur,
                 MarketBar {
                     price: Some(100.0 + (phase - 10.0).abs()),
+                    high: Some(100.5 + (phase - 10.0).abs()),
+                    low: Some(99.5 + (phase - 10.0).abs()),
                     volume: Some(1000.0),
                     is_market_open: true,
                 },

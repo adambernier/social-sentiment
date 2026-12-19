@@ -13,8 +13,9 @@ use social_sentiment_math::scoring::{
     TRIPLE_BARRIER_DOWN_MULT, TRIPLE_BARRIER_MIN_MOVE, TRIPLE_BARRIER_UP_MULT,
 };
 use social_sentiment_math::timeseries::{
-    decayed_sentiment_series, pearson, rolling_hourly_volatility, simple_return,
-    trailing_trading_support_resistance,
+    decayed_sentiment_series, pearson, rolling_hourly_atr, rolling_hourly_volatility,
+    simple_return, trailing_trading_support_resistance, DEFAULT_ATR_MIN_BARS,
+    DEFAULT_ATR_OPEN_BARS,
 };
 use std::collections::{HashMap, VecDeque};
 
@@ -51,6 +52,8 @@ pub fn is_catalyst_topic(topic: &str) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct MarketBar {
     pub price: Option<f64>,
+    pub high: Option<f64>,
+    pub low: Option<f64>,
     pub volume: Option<f64>,
     pub is_market_open: bool,
 }
@@ -369,6 +372,8 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
     let total_hours = ((history.end_hour - history.start_hour).num_hours() + 1).max(0) as usize;
     let mut times = Vec::with_capacity(total_hours);
     let mut prices = Vec::with_capacity(total_hours);
+    let mut highs = Vec::with_capacity(total_hours);
+    let mut lows = Vec::with_capacity(total_hours);
     let mut future_prices = Vec::with_capacity(total_hours);
     let mut volumes = Vec::with_capacity(total_hours);
     let mut is_open = Vec::with_capacity(total_hours);
@@ -390,6 +395,8 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             m.and_then(|b| b.price)
                 .filter(|v| v.is_finite() && *v > 0.0),
         );
+        highs.push(m.and_then(|b| b.high).filter(|v| v.is_finite() && *v > 0.0));
+        lows.push(m.and_then(|b| b.low).filter(|v| v.is_finite() && *v > 0.0));
         volumes.push(
             m.and_then(|b| b.volume)
                 .filter(|v| v.is_finite() && *v > 0.0),
@@ -442,6 +449,14 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
         &is_open,
         SIGNAL_SR_OPEN_BARS,
         SIGNAL_SR_MIN_OPEN_BARS,
+    );
+    let trailing_atr = rolling_hourly_atr(
+        &highs,
+        &lows,
+        &prices,
+        &is_open,
+        DEFAULT_ATR_OPEN_BARS,
+        DEFAULT_ATR_MIN_BARS,
     );
     let trailing_vol = rolling_hourly_volatility(
         &prices,
@@ -569,6 +584,7 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             price: prices[i],
             support,
             resistance,
+            atr: trailing_atr[i],
             sentiment: decayed[i],
             sentiment_sma,
             sample_count: sample_counts[i],
@@ -778,6 +794,8 @@ mod tests {
                 ts,
                 MarketBar {
                     price: Some(100.0 + (h as f64) * 0.25),
+                    high: Some(100.5 + (h as f64) * 0.25),
+                    low: Some(99.5 + (h as f64) * 0.25),
                     volume: Some(1000.0 + (h as f64) * 10.0),
                     is_market_open: true,
                 },
@@ -820,6 +838,8 @@ mod tests {
                 ts,
                 MarketBar {
                     price: Some(500.0),
+                    high: Some(510.0),
+                    low: Some(490.0),
                     volume: Some(9_999_999.0),
                     is_market_open: true,
                 },
