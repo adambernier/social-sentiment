@@ -1,7 +1,7 @@
 //! Strictly causal (zero-lookahead) hourly feature builder shared by baseline,
 //! ablation, and walk-forward signal evaluations.
 
-use chrono::{DateTime, Datelike, Timelike, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use chrono_tz::America::New_York;
 use social_sentiment_math::bounds::{
     effective_sample_size, sentiment_confidence_interval, DEFAULT_ALPHA,
@@ -11,10 +11,6 @@ use social_sentiment_math::scoring::{
     compute_opportunity_v2, compute_opportunity_v3, evaluate_triple_barrier, BarrierEvaluation,
     ChecklistItem, OpportunityInputs, OpportunityResult, OpportunityV3Inputs,
     TRIPLE_BARRIER_DOWN_MULT, TRIPLE_BARRIER_MIN_MOVE, TRIPLE_BARRIER_UP_MULT,
-};
-use social_sentiment_math::sr_zones::{
-    dc_pivot_zones_series, prior_session_hl_series, tpo_kde_zones_series, SrSnapshot,
-    DC_MAX_ACTIVE_ZONES,
 };
 use social_sentiment_math::timeseries::{
     decayed_sentiment_series, pearson, rolling_hourly_atr, rolling_hourly_volatility,
@@ -178,16 +174,6 @@ pub struct EvaluatedBar {
     pub trailing_lag_abs_r: Option<f64>,
     pub prod_opportunity: OpportunityResult,
     pub prod_v3_opportunity: OpportunityResult,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub sr_dc_snapshot: SrSnapshot,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub sr_tpo_snapshot: SrSnapshot,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub sr_prior_session_snapshot: SrSnapshot,
-    pub v3_sr_dc_zones: OpportunityResult,
-    pub v3_sr_dc_zones_2x: OpportunityResult,
-    pub v3_sr_tpo_kde: OpportunityResult,
-    pub v3_sr_prior_session: OpportunityResult,
     /// Forward triple-barrier evaluation if this bar were triggered as a buy signal.
     pub forward_barrier: BarrierEvaluation,
     /// Timestamp when `forward_barrier` resolved (used to enforce strict `resolved_at < t` causality in self-auditing).
@@ -472,21 +458,6 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
         DEFAULT_ATR_OPEN_BARS,
         DEFAULT_ATR_MIN_BARS,
     );
-    let et_days: Vec<i64> = times
-        .iter()
-        .map(|ts| ts.with_timezone(&New_York).date_naive().num_days_from_ce() as i64)
-        .collect();
-    let dc_sr = dc_pivot_zones_series(
-        &highs,
-        &lows,
-        &prices,
-        &is_open,
-        &trailing_atr,
-        DC_MAX_ACTIVE_ZONES,
-    );
-    let tpo_sr = tpo_kde_zones_series(&highs, &lows, &prices, &is_open, &trailing_atr);
-    let prior_hl_sr =
-        prior_session_hl_series(&highs, &lows, &prices, &is_open, &trailing_atr, &et_days);
     let trailing_vol = rolling_hourly_volatility(
         &prices,
         &is_open,
@@ -609,7 +580,7 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             prev_sentiments,
         });
 
-        let v3_base = OpportunityV3Inputs {
+        let prod_v3_opportunity = compute_opportunity_v3(&OpportunityV3Inputs {
             price: prices[i],
             support,
             resistance,
@@ -628,32 +599,6 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             et_hour: is_open[i].then_some(et_hour),
             days_to_earnings,
             trailing_lead_r,
-        };
-        let prod_v3_opportunity = compute_opportunity_v3(&v3_base);
-        let sr_dc_snapshot = dc_sr[i];
-        let sr_tpo_snapshot = tpo_sr[i];
-        let sr_prior_session_snapshot = prior_hl_sr[i];
-        let v3_sr_dc_zones = compute_opportunity_v3(&OpportunityV3Inputs {
-            support: sr_dc_snapshot.support,
-            resistance: sr_dc_snapshot.resistance,
-            ..v3_base
-        });
-        let v3_sr_dc_zones_2x = compute_opportunity_v3(&OpportunityV3Inputs {
-            support: (sr_dc_snapshot.support_touches >= 2)
-                .then_some(sr_dc_snapshot.support)
-                .flatten(),
-            resistance: sr_dc_snapshot.resistance,
-            ..v3_base
-        });
-        let v3_sr_tpo_kde = compute_opportunity_v3(&OpportunityV3Inputs {
-            support: sr_tpo_snapshot.support,
-            resistance: sr_tpo_snapshot.resistance,
-            ..v3_base
-        });
-        let v3_sr_prior_session = compute_opportunity_v3(&OpportunityV3Inputs {
-            support: sr_prior_session_snapshot.support,
-            resistance: sr_prior_session_snapshot.resistance,
-            ..v3_base
         });
 
         // Ex-post forward triple-barrier evaluation (open-session bars only).
@@ -735,13 +680,6 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             trailing_lag_abs_r,
             prod_opportunity,
             prod_v3_opportunity,
-            sr_dc_snapshot,
-            sr_tpo_snapshot,
-            sr_prior_session_snapshot,
-            v3_sr_dc_zones,
-            v3_sr_dc_zones_2x,
-            v3_sr_tpo_kde,
-            v3_sr_prior_session,
             forward_barrier,
             forward_resolved_at,
             forward_excess_return_pct,
@@ -946,18 +884,6 @@ mod tests {
             assert_eq!(
                 tl_a[i].prod_v3_opportunity.score,
                 tl_b[i].prod_v3_opportunity.score
-            );
-            assert_eq!(tl_a[i].sr_dc_snapshot, tl_b[i].sr_dc_snapshot);
-            assert_eq!(tl_a[i].sr_tpo_snapshot, tl_b[i].sr_tpo_snapshot);
-            assert_eq!(
-                tl_a[i].sr_prior_session_snapshot,
-                tl_b[i].sr_prior_session_snapshot
-            );
-            assert_eq!(tl_a[i].v3_sr_dc_zones.score, tl_b[i].v3_sr_dc_zones.score);
-            assert_eq!(tl_a[i].v3_sr_tpo_kde.score, tl_b[i].v3_sr_tpo_kde.score);
-            assert_eq!(
-                tl_a[i].v3_sr_prior_session.score,
-                tl_b[i].v3_sr_prior_session.score
             );
         }
     }

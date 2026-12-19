@@ -272,12 +272,7 @@ async fn main() -> Result<()> {
         &report.v3_candidates,
     );
     print_summary_table(
-        "Standalone S/R Support-Only Baselines (Lift vs Random Open Bar)",
-        "vsRnd",
-        &report.sr_standalone_baselines,
-    );
-    print_summary_table(
-        "v3 S/R Model Comparison (Lift vs Live v3 24h Percentile)",
+        "v3 S/R Ablation (Lift vs Live v3 24h Percentile)",
         "vsV3",
         &report.sr_v3_comparison,
     );
@@ -350,9 +345,6 @@ async fn main() -> Result<()> {
         report.walk_forward_v3_guarded.oos_fixed_50.clone(),
         report.walk_forward_v3_guarded.oos_calibrated.clone(),
         report.walk_forward_v3_no_support.oos_fixed_50.clone(),
-        report.walk_forward_v3_dc.oos_fixed_50.clone(),
-        report.walk_forward_v3_tpo.oos_fixed_50.clone(),
-        report.walk_forward_v3_prior_hl.oos_fixed_50.clone(),
     ];
     print_summary_table(
         "Walk-Forward OOS Aggregate (v2 vs v3 vs v3-Guarded)",

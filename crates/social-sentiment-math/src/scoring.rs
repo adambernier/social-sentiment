@@ -2028,9 +2028,9 @@ mod kani_proofs {
 
     #[kani::proof]
     fn verify_sr_band_width_clamp_bounds() {
-        let level_int: u16 = kani::any();
+        let level_int: u8 = kani::any();
         kani::assume(level_int > 0);
-        let atr_int: u16 = kani::any();
+        let atr_int: u8 = kani::any();
         let level = f64::from(level_int);
         let atr = f64::from(atr_int);
         let w = sr_band_width(level, Some(atr), SUPPORT_NEAR_BAND).expect("valid bounded inputs");

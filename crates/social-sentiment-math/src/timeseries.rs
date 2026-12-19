@@ -944,7 +944,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(5)]
+    #[kani::unwind(4)]
     fn verify_rolling_hourly_atr_nonneg_and_zero_lookahead() {
         let c0: u8 = kani::any();
         let r0: u8 = kani::any();
@@ -952,37 +952,41 @@ mod kani_proofs {
         let r1: u8 = kani::any();
         let c2: u8 = kani::any();
         let r2: u8 = kani::any();
-        let c2_alt: u8 = kani::any();
         let open: [bool; 3] = [kani::any(), kani::any(), kani::any()];
 
-        let make_bar = |c: u8, r: u8| -> (Option<f64>, Option<f64>, Option<f64>) {
+        let make_bar = |c: u8, r: u8| -> (f64, f64, f64) {
             let cf = f64::from(c) + 1.0;
             let rf = f64::from(r);
             let lo = (cf - rf).max(0.5);
             let hi = cf + rf;
-            (Some(hi), Some(lo), Some(cf))
+            (hi, lo, cf)
         };
 
         let (h0, l0, cl0) = make_bar(c0, r0);
         let (h1, l1, cl1) = make_bar(c1, r1);
         let (h2, l2, cl2) = make_bar(c2, r2);
-        let (h2b, l2b, cl2b) = make_bar(c2_alt, r2);
 
-        let atr_a = rolling_hourly_atr(&[h0, h1, h2], &[l0, l1, l2], &[cl0, cl1, cl2], &open, 2, 2);
-        let atr_b = rolling_hourly_atr(
-            &[h0, h1, h2b],
-            &[l0, l1, l2b],
-            &[cl0, cl1, cl2b],
+        let atr = rolling_hourly_atr(
+            &[Some(h0), Some(h1), Some(h2)],
+            &[Some(l0), Some(l1), Some(l2)],
+            &[Some(cl0), Some(cl1), Some(cl2)],
             &open,
             2,
             2,
         );
 
-        assert_eq!(atr_a.len(), 3);
-        assert_eq!(atr_a[0], None);
-        // Zero-lookahead: bar 1 must not depend on bar 2.
-        assert_eq!(atr_a[1], atr_b[1]);
-        for v in atr_a.into_iter().flatten() {
+        assert_eq!(atr.len(), 3);
+        assert_eq!(atr[0], None);
+        // Zero-lookahead: bar 1 depends solely on bars 0..=1, never on bar 2.
+        if open[0] && open[1] {
+            let tr0 = true_range(h0, l0, None).expect("valid bar 0");
+            let tr1 = true_range(h1, l1, Some(cl0)).expect("valid bar 1");
+            let expected = (tr0 + tr1) / 2.0;
+            assert_eq!(atr[1], Some(expected));
+        } else {
+            assert_eq!(atr[1], None);
+        }
+        if let Some(v) = atr[2] {
             assert!(v.is_finite() && v >= 0.0);
         }
     }

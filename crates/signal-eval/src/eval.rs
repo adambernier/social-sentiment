@@ -20,7 +20,6 @@ pub struct EvalReport {
     pub cooldown_bars: usize,
     pub strategies: Vec<EvalSummary>,
     pub v3_candidates: Vec<EvalSummary>,
-    pub sr_standalone_baselines: Vec<EvalSummary>,
     pub sr_v3_comparison: Vec<EvalSummary>,
     pub predictability_gates: Vec<EvalSummary>,
     pub sec_edgar_slices: Vec<EvalSummary>,
@@ -40,9 +39,6 @@ pub struct EvalReport {
     pub walk_forward_v3_lead_hard: WalkForwardSummary,
     pub walk_forward_v3_lead_soft: WalkForwardSummary,
     pub walk_forward_v3_no_support: WalkForwardSummary,
-    pub walk_forward_v3_dc: WalkForwardSummary,
-    pub walk_forward_v3_tpo: WalkForwardSummary,
-    pub walk_forward_v3_prior_hl: WalkForwardSummary,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -619,8 +615,7 @@ pub fn evaluate_all(
 
     let v3_hr = v3_candidates[1].hit_rate;
 
-    // 5a. Apples-to-apples S/R model benchmark (all non-S/R v3 factors held constant)
-    let random_hr = strategies[0].hit_rate;
+    // 5a. Lightweight v3 S/R ablations (all non-S/R v3 factors held constant)
     let v3_score_without_support = |b: &EvaluatedBar| -> f64 {
         let pct: i32 = b
             .prod_v3_opportunity
@@ -647,51 +642,6 @@ pub fn evaluate_all(
         pct.clamp(0, 100) as f64
     };
 
-    let sr_only_24h =
-        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
-            b.prod_v3_opportunity
-                .items
-                .contains(&ChecklistItem::PriceNearSupport)
-                .then_some(50.0)
-        });
-    let sr_only_dc =
-        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
-            b.v3_sr_dc_zones
-                .items
-                .contains(&ChecklistItem::PriceNearSupport)
-                .then_some(50.0)
-        });
-    let sr_only_dc_2x =
-        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
-            b.v3_sr_dc_zones_2x
-                .items
-                .contains(&ChecklistItem::PriceNearSupport)
-                .then_some(50.0)
-        });
-    let sr_only_tpo =
-        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
-            b.v3_sr_tpo_kde
-                .items
-                .contains(&ChecklistItem::PriceNearSupport)
-                .then_some(50.0)
-        });
-    let sr_only_prior =
-        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
-            b.v3_sr_prior_session
-                .items
-                .contains(&ChecklistItem::PriceNearSupport)
-                .then_some(50.0)
-        });
-
-    let sr_standalone_baselines = vec![
-        strategies[0].clone(),
-        summarize_outcomes("sr_only:24h_pct", &sr_only_24h, random_hr),
-        summarize_outcomes("sr_only:dc_pivot_zones", &sr_only_dc, random_hr),
-        summarize_outcomes("sr_only:dc_pivot_2x_touch", &sr_only_dc_2x, random_hr),
-        summarize_outcomes("sr_only:tpo_kde_zones", &sr_only_tpo, random_hr),
-        summarize_outcomes("sr_only:prior_session_hl", &sr_only_prior, random_hr),
-    ];
-
     let v3_sr_no_sup =
         collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
             let s = v3_score_without_support(b);
@@ -702,34 +652,11 @@ pub fn evaluate_all(
             let s = v3_score_without_resistance(b);
             (s >= 50.0).then_some(s)
         });
-    let v3_sr_dc = collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
-        let s = b.v3_sr_dc_zones.score;
-        (s >= 50.0).then_some(s)
-    });
-    let v3_sr_dc_2x =
-        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
-            let s = b.v3_sr_dc_zones_2x.score;
-            (s >= 50.0).then_some(s)
-        });
-    let v3_sr_tpo =
-        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
-            let s = b.v3_sr_tpo_kde.score;
-            (s >= 50.0).then_some(s)
-        });
-    let v3_sr_prior =
-        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
-            let s = b.v3_sr_prior_session.score;
-            (s >= 50.0).then_some(s)
-        });
 
     let sr_v3_comparison = vec![
         summarize_outcomes("sr:v3_24h_pct (ref)", &v3_prod_soft, v3_hr),
         summarize_outcomes("sr:v3_no_support_bonus", &v3_sr_no_sup, v3_hr),
         summarize_outcomes("sr:v3_no_res_penalty", &v3_sr_no_res, v3_hr),
-        summarize_outcomes("sr:v3_dc_pivot_zones", &v3_sr_dc, v3_hr),
-        summarize_outcomes("sr:v3_dc_pivot_2x_touch", &v3_sr_dc_2x, v3_hr),
-        summarize_outcomes("sr:v3_tpo_kde_zones", &v3_sr_tpo, v3_hr),
-        summarize_outcomes("sr:v3_prior_session_hl", &v3_sr_prior, v3_hr),
     ];
 
     // 5b. Track 3.3 (Causal 28d Lead/Lag) & Track 5.2 (Causal Self-Audit / Conformal Abstention) gates
@@ -1147,36 +1074,6 @@ pub fn evaluate_all(
         "wf_v3_nosup",
         v3_score_without_support,
     );
-    let walk_forward_v3_dc = run_walk_forward_with_scorer(
-        timelines,
-        eval_start,
-        eval_end,
-        train_days,
-        test_days,
-        cooldown_bars,
-        "wf_v3_dc",
-        |b| b.v3_sr_dc_zones.score,
-    );
-    let walk_forward_v3_tpo = run_walk_forward_with_scorer(
-        timelines,
-        eval_start,
-        eval_end,
-        train_days,
-        test_days,
-        cooldown_bars,
-        "wf_v3_tpo",
-        |b| b.v3_sr_tpo_kde.score,
-    );
-    let walk_forward_v3_prior_hl = run_walk_forward_with_scorer(
-        timelines,
-        eval_start,
-        eval_end,
-        train_days,
-        test_days,
-        cooldown_bars,
-        "wf_v3_prior_hl",
-        |b| b.v3_sr_prior_session.score,
-    );
 
     EvalReport {
         eval_start,
@@ -1187,7 +1084,6 @@ pub fn evaluate_all(
         cooldown_bars,
         strategies,
         v3_candidates,
-        sr_standalone_baselines,
         sr_v3_comparison,
         predictability_gates,
         sec_edgar_slices,
@@ -1207,9 +1103,6 @@ pub fn evaluate_all(
         walk_forward_v3_lead_hard,
         walk_forward_v3_lead_soft,
         walk_forward_v3_no_support,
-        walk_forward_v3_dc,
-        walk_forward_v3_tpo,
-        walk_forward_v3_prior_hl,
     }
 }
 
@@ -1346,49 +1239,6 @@ mod tests {
                 items: items.clone(),
             },
             prod_v3_opportunity: OpportunityResult {
-                score: 50.0,
-                class: OpportunityClass::Accumulate,
-                strategy_kind: OpportunityStrategy::LongSharesOrBullCallSpread,
-                classification: "ACCUMULATE",
-                color: "teal",
-                strategy: "",
-                description: "",
-                items: items.clone(),
-            },
-            sr_dc_snapshot: social_sentiment_math::sr_zones::SrSnapshot::default(),
-            sr_tpo_snapshot: social_sentiment_math::sr_zones::SrSnapshot::default(),
-            sr_prior_session_snapshot: social_sentiment_math::sr_zones::SrSnapshot::default(),
-            v3_sr_dc_zones: OpportunityResult {
-                score: 50.0,
-                class: OpportunityClass::Accumulate,
-                strategy_kind: OpportunityStrategy::LongSharesOrBullCallSpread,
-                classification: "ACCUMULATE",
-                color: "teal",
-                strategy: "",
-                description: "",
-                items: items.clone(),
-            },
-            v3_sr_dc_zones_2x: OpportunityResult {
-                score: 50.0,
-                class: OpportunityClass::Accumulate,
-                strategy_kind: OpportunityStrategy::LongSharesOrBullCallSpread,
-                classification: "ACCUMULATE",
-                color: "teal",
-                strategy: "",
-                description: "",
-                items: items.clone(),
-            },
-            v3_sr_tpo_kde: OpportunityResult {
-                score: 50.0,
-                class: OpportunityClass::Accumulate,
-                strategy_kind: OpportunityStrategy::LongSharesOrBullCallSpread,
-                classification: "ACCUMULATE",
-                color: "teal",
-                strategy: "",
-                description: "",
-                items: items.clone(),
-            },
-            v3_sr_prior_session: OpportunityResult {
                 score: 50.0,
                 class: OpportunityClass::Accumulate,
                 strategy_kind: OpportunityStrategy::LongSharesOrBullCallSpread,
