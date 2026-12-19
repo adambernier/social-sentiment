@@ -48,6 +48,8 @@ async fn openapi() -> Json<Value> {
             "/api/stats/global-context": get("Get Global Context"),
             "/api/stats/dashboard": get("Get Dashboard"),
             "/api/stats/correlation": get("Get Correlation"),
+            "/api/stats/conformal": get("Get Conformal Calibration"),
+            "/api/stats/signal-ledger": get("Get Forward Signal Ledger"),
             "/api/health": get("Health")
         }
     }))

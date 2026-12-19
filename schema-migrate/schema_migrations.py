@@ -82,6 +82,10 @@ MIGRATIONS = (
         "0012_sec_filings",
         Path(__file__).parent / "0012_sec_filings.sql",
     ),
+    Migration(
+        "0013_signal_ledger",
+        Path(__file__).parent / "0013_signal_ledger.sql",
+    ),
 )
 
 

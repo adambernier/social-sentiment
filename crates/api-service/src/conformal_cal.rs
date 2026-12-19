@@ -274,11 +274,48 @@ struct CalMarketBar {
     is_open: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct ClosedHourCandidate {
+    pub symbol: String,
+    pub bucket_hour: DateTime<Utc>,
+    pub entry_price: f64,
+    pub support_price: Option<f64>,
+    pub resistance_price: Option<f64>,
+    pub hourly_atr: Option<f64>,
+    pub hourly_volatility: Option<f64>,
+    pub score: f64,
+    pub classification: &'static str,
+    pub strategy: &'static str,
+    pub checklist: Vec<String>,
+    pub sentiment_index: f64,
+    pub sentiment_sma: f64,
+    pub sentiment_z_score: Option<f64>,
+    pub news_sentiment: Option<f64>,
+    pub social_sentiment: Option<f64>,
+    pub rvol: Option<f64>,
+    pub vix_price: Option<f64>,
+    pub trailing_lead_r: Option<f64>,
+    pub days_to_earnings: Option<i32>,
+    pub future_symbol: Option<String>,
+    pub future_entry_price: Option<f64>,
+}
+
 /// Build a fresh cross-symbol `ConformalCalibrationSnapshot` from PostgreSQL.
 pub async fn build_conformal_snapshot(
     pool: &PgPool,
     vix_symbol: &str,
 ) -> Result<ConformalCalibrationSnapshot, sqlx::Error> {
+    let (snap, _) = build_conformal_snapshot_with_candidates(pool, vix_symbol).await?;
+    Ok(snap)
+}
+
+/// Build a fresh cross-symbol `ConformalCalibrationSnapshot` alongside any closed-hour
+/// (`[end_hour - 2h, end_hour - 1h]`) regular-session `v3` buy-signal candidates ready to
+/// persist into `signal_ledger`.
+pub async fn build_conformal_snapshot_with_candidates(
+    pool: &PgPool,
+    vix_symbol: &str,
+) -> Result<(ConformalCalibrationSnapshot, Vec<ClosedHourCandidate>), sqlx::Error> {
     let now = Utc::now();
     let end_hour = now
         .with_minute(0)
@@ -290,7 +327,7 @@ pub async fn build_conformal_snapshot(
 
     let sym_rows = sqlx::query(
         r#"
-        SELECT symbol
+        SELECT symbol, future
         FROM tracked_symbols
         WHERE is_active = TRUE
         ORDER BY symbol ASC
@@ -299,15 +336,36 @@ pub async fn build_conformal_snapshot(
     .fetch_all(pool)
     .await?;
 
-    let symbols: Vec<String> = sym_rows
-        .into_iter()
-        .map(|r| r.get::<String, _>("symbol"))
-        .filter(|s| !s.starts_with('^') && !s.ends_with("=F"))
-        .collect();
+    let mut symbols: Vec<String> = Vec::new();
+    let mut future_by_sym: HashMap<String, String> = HashMap::new();
+    let mut market_symbols_set: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+
+    for r in sym_rows {
+        let sym: String = r.get("symbol");
+        if sym.starts_with('^') || sym.ends_with("=F") {
+            continue;
+        }
+        market_symbols_set.insert(sym.clone());
+        if let Some(fut) = r
+            .get::<Option<String>, _>("future")
+            .map(|f| f.trim().to_string())
+            .filter(|f| !f.is_empty())
+        {
+            market_symbols_set.insert(fut.clone());
+            future_by_sym.insert(sym.clone(), fut);
+        }
+        symbols.push(sym);
+    }
 
     if symbols.is_empty() {
-        return Ok(ConformalCalibrationSnapshot::from_events(now, Vec::new()));
+        return Ok((
+            ConformalCalibrationSnapshot::from_events(now, Vec::new()),
+            Vec::new(),
+        ));
     }
+
+    let market_symbols: Vec<String> = market_symbols_set.into_iter().collect();
 
     let market_fut = sqlx::query(
         r#"
@@ -351,7 +409,7 @@ pub async fn build_conformal_snapshot(
         GROUP BY symbol, bucket_hour
         "#,
     )
-    .bind(&symbols)
+    .bind(&market_symbols)
     .bind(fetch_start)
     .bind(end_hour)
     .fetch_all(pool);
@@ -426,7 +484,7 @@ pub async fn build_conformal_snapshot(
         GROUP BY symbol, bucket_hour
         "#,
     )
-    .bind(&symbols)
+    .bind(&market_symbols)
     .bind(fetch_start)
     .bind(end_hour)
     .fetch_all(pool);
@@ -474,7 +532,7 @@ pub async fn build_conformal_snapshot(
         GROUP BY p.symbol, date_trunc('hour', p.timestamp, 'UTC')
         "#,
     )
-    .bind(&symbols)
+    .bind(&market_symbols)
     .bind(fetch_start)
     .bind(end_hour)
     .fetch_all(pool);
@@ -557,13 +615,21 @@ pub async fn build_conformal_snapshot(
         .map(|idx| fetch_start + Duration::hours(idx as i64))
         .collect();
 
+    let closed_range = (end_hour - Duration::hours(2), end_hour - Duration::hours(1));
     let mut all_events = Vec::new();
+    let mut candidates = Vec::new();
     for sym in &symbols {
         let market = market_by_sym.get(sym);
+        let fut_sym = future_by_sym.get(sym).map(String::as_str);
+        let fut_market = fut_sym.and_then(|f| market_by_sym.get(f));
         let sent = sent_by_sym.get(sym);
         let pe_hist = pe_by_sym.get(sym).map(Vec::as_slice).unwrap_or(&[]);
         let earnings = earnings_by_sym.get(sym).map(Vec::as_slice).unwrap_or(&[]);
         replay_symbol_v3_events(
+            sym,
+            fut_sym,
+            fut_market,
+            closed_range,
             &times,
             market,
             sent,
@@ -571,14 +637,22 @@ pub async fn build_conformal_snapshot(
             &vix_history,
             earnings,
             &mut all_events,
+            &mut candidates,
         );
     }
 
-    Ok(ConformalCalibrationSnapshot::from_events(now, all_events))
+    Ok((
+        ConformalCalibrationSnapshot::from_events(now, all_events),
+        candidates,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn replay_symbol_v3_events(
+    symbol: &str,
+    future_symbol: Option<&str>,
+    future_market: Option<&HashMap<DateTime<Utc>, CalMarketBar>>,
+    closed_range: (DateTime<Utc>, DateTime<Utc>),
     times: &[DateTime<Utc>],
     market: Option<&HashMap<DateTime<Utc>, CalMarketBar>>,
     sent: Option<&HashMap<DateTime<Utc>, CalSentimentBar>>,
@@ -586,6 +660,7 @@ fn replay_symbol_v3_events(
     vix_history: &[(DateTime<Utc>, f64)],
     earnings_calendar: &[(chrono::NaiveDate, Option<String>)],
     out: &mut Vec<ResolvedV3Event>,
+    candidates_out: &mut Vec<ClosedHourCandidate>,
 ) {
     let n = times.len();
     let mut prices: Vec<Option<f64>> = Vec::with_capacity(n);
@@ -686,6 +761,13 @@ fn replay_symbol_v3_events(
     let mut raw_buy = vec![false; n];
     let mut scores = vec![0.0_f64; n];
     let mut lead_rs: Vec<Option<f64>> = vec![None; n];
+    let mut sma_series = vec![0.0_f64; n];
+    let mut z_series: Vec<Option<f64>> = vec![None; n];
+    let mut rvol_series: Vec<Option<f64>> = vec![None; n];
+    let mut vix_series: Vec<Option<f64>> = vec![None; n];
+    let mut earn_series: Vec<Option<i32>> = vec![None; n];
+    let mut opp_snapshots: Vec<Option<social_sentiment_math::scoring::OpportunityResult>> =
+        vec![None; n];
     let mut prior_active_sent: VecDeque<f64> = VecDeque::with_capacity(BASELINE_Z_WINDOW_HOURS + 1);
     let mut prior_vol_by_et_hour: HashMap<u32, VecDeque<f64>> = HashMap::new();
 
@@ -695,9 +777,11 @@ fn replay_symbol_v3_events(
         let sma_start = (i + 1).saturating_sub(SIGNAL_SMA_PERIOD);
         let sma_slice = &decayed[sma_start..=i];
         let sentiment_sma = sma_slice.iter().sum::<f64>() / sma_slice.len() as f64;
+        sma_series[i] = sentiment_sma;
 
         let sentiment_z_score = raw_sentiment[i]
             .and_then(|s| causal_z_score(s, &prior_active_sent, MIN_BASELINE_Z_SAMPLES));
+        z_series[i] = sentiment_z_score;
         let rvol = if is_open[i] {
             volumes[i].and_then(|v| {
                 let hist = prior_vol_by_et_hour.get(&et_hour)?;
@@ -710,6 +794,7 @@ fn replay_symbol_v3_events(
         } else {
             None
         };
+        rvol_series[i] = rvol;
 
         let trailing_lead_r = if is_open[i] {
             causal_lead_correlation(&decayed, &open_returns, i, BASELINE_Z_WINDOW_HOURS, 10)
@@ -722,6 +807,8 @@ fn replay_symbol_v3_events(
             let pit_vix = point_in_time_lookup(vix_history, ts);
             let pit_pe = point_in_time_lookup(pe_history, ts);
             let days_to_earnings = days_to_next_earnings(earnings_calendar, ts);
+            vix_series[i] = pit_vix;
+            earn_series[i] = days_to_earnings;
             let (support, resistance) = trailing_sr[i].unzip();
             let opp = compute_opportunity_v3(&OpportunityV3Inputs {
                 price: prices[i],
@@ -745,6 +832,9 @@ fn replay_symbol_v3_events(
             });
             scores[i] = opp.score;
             raw_buy[i] = opp.class.is_buy_signal();
+            if raw_buy[i] && ts >= closed_range.0 && ts <= closed_range.1 {
+                opp_snapshots[i] = Some(opp);
+            }
         }
 
         if let Some(s) = raw_sentiment[i] {
@@ -768,6 +858,40 @@ fn replay_symbol_v3_events(
     for i in 0..n {
         if !emitted[i] {
             continue;
+        }
+        let ts = times[i];
+        if ts >= closed_range.0 && ts <= closed_range.1 {
+            if let (Some(entry_price), Some(opp)) = (prices[i], opp_snapshots[i].take()) {
+                let (support_price, resistance_price) = trailing_sr[i].unzip();
+                let future_entry_price = future_market
+                    .and_then(|fm| fm.get(&ts))
+                    .and_then(|mb| mb.price)
+                    .filter(|p| p.is_finite() && *p > 0.0);
+                candidates_out.push(ClosedHourCandidate {
+                    symbol: symbol.to_string(),
+                    bucket_hour: ts,
+                    entry_price,
+                    support_price,
+                    resistance_price,
+                    hourly_atr: trailing_atr[i],
+                    hourly_volatility: trailing_vol[i],
+                    score: opp.score,
+                    classification: opp.classification,
+                    strategy: opp.strategy,
+                    checklist: opp.checklist_strings(),
+                    sentiment_index: decayed[i],
+                    sentiment_sma: sma_series[i],
+                    sentiment_z_score: z_series[i],
+                    news_sentiment: news_sent[i],
+                    social_sentiment: social_sent[i],
+                    rvol: rvol_series[i],
+                    vix_price: vix_series[i],
+                    trailing_lead_r: lead_rs[i],
+                    days_to_earnings: earn_series[i],
+                    future_symbol: future_symbol.map(str::to_string),
+                    future_entry_price,
+                });
+            }
         }
         let mut forward_open_prices = Vec::with_capacity(TRIPLE_BARRIER_HORIZON_OPEN_BARS);
         let mut forward_open_times = Vec::with_capacity(TRIPLE_BARRIER_HORIZON_OPEN_BARS);

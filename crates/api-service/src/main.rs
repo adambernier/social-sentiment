@@ -3,6 +3,7 @@ mod api_error;
 mod conformal_cal;
 mod docs;
 mod global_context;
+mod signal_ledger;
 
 use anyhow::Result;
 use axum::{
@@ -104,6 +105,7 @@ pub(crate) struct AppState {
     pub(crate) leaderboard_cache: TtlCache<Vec<LeaderboardEntry>>,
     sources_cache: TtlCache<Vec<SourceHealth>>,
     conformal_cache: TtlCache<conformal_cal::ConformalCalibrationSnapshot>,
+    pub(crate) ledger_config: signal_ledger::SignalLedgerConfig,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -3164,6 +3166,7 @@ async fn main() -> Result<()> {
     ));
     let cache_ttl = stats_cache_ttl_from_env();
     let conformal_ttl = conformal_cache_ttl_from_env();
+    let ledger_config = signal_ledger::SignalLedgerConfig::from_env();
     let state = AppState {
         pool,
         post_events,
@@ -3173,7 +3176,11 @@ async fn main() -> Result<()> {
         leaderboard_cache: TtlCache::new(cache_ttl),
         sources_cache: TtlCache::new(cache_ttl),
         conformal_cache: TtlCache::new(conformal_ttl),
+        ledger_config: ledger_config.clone(),
     };
+    if ledger_config.ledger_enabled {
+        signal_ledger::spawn_signal_ledger_loop(state.clone());
+    }
 
     let mut app = Router::new()
         .route("/health", get(health_handler))
@@ -3189,6 +3196,10 @@ async fn main() -> Result<()> {
         .route("/api/stats/sources", get(sources_handler))
         .route("/api/stats/calibration", get(calibration_handler))
         .route("/api/stats/conformal", get(conformal_calibration_handler))
+        .route(
+            "/api/stats/signal-ledger",
+            get(signal_ledger::signal_ledger_handler),
+        )
         .route("/api/stats/market", get(market_handler))
         .route("/api/stats/market/latest", get(latest_market_handler))
         .route("/api/stats/market/delta", get(market_delta_handler))
