@@ -16,6 +16,7 @@ pub mod ops;
 pub mod postprocess;
 pub mod rollup;
 pub mod scoring;
+pub mod sr_zones;
 pub mod symbols;
 pub mod timeseries;
 pub mod validation;
