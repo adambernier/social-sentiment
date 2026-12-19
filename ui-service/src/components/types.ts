@@ -186,3 +186,62 @@ export interface GlobalContextData {
     status: "fresh" | "stale" | "empty";
   };
 }
+
+export interface LedgerSliceSummary {
+  totalEmitted: number;
+  pending: number;
+  resolved: number;
+  expired: number;
+  good: number;
+  bad: number;
+  hitRate: number | null;
+  wilsonLow: number | null;
+  wilsonHigh: number | null;
+  avgReturnPct: number | null;
+  avgExcessNqPct: number | null;
+  profitFactor: number | null;
+}
+
+export interface SignalLedgerEntry {
+  id: number;
+  symbol: string;
+  bucketHour: string;
+  modelVersion: string;
+  emittedAt: string;
+  entryPrice: number;
+  supportPrice: number | null;
+  resistancePrice: number | null;
+  hourlyAtr: number | null;
+  score: number;
+  classification: string;
+  strategy: string;
+  checklist: string[];
+  conformalTier: "high_conviction" | "standard_buy" | "abstain";
+  conformalThresholdPct: number | null;
+  calibratedHitProb: number | null;
+  sentimentZScore: number | null;
+  rvol: number | null;
+  vixPrice: number | null;
+  trailingLeadR: number | null;
+  daysToEarnings: number | null;
+  alertSentAt: string | null;
+  alertChannel: string | null;
+  status: "pending" | "good" | "bad" | "expired";
+  resolvedAt: string | null;
+  exitPrice: number | null;
+  realizedReturnPct: number | null;
+  barrierPct: number | null;
+  horizonBars: number;
+  barsObserved: number;
+  excessReturnVsFuturePct: number | null;
+}
+
+export interface SignalLedgerResponse {
+  enabled: boolean;
+  alertsEnabled: boolean;
+  alertFormat: string;
+  alertMinTier: string;
+  summary: LedgerSliceSummary;
+  highConviction: LedgerSliceSummary;
+  signals: SignalLedgerEntry[];
+}

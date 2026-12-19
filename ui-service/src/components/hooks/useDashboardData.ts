@@ -56,12 +56,20 @@ export function useDashboardData() {
     platformRef.current = platform;
   }, [platform]);
   
-  // Persist symbol across reloads
+  // Hydrate initial symbol from `?symbol=` URL deep-link (used by Discord alerts) or localStorage
   useEffect(() => {
     const hydrateTimer = window.setTimeout(() => {
-      const savedSymbol = localStorage.getItem('social_sentiment_symbol');
-      if (savedSymbol) {
-        setSymbol(savedSymbol);
+      const urlSymbol = new URLSearchParams(window.location.search)
+        .get('symbol')
+        ?.trim()
+        .toUpperCase();
+      if (urlSymbol && /^[A-Z0-9.^=-]{1,16}$/.test(urlSymbol)) {
+        setSymbol(urlSymbol);
+      } else {
+        const savedSymbol = localStorage.getItem('social_sentiment_symbol');
+        if (savedSymbol) {
+          setSymbol(savedSymbol);
+        }
       }
       setHasHydrated(true);
     }, 0);

@@ -9,6 +9,7 @@ import TelemetryGrid from "./dashboard/TelemetryGrid";
 import LagSweepChart from "./dashboard/LagSweepChart";
 import CorrelationChart from "./dashboard/CorrelationChart";
 import OpportunityScanner from "./dashboard/OpportunityScanner";
+import SignalLedgerPanel from "./dashboard/SignalLedgerPanel";
 import Feed from "./dashboard/Feed";
 import Sidebar from "./dashboard/Sidebar";
 
@@ -38,6 +39,10 @@ export default function Dashboard() {
             <OpportunityScanner {...dashboardData} />
           </div>
         </div>
+        <SignalLedgerPanel
+          selectedSymbol={dashboardData.state.symbol}
+          onSelectSymbol={dashboardData.setters.setSymbol}
+        />
         {GlobalContextPanel ? (
           <GlobalContextPanel symbol={dashboardData.state.symbol} />
         ) : null}
