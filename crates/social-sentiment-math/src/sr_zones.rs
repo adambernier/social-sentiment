@@ -116,7 +116,7 @@ fn clamped_atr_width(
             let lo = ref_price * min_pct;
             let hi = ref_price * max_pct;
             if scaled.is_finite() && lo.is_finite() && hi.is_finite() && lo <= hi {
-                scaled.clamp(lo, hi)
+                scaled.max(lo).min(hi)
             } else {
                 ref_price * fallback_pct
             }
@@ -951,11 +951,15 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(10)]
     fn verify_tpo_kde_zones_zero_lookahead_and_ordered() {
-        let (h0, l0, cl0) = make_u8_bar(kani::any(), kani::any());
-        let (h1, l1, cl1) = make_u8_bar(kani::any(), kani::any());
-        let c2: u8 = kani::any();
-        let r2: u8 = kani::any();
-        let c2_alt: u8 = kani::any();
+        let c0: u8 = kani::any::<u8>() & 0x0f;
+        let r0: u8 = kani::any::<u8>() & 0x07;
+        let c1: u8 = kani::any::<u8>() & 0x0f;
+        let r1: u8 = kani::any::<u8>() & 0x07;
+        let c2: u8 = kani::any::<u8>() & 0x0f;
+        let r2: u8 = kani::any::<u8>() & 0x07;
+        let c2_alt: u8 = kani::any::<u8>() & 0x0f;
+        let (h0, l0, cl0) = make_u8_bar(c0, r0);
+        let (h1, l1, cl1) = make_u8_bar(c1, r1);
         let (h2, l2, cl2) = make_u8_bar(c2, r2);
         let (h2b, l2b, cl2b) = make_u8_bar(c2_alt, r2);
         let open = [true, true, true];

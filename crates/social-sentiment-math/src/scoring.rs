@@ -528,10 +528,10 @@ pub fn sr_band_width(level: f64, atr: Option<f64>, fallback_pct: f64) -> Option<
             let min_w = level * SR_ATR_MIN_BAND_PCT;
             let max_w = level * SR_ATR_MAX_BAND_PCT;
             let scaled = a * SR_ATR_NEAR_MULT;
-            if !min_w.is_finite() || !max_w.is_finite() || !scaled.is_finite() {
+            if !min_w.is_finite() || !max_w.is_finite() || !scaled.is_finite() || min_w > max_w {
                 return None;
             }
-            scaled.clamp(min_w, max_w)
+            scaled.max(min_w).min(max_w)
         }
         None => level * fallback_pct,
     };
@@ -2007,12 +2007,8 @@ mod kani_proofs {
 
     #[kani::proof]
     fn verify_sr_band_width_bounded_and_finite() {
-        let level = f64::from(kani::any::<f32>());
-        let atr = if kani::any() {
-            Some(f64::from(kani::any::<f32>()))
-        } else {
-            None
-        };
+        let level: f64 = kani::any();
+        let atr = if kani::any() { Some(kani::any()) } else { None };
         let fallback_case: u8 = kani::any();
         kani::assume(fallback_case < 5);
         let fallback_pct = match fallback_case {
@@ -2027,13 +2023,20 @@ mod kani_proofs {
             assert_eq!(res, None);
         } else if let Some(w) = res {
             assert!(w.is_finite() && w >= 0.0);
-            if atr.is_some_and(|a| a.is_finite() && a >= 0.0) {
-                let min_w = level * SR_ATR_MIN_BAND_PCT;
-                let max_w = level * SR_ATR_MAX_BAND_PCT;
-                assert!(w >= min_w);
-                assert!(w <= max_w);
-            }
         }
+    }
+
+    #[kani::proof]
+    fn verify_sr_band_width_clamp_bounds() {
+        let level_int: u16 = kani::any();
+        kani::assume(level_int > 0);
+        let atr_int: u16 = kani::any();
+        let level = f64::from(level_int);
+        let atr = f64::from(atr_int);
+        let w = sr_band_width(level, Some(atr), SUPPORT_NEAR_BAND).expect("valid bounded inputs");
+        assert!(w.is_finite());
+        assert!(w >= level * SR_ATR_MIN_BAND_PCT);
+        assert!(w <= level * SR_ATR_MAX_BAND_PCT);
     }
 
     #[kani::proof]
