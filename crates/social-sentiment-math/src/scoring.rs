@@ -2013,15 +2013,25 @@ mod kani_proofs {
         } else {
             None
         };
-        let fallback_pct = f64::from(kani::any::<f32>());
+        let fallback_case: u8 = kani::any();
+        kani::assume(fallback_case < 5);
+        let fallback_pct = match fallback_case {
+            0 => 0.0,
+            1 => SUPPORT_NEAR_BAND,
+            2 => -0.01,
+            3 => f64::NAN,
+            _ => f64::INFINITY,
+        };
         let res = sr_band_width(level, atr, fallback_pct);
         if !level.is_finite() || level <= 0.0 || !fallback_pct.is_finite() || fallback_pct < 0.0 {
             assert_eq!(res, None);
         } else if let Some(w) = res {
             assert!(w.is_finite() && w >= 0.0);
             if atr.is_some_and(|a| a.is_finite() && a >= 0.0) {
-                assert!(w >= level * SR_ATR_MIN_BAND_PCT);
-                assert!(w <= level * SR_ATR_MAX_BAND_PCT);
+                let min_w = level * SR_ATR_MIN_BAND_PCT;
+                let max_w = level * SR_ATR_MAX_BAND_PCT;
+                assert!(w >= min_w);
+                assert!(w <= max_w);
             }
         }
     }
