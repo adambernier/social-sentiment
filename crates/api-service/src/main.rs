@@ -105,6 +105,7 @@ pub(crate) struct AppState {
     pub(crate) leaderboard_cache: TtlCache<Vec<LeaderboardEntry>>,
     sources_cache: TtlCache<Vec<SourceHealth>>,
     conformal_cache: TtlCache<conformal_cal::ConformalCalibrationSnapshot>,
+    pub(crate) conformal_sentiment_cache: conformal_cal::ConformalSentimentCache,
     pub(crate) ledger_config: signal_ledger::SignalLedgerConfig,
 }
 
@@ -3057,7 +3058,13 @@ async fn get_or_refresh_conformal_snapshot(
     if let Some(cached) = state.conformal_cache.get().await {
         return Some(cached);
     }
-    match conformal_cal::build_conformal_snapshot(&state.pool, &state.vix_symbol).await {
+    match conformal_cal::build_conformal_snapshot(
+        &state.pool,
+        &state.vix_symbol,
+        &state.conformal_sentiment_cache,
+    )
+    .await
+    {
         Ok(snapshot) => {
             state.conformal_cache.set(snapshot.clone()).await;
             Some(snapshot)
@@ -3176,6 +3183,7 @@ async fn main() -> Result<()> {
         leaderboard_cache: TtlCache::new(cache_ttl),
         sources_cache: TtlCache::new(cache_ttl),
         conformal_cache: TtlCache::new(conformal_ttl),
+        conformal_sentiment_cache: conformal_cal::ConformalSentimentCache::new(),
         ledger_config: ledger_config.clone(),
     };
     if ledger_config.ledger_enabled {

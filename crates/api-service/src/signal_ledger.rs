@@ -9,7 +9,7 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use social_sentiment_math::{
@@ -32,6 +32,27 @@ const MODEL_VERSION: &str = "v3";
 const DEFAULT_POLL_SECONDS: u64 = 300;
 const DEFAULT_ALERT_MAX_AGE_HOURS: i64 = 2;
 const DEFAULT_EXPIRE_DAYS: i64 = 10;
+const LEDGER_HOUR_CLOSE_GRACE_MINUTES: u32 = 2;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct LedgerScanState {
+    last_scanned_hour: Option<DateTime<Utc>>,
+    scanned_after_grace: bool,
+}
+
+fn truncate_to_utc_hour(ts: DateTime<Utc>) -> DateTime<Utc> {
+    ts.with_minute(0)
+        .and_then(|v| v.with_second(0))
+        .and_then(|v| v.with_nanosecond(0))
+        .unwrap_or(ts)
+}
+
+fn should_run_snapshot_scan(now: DateTime<Utc>, scan_state: LedgerScanState) -> bool {
+    let current_hour = truncate_to_utc_hour(now);
+    let past_grace = now.minute() >= LEDGER_HOUR_CLOSE_GRACE_MINUTES;
+    scan_state.last_scanned_hour != Some(current_hour)
+        || (!scan_state.scanned_after_grace && past_grace)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlertFormat {
@@ -495,50 +516,65 @@ pub(crate) fn spawn_signal_ledger_loop(state: AppState) {
         tokio::time::sleep(StdDuration::from_secs(5)).await;
         let mut ticker = tokio::time::interval(config.poll_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut scan_state = LedgerScanState::default();
         loop {
             ticker.tick().await;
-            if let Err(err) = run_ledger_cycle(&state, &sender).await {
+            if let Err(err) = run_ledger_cycle(&state, &sender, &mut scan_state).await {
                 error!(%err, "signal ledger cycle failed");
             }
         }
     });
 }
 
-async fn run_ledger_cycle(state: &AppState, sender: &AlertSender) -> anyhow::Result<()> {
-    let (snap, candidates) =
-        build_conformal_snapshot_with_candidates(&state.pool, &state.vix_symbol).await?;
-    state.conformal_cache.set(snap.clone()).await;
-
+async fn run_ledger_cycle(
+    state: &AppState,
+    sender: &AlertSender,
+    scan_state: &mut LedgerScanState,
+) -> anyhow::Result<()> {
+    let now = Utc::now();
     let mut emitted_count = 0_usize;
-    for cand in &candidates {
-        let cal = snap.summarize_at(cand.bucket_hour, Some(cand.score), cand.trailing_lead_r);
-        let tier = cal.current_tier.as_deref().unwrap_or("standard_buy");
-        let barrier_pct = evaluate_triple_barrier(
-            true,
-            Some(cand.entry_price),
-            cand.hourly_volatility,
-            TRIPLE_BARRIER_HORIZON_OPEN_BARS,
-            TRIPLE_BARRIER_UP_MULT,
-            TRIPLE_BARRIER_DOWN_MULT,
-            TRIPLE_BARRIER_MIN_MOVE,
-            &[],
-        )
-        .barrier_pct;
-
-        if insert_emission(
+    if should_run_snapshot_scan(now, *scan_state) {
+        let (snap, candidates) = build_conformal_snapshot_with_candidates(
             &state.pool,
-            cand,
-            tier,
-            cal.false_alarm_ceiling_pct,
-            cal.calibrated_hit_prob,
-            barrier_pct,
+            &state.vix_symbol,
+            &state.conformal_sentiment_cache,
         )
-        .await?
-        {
-            emitted_count += 1;
-            metrics::counter!("signal_ledger_emitted_total", "tier" => tier.to_string())
-                .increment(1);
+        .await?;
+        state.conformal_cache.set(snap.clone()).await;
+
+        for cand in &candidates {
+            let cal = snap.summarize_at(cand.bucket_hour, Some(cand.score), cand.trailing_lead_r);
+            let tier = cal.current_tier.as_deref().unwrap_or("standard_buy");
+            let barrier_pct = evaluate_triple_barrier(
+                true,
+                Some(cand.entry_price),
+                cand.hourly_volatility,
+                TRIPLE_BARRIER_HORIZON_OPEN_BARS,
+                TRIPLE_BARRIER_UP_MULT,
+                TRIPLE_BARRIER_DOWN_MULT,
+                TRIPLE_BARRIER_MIN_MOVE,
+                &[],
+            )
+            .barrier_pct;
+
+            if insert_emission(
+                &state.pool,
+                cand,
+                tier,
+                cal.false_alarm_ceiling_pct,
+                cal.calibrated_hit_prob,
+                barrier_pct,
+            )
+            .await?
+            {
+                emitted_count += 1;
+                metrics::counter!("signal_ledger_emitted_total", "tier" => tier.to_string())
+                    .increment(1);
+            }
         }
+
+        scan_state.last_scanned_hour = Some(truncate_to_utc_hour(now));
+        scan_state.scanned_after_grace = now.minute() >= LEDGER_HOUR_CLOSE_GRACE_MINUTES;
     }
 
     if state.ledger_config.alerts_enabled {
@@ -1419,5 +1455,40 @@ mod tests {
         assert_eq!(hc.resolved, 2);
         assert_eq!(hc.good, 2);
         assert!((hc.hit_rate.unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn should_run_snapshot_scan_gates_per_closed_hour_with_grace() {
+        let t = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let mut state = LedgerScanState::default();
+
+        // Startup always runs.
+        assert!(should_run_snapshot_scan(t("2026-12-21T20:00:30Z"), state));
+        state.last_scanned_hour = Some(truncate_to_utc_hour(t("2026-12-21T20:00:30Z")));
+        state.scanned_after_grace = false;
+
+        // Still before :02 grace window in same hour -> skip.
+        assert!(!should_run_snapshot_scan(t("2026-12-21T20:01:30Z"), state));
+
+        // Once >= :02 in same hour and we only scanned pre-grace -> run one confirmatory scan.
+        assert!(should_run_snapshot_scan(t("2026-12-21T20:02:00Z"), state));
+        state.scanned_after_grace = true;
+
+        // Subsequent ticks in the same hour skip.
+        assert!(!should_run_snapshot_scan(t("2026-12-21T20:07:00Z"), state));
+        assert!(!should_run_snapshot_scan(t("2026-12-21T20:59:59Z"), state));
+
+        // Next UTC hour triggers a fresh scan.
+        assert!(should_run_snapshot_scan(t("2026-12-21T21:00:10Z"), state));
+
+        // If startup happens at or after :02, no second scan fires in the same hour.
+        let post_grace_state = LedgerScanState {
+            last_scanned_hour: Some(truncate_to_utc_hour(t("2026-12-21T21:05:00Z"))),
+            scanned_after_grace: true,
+        };
+        assert!(!should_run_snapshot_scan(
+            t("2026-12-21T21:10:00Z"),
+            post_grace_state
+        ));
     }
 }

@@ -9,6 +9,7 @@
 //! trailing 28-day window `[t - 28d, t)` — guaranteeing zero lookahead.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Timelike, Utc};
 use chrono_tz::America::New_York;
@@ -31,6 +32,7 @@ use social_sentiment_math::{
     },
 };
 use sqlx::{PgPool, Row};
+use tokio::sync::Mutex;
 
 use crate::{
     causal_lead_correlation, causal_z_score, days_to_next_earnings, point_in_time_lookup,
@@ -42,6 +44,8 @@ use crate::{
 pub const CONFORMAL_WINDOW_DAYS: i64 = 28;
 /// Lookback window cached for historical display charts (30d display + 28d conformal warmup + 2d buffer).
 const CONFORMAL_HISTORY_DAYS: i64 = 60;
+const HOT_SENTIMENT_TAIL_HOURS: i64 = 6;
+const FULL_SENTIMENT_RESYNC_HOURS: i64 = 24;
 const MIN_TIER_PROB_SAMPLES: usize = 5;
 
 #[derive(Debug, Clone)]
@@ -249,7 +253,7 @@ impl ConformalCalibrationSnapshot {
     }
 }
 
-#[derive(Default, Clone)]
+#[derive(Debug, Default, Clone)]
 struct CalSentimentBar {
     positive: i64,
     neutral: i64,
@@ -263,6 +267,287 @@ struct CalSentimentBar {
     news_weighted_signal: f64,
     social_total_weighted: f64,
     social_weighted_signal: f64,
+}
+
+impl CalSentimentBar {
+    fn add_assign(&mut self, other: &Self) {
+        self.positive += other.positive;
+        self.neutral += other.neutral;
+        self.negative += other.negative;
+        self.total_weighted += other.total_weighted;
+        self.total_weight_sq += other.total_weight_sq;
+        self.weighted_signal += other.weighted_signal;
+        self.unweighted_signal_sum += other.unweighted_signal_sum;
+        self.unweighted_signal_sq_sum += other.unweighted_signal_sq_sum;
+        self.news_total_weighted += other.news_total_weighted;
+        self.news_weighted_signal += other.news_weighted_signal;
+        self.social_total_weighted += other.social_total_weighted;
+        self.social_weighted_signal += other.social_weighted_signal;
+    }
+}
+
+struct CachedSentimentState {
+    symbols: Vec<String>,
+    covered_from: DateTime<Utc>,
+    frozen_before: DateTime<Utc>,
+    last_full_sync: DateTime<Utc>,
+    frozen_bars: HashMap<String, HashMap<DateTime<Utc>, CalSentimentBar>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SentimentFetchMode {
+    Full,
+    Incremental,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SentimentFetchPlan {
+    mode: SentimentFetchMode,
+    query_start: DateTime<Utc>,
+    new_frozen_before: DateTime<Utc>,
+}
+
+fn plan_sentiment_fetch(
+    cached: Option<&CachedSentimentState>,
+    symbols: &[String],
+    fetch_start: DateTime<Utc>,
+    end_hour: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> SentimentFetchPlan {
+    let new_frozen_before = (end_hour - Duration::hours(HOT_SENTIMENT_TAIL_HOURS)).max(fetch_start);
+    if let Some(c) = cached {
+        let same_symbols = c.symbols == symbols;
+        let covers_start = fetch_start >= c.covered_from;
+        let monotonic_window =
+            c.frozen_before >= fetch_start && c.frozen_before <= new_frozen_before;
+        let fresh_full_sync = now - c.last_full_sync < Duration::hours(FULL_SENTIMENT_RESYNC_HOURS);
+        if same_symbols && covers_start && monotonic_window && fresh_full_sync {
+            return SentimentFetchPlan {
+                mode: SentimentFetchMode::Incremental,
+                query_start: c.frozen_before,
+                new_frozen_before,
+            };
+        }
+    }
+    SentimentFetchPlan {
+        mode: SentimentFetchMode::Full,
+        query_start: fetch_start,
+        new_frozen_before,
+    }
+}
+
+fn apply_sentiment_fetch(
+    cached: &mut Option<CachedSentimentState>,
+    plan: SentimentFetchPlan,
+    symbols: &[String],
+    fetch_start: DateTime<Utc>,
+    now: DateTime<Utc>,
+    delta: HashMap<String, HashMap<DateTime<Utc>, CalSentimentBar>>,
+) -> HashMap<String, HashMap<DateTime<Utc>, CalSentimentBar>> {
+    match plan.mode {
+        SentimentFetchMode::Full => {
+            let mut frozen_bars: HashMap<String, HashMap<DateTime<Utc>, CalSentimentBar>> =
+                HashMap::new();
+            let mut combined: HashMap<String, HashMap<DateTime<Utc>, CalSentimentBar>> =
+                HashMap::new();
+            for (sym, hours) in delta {
+                for (hour, bar) in hours {
+                    if hour < fetch_start {
+                        continue;
+                    }
+                    if hour < plan.new_frozen_before {
+                        frozen_bars
+                            .entry(sym.clone())
+                            .or_default()
+                            .insert(hour, bar.clone());
+                    }
+                    combined.entry(sym.clone()).or_default().insert(hour, bar);
+                }
+            }
+            *cached = Some(CachedSentimentState {
+                symbols: symbols.to_vec(),
+                covered_from: fetch_start,
+                frozen_before: plan.new_frozen_before,
+                last_full_sync: now,
+                frozen_bars,
+            });
+            combined
+        }
+        SentimentFetchMode::Incremental => {
+            let state = cached
+                .as_mut()
+                .expect("incremental sentiment fetch requires existing cache state");
+            for hours in state.frozen_bars.values_mut() {
+                hours.retain(|&hour, _| hour >= fetch_start);
+            }
+            state.frozen_bars.retain(|_, hours| !hours.is_empty());
+            state.covered_from = fetch_start;
+
+            let mut tail_bars: Vec<(String, DateTime<Utc>, CalSentimentBar)> = Vec::new();
+            for (sym, hours) in delta {
+                for (hour, bar) in hours {
+                    if hour >= plan.query_start && hour < plan.new_frozen_before {
+                        state
+                            .frozen_bars
+                            .entry(sym.clone())
+                            .or_default()
+                            .insert(hour, bar);
+                    } else if hour >= plan.new_frozen_before {
+                        tail_bars.push((sym.clone(), hour, bar));
+                    }
+                }
+            }
+            state.frozen_before = plan.new_frozen_before;
+
+            let mut combined = state.frozen_bars.clone();
+            for (sym, hour, bar) in tail_bars {
+                combined.entry(sym).or_default().insert(hour, bar);
+            }
+            combined
+        }
+    }
+}
+
+/// Incremental in-memory cache of closed-hour `(symbol, bucket_hour)` sentiment rollups
+/// shared across conformal calibration refreshes.
+#[derive(Clone, Default)]
+pub struct ConformalSentimentCache {
+    inner: Arc<Mutex<Option<CachedSentimentState>>>,
+}
+
+impl ConformalSentimentCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    async fn fetch_sentiment(
+        &self,
+        pool: &PgPool,
+        symbols: &[String],
+        fetch_start: DateTime<Utc>,
+        end_hour: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<HashMap<String, HashMap<DateTime<Utc>, CalSentimentBar>>, sqlx::Error> {
+        let mut guard = self.inner.lock().await;
+        let plan = plan_sentiment_fetch(guard.as_ref(), symbols, fetch_start, end_hour, now);
+
+        let cold_sent_fut = sqlx::query(
+            r#"
+            SELECT
+                symbol,
+                bucket_hour,
+                SUM(positive_count)::BIGINT AS positive,
+                SUM(neutral_count)::BIGINT AS neutral,
+                SUM(negative_count)::BIGINT AS negative,
+                SUM(weight_sum)::DOUBLE PRECISION AS total_weighted,
+                SUM(CASE
+                    WHEN weight_sq_sum > 0.0 THEN weight_sq_sum
+                    WHEN weight_sum > 0.0 AND post_count > 0 THEN
+                        (2.0 * weight_sum * weight_sum) / GREATEST(post_count, 1)::DOUBLE PRECISION
+                    ELSE 0.0
+                END)::DOUBLE PRECISION AS total_weight_sq,
+                SUM(weighted_signal_sum)::DOUBLE PRECISION AS weighted_signal,
+                SUM(signal_sum)::DOUBLE PRECISION AS unweighted_signal_sum,
+                SUM(signal_sq_sum)::DOUBLE PRECISION AS unweighted_signal_sq_sum,
+                COALESCE(SUM(weight_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca')), 0.0)::DOUBLE PRECISION AS news_total_weighted,
+                COALESCE(SUM(weighted_signal_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca')), 0.0)::DOUBLE PRECISION AS news_weighted_signal,
+                COALESCE(SUM(weight_sum) FILTER (WHERE platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_total_weighted,
+                COALESCE(SUM(weighted_signal_sum) FILTER (WHERE platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_weighted_signal
+            FROM hourly_sentiment_facts
+            WHERE symbol = ANY($1) AND bucket_hour >= $2 AND bucket_hour <= $3
+            GROUP BY symbol, bucket_hour
+            "#,
+        )
+        .bind(symbols)
+        .bind(plan.query_start)
+        .bind(end_hour)
+        .fetch_all(pool);
+
+        let hot_sent_fut = sqlx::query(
+            r#"
+            SELECT
+                p.symbol,
+                date_trunc('hour', p.timestamp, 'UTC') AS bucket_hour,
+                COUNT(*) FILTER (WHERE p.sentiment = 'positive')::BIGINT AS positive,
+                COUNT(*) FILTER (WHERE p.sentiment NOT IN ('positive', 'negative'))::BIGINT AS neutral,
+                COUNT(*) FILTER (WHERE p.sentiment = 'negative')::BIGINT AS negative,
+                COALESCE(SUM(derived.weight), 0.0)::DOUBLE PRECISION AS total_weighted,
+                COALESCE(SUM(derived.weight * derived.weight), 0.0)::DOUBLE PRECISION AS total_weight_sq,
+                COALESCE(SUM(derived.weight * derived.signal), 0.0)::DOUBLE PRECISION AS weighted_signal,
+                COALESCE(SUM(derived.signal), 0.0)::DOUBLE PRECISION AS unweighted_signal_sum,
+                COALESCE(SUM(derived.signal * derived.signal), 0.0)::DOUBLE PRECISION AS unweighted_signal_sq_sum,
+                COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('finnhub', 'alpaca')), 0.0)::DOUBLE PRECISION AS news_total_weighted,
+                COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('finnhub', 'alpaca')), 0.0)::DOUBLE PRECISION AS news_weighted_signal,
+                COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_total_weighted,
+                COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_weighted_signal
+            FROM posts AS p
+            CROSS JOIN LATERAL (
+                SELECT
+                    CASE
+                        WHEN p.platform IN ('finnhub', 'alpaca') THEN
+                            CASE p.source_tier
+                                WHEN 1 THEN 3.0
+                                WHEN 2 THEN 1.8
+                                ELSE 1.0
+                            END
+                        ELSE LEAST(LN(GREATEST(COALESCE(p.engagement, 1), 0) + 1.0), LN(501.0))
+                    END AS weight,
+                    COALESCE(
+                        (p.scores ->> 'positive')::DOUBLE PRECISION,
+                        CASE WHEN p.sentiment = 'positive' THEN 1.0 ELSE 0.0 END
+                    ) - COALESCE(
+                        (p.scores ->> 'negative')::DOUBLE PRECISION,
+                        CASE WHEN p.sentiment = 'negative' THEN 1.0 ELSE 0.0 END
+                    ) AS signal
+            ) AS derived
+            WHERE p.symbol = ANY($1)
+              AND p.timestamp >= $2
+              AND p.timestamp < ($3 + INTERVAL '1 hour')
+            GROUP BY p.symbol, date_trunc('hour', p.timestamp, 'UTC')
+            "#,
+        )
+        .bind(symbols)
+        .bind(plan.query_start)
+        .bind(end_hour)
+        .fetch_all(pool);
+
+        let (cold_sent_rows, hot_sent_rows) = tokio::try_join!(cold_sent_fut, hot_sent_fut)?;
+
+        let mut delta: HashMap<String, HashMap<DateTime<Utc>, CalSentimentBar>> = HashMap::new();
+        for r in cold_sent_rows.into_iter().chain(hot_sent_rows.into_iter()) {
+            let sym: String = r.get("symbol");
+            let hour: DateTime<Utc> = r.get("bucket_hour");
+            let bar = CalSentimentBar {
+                positive: r.get("positive"),
+                neutral: r.get("neutral"),
+                negative: r.get("negative"),
+                total_weighted: r.get("total_weighted"),
+                total_weight_sq: r.get("total_weight_sq"),
+                weighted_signal: r.get("weighted_signal"),
+                unweighted_signal_sum: r.get("unweighted_signal_sum"),
+                unweighted_signal_sq_sum: r.get("unweighted_signal_sq_sum"),
+                news_total_weighted: r.get("news_total_weighted"),
+                news_weighted_signal: r.get("news_weighted_signal"),
+                social_total_weighted: r.get("social_total_weighted"),
+                social_weighted_signal: r.get("social_weighted_signal"),
+            };
+            delta
+                .entry(sym)
+                .or_default()
+                .entry(hour)
+                .or_default()
+                .add_assign(&bar);
+        }
+
+        Ok(apply_sentiment_fetch(
+            &mut guard,
+            plan,
+            symbols,
+            fetch_start,
+            now,
+            delta,
+        ))
+    }
 }
 
 #[derive(Default, Clone)]
@@ -304,8 +589,10 @@ pub struct ClosedHourCandidate {
 pub async fn build_conformal_snapshot(
     pool: &PgPool,
     vix_symbol: &str,
+    sentiment_cache: &ConformalSentimentCache,
 ) -> Result<ConformalCalibrationSnapshot, sqlx::Error> {
-    let (snap, _) = build_conformal_snapshot_with_candidates(pool, vix_symbol).await?;
+    let (snap, _) =
+        build_conformal_snapshot_with_candidates(pool, vix_symbol, sentiment_cache).await?;
     Ok(snap)
 }
 
@@ -315,6 +602,7 @@ pub async fn build_conformal_snapshot(
 pub async fn build_conformal_snapshot_with_candidates(
     pool: &PgPool,
     vix_symbol: &str,
+    sentiment_cache: &ConformalSentimentCache,
 ) -> Result<(ConformalCalibrationSnapshot, Vec<ClosedHourCandidate>), sqlx::Error> {
     let now = Utc::now();
     let end_hour = now
@@ -457,94 +745,10 @@ pub async fn build_conformal_snapshot_with_candidates(
     .bind(&symbols)
     .fetch_all(pool);
 
-    let cold_sent_fut = sqlx::query(
-        r#"
-        SELECT
-            symbol,
-            bucket_hour,
-            SUM(positive_count)::BIGINT AS positive,
-            SUM(neutral_count)::BIGINT AS neutral,
-            SUM(negative_count)::BIGINT AS negative,
-            SUM(weight_sum)::DOUBLE PRECISION AS total_weighted,
-            SUM(CASE
-                WHEN weight_sq_sum > 0.0 THEN weight_sq_sum
-                WHEN weight_sum > 0.0 AND post_count > 0 THEN
-                    (2.0 * weight_sum * weight_sum) / GREATEST(post_count, 1)::DOUBLE PRECISION
-                ELSE 0.0
-            END)::DOUBLE PRECISION AS total_weight_sq,
-            SUM(weighted_signal_sum)::DOUBLE PRECISION AS weighted_signal,
-            SUM(signal_sum)::DOUBLE PRECISION AS unweighted_signal_sum,
-            SUM(signal_sq_sum)::DOUBLE PRECISION AS unweighted_signal_sq_sum,
-            COALESCE(SUM(weight_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca')), 0.0)::DOUBLE PRECISION AS news_total_weighted,
-            COALESCE(SUM(weighted_signal_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca')), 0.0)::DOUBLE PRECISION AS news_weighted_signal,
-            COALESCE(SUM(weight_sum) FILTER (WHERE platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_total_weighted,
-            COALESCE(SUM(weighted_signal_sum) FILTER (WHERE platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_weighted_signal
-        FROM hourly_sentiment_facts
-        WHERE symbol = ANY($1) AND bucket_hour >= $2 AND bucket_hour <= $3
-        GROUP BY symbol, bucket_hour
-        "#,
-    )
-    .bind(&market_symbols)
-    .bind(fetch_start)
-    .bind(end_hour)
-    .fetch_all(pool);
+    let sent_fut = sentiment_cache.fetch_sentiment(pool, &symbols, fetch_start, end_hour, now);
 
-    let hot_sent_fut = sqlx::query(
-        r#"
-        SELECT
-            p.symbol,
-            date_trunc('hour', p.timestamp, 'UTC') AS bucket_hour,
-            COUNT(*) FILTER (WHERE p.sentiment = 'positive')::BIGINT AS positive,
-            COUNT(*) FILTER (WHERE p.sentiment NOT IN ('positive', 'negative'))::BIGINT AS neutral,
-            COUNT(*) FILTER (WHERE p.sentiment = 'negative')::BIGINT AS negative,
-            COALESCE(SUM(derived.weight), 0.0)::DOUBLE PRECISION AS total_weighted,
-            COALESCE(SUM(derived.weight * derived.weight), 0.0)::DOUBLE PRECISION AS total_weight_sq,
-            COALESCE(SUM(derived.weight * derived.signal), 0.0)::DOUBLE PRECISION AS weighted_signal,
-            COALESCE(SUM(derived.signal), 0.0)::DOUBLE PRECISION AS unweighted_signal_sum,
-            COALESCE(SUM(derived.signal * derived.signal), 0.0)::DOUBLE PRECISION AS unweighted_signal_sq_sum,
-            COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('finnhub', 'alpaca')), 0.0)::DOUBLE PRECISION AS news_total_weighted,
-            COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('finnhub', 'alpaca')), 0.0)::DOUBLE PRECISION AS news_weighted_signal,
-            COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_total_weighted,
-            COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_weighted_signal
-        FROM posts AS p
-        CROSS JOIN LATERAL (
-            SELECT
-                CASE
-                    WHEN p.platform IN ('finnhub', 'alpaca') THEN
-                        CASE p.source_tier
-                            WHEN 1 THEN 3.0
-                            WHEN 2 THEN 1.8
-                            ELSE 1.0
-                        END
-                    ELSE LEAST(LN(GREATEST(COALESCE(p.engagement, 1), 0) + 1.0), LN(501.0))
-                END AS weight,
-                COALESCE(
-                    (p.scores ->> 'positive')::DOUBLE PRECISION,
-                    CASE WHEN p.sentiment = 'positive' THEN 1.0 ELSE 0.0 END
-                ) - COALESCE(
-                    (p.scores ->> 'negative')::DOUBLE PRECISION,
-                    CASE WHEN p.sentiment = 'negative' THEN 1.0 ELSE 0.0 END
-                ) AS signal
-        ) AS derived
-        WHERE p.symbol = ANY($1)
-          AND p.timestamp >= $2
-          AND p.timestamp < ($3 + INTERVAL '1 hour')
-        GROUP BY p.symbol, date_trunc('hour', p.timestamp, 'UTC')
-        "#,
-    )
-    .bind(&market_symbols)
-    .bind(fetch_start)
-    .bind(end_hour)
-    .fetch_all(pool);
-
-    let (market_rows, vix_rows, pe_rows, earnings_rows, cold_sent_rows, hot_sent_rows) = tokio::try_join!(
-        market_fut,
-        vix_fut,
-        pe_fut,
-        earnings_fut,
-        cold_sent_fut,
-        hot_sent_fut
-    )?;
+    let (market_rows, vix_rows, pe_rows, earnings_rows, sent_by_sym) =
+        tokio::try_join!(market_fut, vix_fut, pe_fut, earnings_fut, sent_fut)?;
 
     let mut market_by_sym: HashMap<String, HashMap<DateTime<Utc>, CalMarketBar>> = HashMap::new();
     for r in market_rows {
@@ -589,25 +793,6 @@ pub async fn build_conformal_snapshot_with_candidates(
             .entry(sym)
             .or_default()
             .push((r.get("report_date"), r.get("report_hour")));
-    }
-
-    let mut sent_by_sym: HashMap<String, HashMap<DateTime<Utc>, CalSentimentBar>> = HashMap::new();
-    for r in cold_sent_rows.into_iter().chain(hot_sent_rows.into_iter()) {
-        let sym: String = r.get("symbol");
-        let hour: DateTime<Utc> = r.get("bucket_hour");
-        let entry = sent_by_sym.entry(sym).or_default().entry(hour).or_default();
-        entry.positive += r.get::<i64, _>("positive");
-        entry.neutral += r.get::<i64, _>("neutral");
-        entry.negative += r.get::<i64, _>("negative");
-        entry.total_weighted += r.get::<f64, _>("total_weighted");
-        entry.total_weight_sq += r.get::<f64, _>("total_weight_sq");
-        entry.weighted_signal += r.get::<f64, _>("weighted_signal");
-        entry.unweighted_signal_sum += r.get::<f64, _>("unweighted_signal_sum");
-        entry.unweighted_signal_sq_sum += r.get::<f64, _>("unweighted_signal_sq_sum");
-        entry.news_total_weighted += r.get::<f64, _>("news_total_weighted");
-        entry.news_weighted_signal += r.get::<f64, _>("news_weighted_signal");
-        entry.social_total_weighted += r.get::<f64, _>("social_total_weighted");
-        entry.social_weighted_signal += r.get::<f64, _>("social_weighted_signal");
     }
 
     let n = (total_hours + 1) as usize;
@@ -972,5 +1157,190 @@ mod tests {
         let summary = snap.summarize_at(t0, Some(65.0), Some(0.18));
         assert_eq!(summary.current_tier.as_deref(), Some("high_conviction"));
         assert!((summary.false_alarm_ceiling_pct.unwrap() - 55.0).abs() < 1e-9);
+    }
+
+    fn test_bar(pos: i64, weighted: f64) -> CalSentimentBar {
+        CalSentimentBar {
+            positive: pos,
+            total_weighted: weighted,
+            weighted_signal: weighted,
+            ..Default::default()
+        }
+    }
+
+    fn insert_bar(
+        map: &mut HashMap<String, HashMap<DateTime<Utc>, CalSentimentBar>>,
+        sym: &str,
+        hour: DateTime<Utc>,
+        pos: i64,
+        weighted: f64,
+    ) {
+        map.entry(sym.to_string())
+            .or_default()
+            .insert(hour, test_bar(pos, weighted));
+    }
+
+    #[test]
+    fn sentiment_cache_handles_full_incremental_rollover_and_eviction() {
+        let symbols = vec!["NVDA".to_string(), "AMD".to_string()];
+        let end_h0 = DateTime::parse_from_rfc3339("2026-12-21T20:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let fetch_start_0 = end_h0 - Duration::hours(10);
+        let now_0 = end_h0 + Duration::minutes(5);
+        let mut cache: Option<CachedSentimentState> = None;
+
+        // 1. Cold start -> Full scan from fetch_start_0, frozen before end_h0 - 6h (= 14:00Z).
+        let plan_full =
+            plan_sentiment_fetch(cache.as_ref(), &symbols, fetch_start_0, end_h0, now_0);
+        assert_eq!(plan_full.mode, SentimentFetchMode::Full);
+        assert_eq!(plan_full.query_start, fetch_start_0);
+        assert_eq!(plan_full.new_frozen_before, end_h0 - Duration::hours(6));
+
+        let mut delta_0 = HashMap::new();
+        insert_bar(&mut delta_0, "NVDA", fetch_start_0, 1, 1.0); // 10:00Z (will be evicted at rollover)
+        insert_bar(&mut delta_0, "NVDA", end_h0 - Duration::hours(7), 2, 2.0); // 13:00Z (frozen)
+        insert_bar(&mut delta_0, "NVDA", end_h0 - Duration::hours(6), 3, 3.0); // 14:00Z (live tail)
+        insert_bar(&mut delta_0, "NVDA", end_h0, 4, 4.0); // 20:00Z (live tail)
+
+        let combined_0 = apply_sentiment_fetch(
+            &mut cache,
+            plan_full,
+            &symbols,
+            fetch_start_0,
+            now_0,
+            delta_0,
+        );
+        assert_eq!(combined_0["NVDA"].len(), 4);
+
+        // 2. Same-hour refresh -> Incremental from 14:00Z, no promotion, tail overwritten cleanly.
+        let now_same = end_h0 + Duration::minutes(15);
+        let plan_same =
+            plan_sentiment_fetch(cache.as_ref(), &symbols, fetch_start_0, end_h0, now_same);
+        assert_eq!(plan_same.mode, SentimentFetchMode::Incremental);
+        assert_eq!(plan_same.query_start, end_h0 - Duration::hours(6));
+        assert_eq!(plan_same.new_frozen_before, end_h0 - Duration::hours(6));
+
+        let mut delta_same = HashMap::new();
+        // Deliberately include an older frozen hour that must be ignored rather than double-counted.
+        insert_bar(
+            &mut delta_same,
+            "NVDA",
+            end_h0 - Duration::hours(7),
+            99,
+            99.0,
+        );
+        insert_bar(&mut delta_same, "NVDA", end_h0 - Duration::hours(6), 3, 3.0);
+        insert_bar(&mut delta_same, "NVDA", end_h0, 7, 7.0); // updated live bar
+
+        let combined_same = apply_sentiment_fetch(
+            &mut cache,
+            plan_same,
+            &symbols,
+            fetch_start_0,
+            now_same,
+            delta_same,
+        );
+        assert_eq!(
+            combined_same["NVDA"][&(end_h0 - Duration::hours(7))].positive,
+            2
+        );
+        assert_eq!(
+            combined_same["NVDA"][&(end_h0 - Duration::hours(6))].positive,
+            3
+        );
+        assert_eq!(combined_same["NVDA"][&end_h0].positive, 7);
+
+        // 3. Next-hour rollover -> evicts 10:00Z, promotes 14:00Z into frozen_bars, keeps live tail >= 15:00Z.
+        let end_h1 = end_h0 + Duration::hours(1);
+        let fetch_start_1 = fetch_start_0 + Duration::hours(1);
+        let now_h1 = end_h1 + Duration::minutes(3);
+        let plan_roll =
+            plan_sentiment_fetch(cache.as_ref(), &symbols, fetch_start_1, end_h1, now_h1);
+        assert_eq!(plan_roll.mode, SentimentFetchMode::Incremental);
+        assert_eq!(plan_roll.query_start, end_h0 - Duration::hours(6)); // 14:00Z
+        assert_eq!(plan_roll.new_frozen_before, end_h1 - Duration::hours(6)); // 15:00Z
+
+        let mut delta_roll = HashMap::new();
+        insert_bar(&mut delta_roll, "NVDA", end_h0 - Duration::hours(6), 5, 5.0); // 14:00Z promoted
+        insert_bar(&mut delta_roll, "NVDA", end_h1 - Duration::hours(6), 6, 6.0); // 15:00Z live tail
+        insert_bar(&mut delta_roll, "NVDA", end_h1, 8, 8.0); // 21:00Z live tail
+
+        let combined_roll = apply_sentiment_fetch(
+            &mut cache,
+            plan_roll,
+            &symbols,
+            fetch_start_1,
+            now_h1,
+            delta_roll,
+        );
+        assert!(!combined_roll["NVDA"].contains_key(&fetch_start_0)); // 10:00Z evicted
+        assert_eq!(
+            combined_roll["NVDA"][&(end_h0 - Duration::hours(7))].positive,
+            2
+        );
+        assert_eq!(
+            combined_roll["NVDA"][&(end_h0 - Duration::hours(6))].positive,
+            5
+        );
+        assert_eq!(
+            combined_roll["NVDA"][&(end_h1 - Duration::hours(6))].positive,
+            6
+        );
+        assert_eq!(combined_roll["NVDA"][&end_h1].positive, 8);
+        assert_eq!(
+            cache.as_ref().unwrap().frozen_bars["NVDA"].len(),
+            2 // 13:00Z and 14:00Z
+        );
+    }
+
+    #[test]
+    fn sentiment_cache_falls_back_to_full_on_symbols_resync_or_clock_skew() {
+        let symbols = vec!["AMD".to_string(), "NVDA".to_string()];
+        let end_hour = DateTime::parse_from_rfc3339("2026-12-21T20:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let fetch_start = end_hour - Duration::hours(10);
+        let now = end_hour + Duration::minutes(5);
+        let mut cache: Option<CachedSentimentState> = None;
+
+        let initial_plan = plan_sentiment_fetch(None, &symbols, fetch_start, end_hour, now);
+        apply_sentiment_fetch(
+            &mut cache,
+            initial_plan,
+            &symbols,
+            fetch_start,
+            now,
+            HashMap::new(),
+        );
+
+        // Symbol set changed -> Full
+        let changed_symbols = vec!["AMD".to_string(), "MU".to_string(), "NVDA".to_string()];
+        assert_eq!(
+            plan_sentiment_fetch(cache.as_ref(), &changed_symbols, fetch_start, end_hour, now).mode,
+            SentimentFetchMode::Full
+        );
+
+        // Full resync interval elapsed -> Full
+        let after_resync = now + Duration::hours(FULL_SENTIMENT_RESYNC_HOURS);
+        assert_eq!(
+            plan_sentiment_fetch(
+                cache.as_ref(),
+                &symbols,
+                fetch_start,
+                end_hour,
+                after_resync
+            )
+            .mode,
+            SentimentFetchMode::Full
+        );
+
+        // Backward clock skew (new_frozen_before < cached.frozen_before) -> Full
+        let skewed_end = end_hour - Duration::hours(2);
+        let skewed_start = skewed_end - Duration::hours(10);
+        assert_eq!(
+            plan_sentiment_fetch(cache.as_ref(), &symbols, skewed_start, skewed_end, now).mode,
+            SentimentFetchMode::Full
+        );
     }
 }
