@@ -18,3 +18,32 @@ groups:
         annotations:
           summary: "Sustained producer rate limiting"
           description: "{{ $labels.platform }} recorded at least five rate limits in 15 minutes."
+
+  - name: signal-ledger-monitoring
+    rules:
+      - alert: SignalLedgerCycleErrors
+        expr: increase(signal_ledger_cycle_errors_total[15m]) >= 3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Signal ledger background cycle errors"
+          description: "api-service recorded at least three failed signal ledger cycles in 15 minutes."
+
+      - alert: SignalAlertDeliveryFailures
+        expr: increase(signal_alert_deliveries_total{status="error"}[30m]) >= 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Signal alert delivery failures"
+          description: "Outbound signal alert deliveries failed at least twice in 30 minutes."
+
+      - alert: SignalLedgerStalePending
+        expr: signal_ledger_oldest_pending_age_seconds > 950400
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Stale pending row in signal_ledger"
+          description: "At least one pending signal_ledger row has been unresolved for more than 11 days."

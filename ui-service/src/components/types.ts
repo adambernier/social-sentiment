@@ -236,6 +236,28 @@ export interface SignalLedgerEntry {
   excessReturnVsFuturePct: number | null;
 }
 
+export interface EquityCurvePointView {
+  ts: string;
+  equity: number;
+  drawdownPct: number;
+  openPositions: number;
+}
+
+export interface PaperPortfolioView {
+  initialEquity: number;
+  finalEquity: number;
+  totalReturnPct: number;
+  maxDrawdownPct: number;
+  tradesTaken: number;
+  tradesSkippedCapacity: number;
+  peakConcurrent: number;
+  maxConcurrentPositions: number;
+  roundTripCostBps: number;
+  netProfitFactor: number | null;
+  avgNetTradeReturnPct: number | null;
+  equityCurve: EquityCurvePointView[];
+}
+
 export interface SignalLedgerResponse {
   enabled: boolean;
   alertsEnabled: boolean;
@@ -243,5 +265,7 @@ export interface SignalLedgerResponse {
   alertMinTier: string;
   summary: LedgerSliceSummary;
   highConviction: LedgerSliceSummary;
+  paperPortfolio: PaperPortfolioView;
+  highConvictionPortfolio: PaperPortfolioView;
   signals: SignalLedgerEntry[];
 }

@@ -162,6 +162,8 @@ Useful endpoints once the stack is up:
 - Consolidated dashboard stats: http://localhost:8000/api/stats/dashboard?symbol=INTC&hours=24
 - Price–sentiment correlation: http://localhost:8000/api/stats/correlation?symbol=INTC&hours=24
 - Sentiment calibration telemetry (model vs. Stocktwits native labels): http://localhost:8000/api/stats/calibration
+- Conformal calibration summary & Mondrian high-conviction threshold: http://localhost:8000/api/stats/conformal
+- Forward signal ledger & paper-portfolio simulation: http://localhost:8000/api/stats/signal-ledger
 - Latest posts: http://localhost:8000/api/posts
 - 24h sentiment stats: http://localhost:8000/api/stats/sentiment
 - 24h topic stats: http://localhost:8000/api/stats/topics
@@ -441,6 +443,14 @@ docker compose --profile eval run --rm signal-eval --days 90
 
 Optional flags: `--symbols NVDA,AMD,SMH`, `--train-days 28 --test-days 7`, `--horizon 6`, `--cooldown 4`, `--json /tmp/eval.json`.
 
+To audit frozen live `signal_ledger` rows against strictly causal offline replay (catching quote lag, late-arriving posts, or conformal/settlement drift) alongside the settled paper-portfolio summary:
+
+```bash
+docker compose --profile eval run --rm signal-eval --audit-ledger --days 30
+```
+
+Audit tolerance flags: `--audit-score-tol 0.01`, `--audit-price-tol-pct 0.10`.
+
 ## Dashboard
 
 The `ui-service` is a real-time **Next.js** dashboard. With the stack running
@@ -468,6 +478,7 @@ environment variable (defaults to the in-network `http://api-service:8000`).
 
 ## Recent changes
 
+- Closed the live-validation loop on the **Forward Signal Ledger** (`0013_signal_ledger.sql`, `/api/stats/signal-ledger`, `SignalLedgerPanel.tsx`): added a pure equal-weight, capacity-capped paper-portfolio simulator in `social-sentiment-math/src/portfolio.rs` (+3 Kani proofs) with UI equity sparkline, real in-process Prometheus metrics & Grafana panels/alerts for ledger health and delivery failures, opt-in settlement outcome alerts (`SIGNAL_SETTLEMENT_ALERTS_ENABLED`), and the `signal-eval --audit-ledger` live-vs-backtest parity audit mode.
 - Added the read-only **`crates/signal-eval`** walk-forward evaluation & ablation CLI (`docker compose --profile eval run --rm signal-eval`) reusing `social-sentiment-math` directly against PostgreSQL cold+hot facts, with null baselines, rule ablations, regime/ticker slices, and head-to-head `v2` vs. `v3` walk-forward comparison.
 - Shipped **dual-model NLP & ingestion quality upgrades** (`0010_nlp_ingestion_quality.sql`): bundled INT8 quantized FinBERT (`sentiment-service/news_model_quant/`, Git LFS) for financial news with `0.7/0.3` headline weighting, declarative publisher credibility tiers, 24h URL/SimHash cross-platform near-duplicate suppression, per-author hourly spam caps, multi-ticker entity-targeted clause extraction, Stocktwits native self-label capture + `GET /api/stats/calibration`, and 28-day per-ticker `sentimentZScore`.
 - Overhauled **signal & arrow reliability** (`0009_signal_history.sql`, +9 Kani proofs → 52 total): point-in-time `stock_metrics_history` & historical VIX lookups, exponential sentiment decay on empty hours, fixed 12h SMA with 120h warmup, Kish `N_eff` + CI gating, resistance penalties, trailing regular-session S/R & intraday-only hourly volatility, regular-session refractory cooldown, and volatility-scaled triple-barrier forward evaluation.

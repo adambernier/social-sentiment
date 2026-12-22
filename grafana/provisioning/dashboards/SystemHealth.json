@@ -185,8 +185,90 @@
           "refId": "A"
         }
       ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Signal Ledger Activity",
+      "description": "Closed-hour signals emitted by conformal tier and settled by terminal triple-barrier outcome.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 28 },
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "0",
+          "min": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 45,
+            "lineWidth": 1,
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "sum by (tier) (increase(signal_ledger_emitted_total[$__rate_interval]))",
+          "legendFormat": "emitted ({{tier}})",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (status) (increase(signal_ledger_settled_total[$__rate_interval]))",
+          "legendFormat": "settled ({{status}})",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Signal Ledger Health & Alerts",
+      "description": "Current pending count, cumulative failed outbound alert deliveries, background cycle errors, and firing signal-ledger warnings.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 28 },
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "0",
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 1 },
+              { "color": "red", "value": 3 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "expr": "signal_ledger_pending_signals",
+          "legendFormat": "pending",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(signal_alert_deliveries_total{status=\"error\"})",
+          "legendFormat": "alert errors",
+          "refId": "B"
+        },
+        {
+          "expr": "signal_ledger_cycle_errors_total",
+          "legendFormat": "cycle errors",
+          "refId": "C"
+        },
+        {
+          "expr": "sum(ALERTS{alertstate=\"firing\",alertname=~\"SignalLedger.*|SignalAlert.*\"}) OR vector(0)",
+          "legendFormat": "active alerts",
+          "refId": "D"
+        }
+      ]
     }
   ],
   "schemaVersion": 38,
-  "version": 2
+  "version": 3
 }

@@ -546,3 +546,108 @@ fn floor_hour(ts: DateTime<Utc>) -> DateTime<Utc> {
         .and_then(|v| v.with_nanosecond(0))
         .unwrap_or(ts)
 }
+
+/// Frozen live row loaded from `signal_ledger` for offline replay parity auditing.
+#[derive(Debug, Clone)]
+pub struct SignalLedgerRecord {
+    pub id: i64,
+    pub symbol: String,
+    pub bucket_hour: DateTime<Utc>,
+    #[allow(dead_code)]
+    pub model_version: String,
+    pub entry_price: f64,
+    pub score: f64,
+    pub conformal_tier: String,
+    #[allow(dead_code)]
+    pub conformal_threshold_pct: Option<f64>,
+    #[allow(dead_code)]
+    pub calibrated_hit_prob: Option<f64>,
+    pub sentiment_z_score: Option<f64>,
+    pub rvol: Option<f64>,
+    pub vix_price: Option<f64>,
+    pub trailing_lead_r: Option<f64>,
+    #[allow(dead_code)]
+    pub days_to_earnings: Option<i32>,
+    pub status: String,
+    pub resolved_at: Option<DateTime<Utc>>,
+    #[allow(dead_code)]
+    pub exit_price: Option<f64>,
+    pub realized_return_pct: Option<f64>,
+    #[allow(dead_code)]
+    pub horizon_bars: i32,
+}
+
+/// Load `signal_ledger` rows within `[eval_start, eval_end]`, optionally filtered to `symbols`.
+pub async fn load_signal_ledger_rows(
+    pool: &PgPool,
+    eval_start: DateTime<Utc>,
+    eval_end: DateTime<Utc>,
+    symbols: Option<&[String]>,
+) -> Result<Vec<SignalLedgerRecord>> {
+    let filter_syms: Option<Vec<String>> = symbols.map(|list| {
+        list.iter()
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+    let rows = sqlx::query(
+        r#"
+        SELECT
+            id,
+            symbol,
+            bucket_hour,
+            model_version,
+            entry_price,
+            score,
+            conformal_tier,
+            conformal_threshold_pct,
+            calibrated_hit_prob,
+            sentiment_z_score,
+            rvol,
+            vix_price,
+            trailing_lead_r,
+            days_to_earnings,
+            status,
+            resolved_at,
+            exit_price,
+            realized_return_pct,
+            horizon_bars
+        FROM signal_ledger
+        WHERE bucket_hour >= $1
+          AND bucket_hour <= $2
+          AND ($3::text[] IS NULL OR symbol = ANY($3))
+        ORDER BY bucket_hour ASC, id ASC
+        "#,
+    )
+    .bind(eval_start)
+    .bind(eval_end)
+    .bind(filter_syms)
+    .fetch_all(pool)
+    .await
+    .context("failed to query signal_ledger (ensure migration 0013_signal_ledger is applied)")?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| SignalLedgerRecord {
+            id: r.get("id"),
+            symbol: r.get("symbol"),
+            bucket_hour: r.get("bucket_hour"),
+            model_version: r.get("model_version"),
+            entry_price: r.get("entry_price"),
+            score: r.get("score"),
+            conformal_tier: r.get("conformal_tier"),
+            conformal_threshold_pct: r.get("conformal_threshold_pct"),
+            calibrated_hit_prob: r.get("calibrated_hit_prob"),
+            sentiment_z_score: r.get("sentiment_z_score"),
+            rvol: r.get("rvol"),
+            vix_price: r.get("vix_price"),
+            trailing_lead_r: r.get("trailing_lead_r"),
+            days_to_earnings: r.get("days_to_earnings"),
+            status: r.get("status"),
+            resolved_at: r.get("resolved_at"),
+            exit_price: r.get("exit_price"),
+            realized_return_pct: r.get("realized_return_pct"),
+            horizon_bars: r.get("horizon_bars"),
+        })
+        .collect())
+}

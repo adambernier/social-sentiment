@@ -495,12 +495,14 @@ fn cors_layer_from_env() -> Option<CorsLayer> {
 }
 
 async fn prometheus_handler() -> impl IntoResponse {
+    let mut body = metrics_body("api");
+    body.push_str(&signal_ledger::prometheus_metrics_body());
     (
         [(
             axum::http::header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        metrics_body("api"),
+        body,
     )
 }
 

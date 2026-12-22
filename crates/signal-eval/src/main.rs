@@ -13,6 +13,7 @@
 mod db;
 mod eval;
 mod features;
+mod ledger_audit;
 mod stats;
 
 use anyhow::{bail, Context, Result};
@@ -23,7 +24,6 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct CliArgs {
     dsn: Option<String>,
     days: i64,
@@ -33,6 +33,9 @@ struct CliArgs {
     horizon_bars: usize,
     cooldown_bars: usize,
     json_out: Option<PathBuf>,
+    audit_ledger: bool,
+    audit_score_tol: f64,
+    audit_price_tol_pct: f64,
 }
 
 impl Default for CliArgs {
@@ -46,6 +49,9 @@ impl Default for CliArgs {
             horizon_bars: TRIPLE_BARRIER_HORIZON_OPEN_BARS,
             cooldown_bars: SIGNAL_COOLDOWN_OPEN_BARS,
             json_out: None,
+            audit_ledger: false,
+            audit_score_tol: ledger_audit::DEFAULT_SCORE_TOLERANCE_PTS,
+            audit_price_tol_pct: ledger_audit::DEFAULT_PRICE_TOLERANCE_PCT,
         }
     }
 }
@@ -113,6 +119,33 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs> {
                 let v = it.next().context("--json requires a file path")?;
                 args.json_out = Some(PathBuf::from(v));
             }
+            "--audit-ledger" => {
+                args.audit_ledger = true;
+            }
+            "--audit-score-tol" => {
+                let v = it
+                    .next()
+                    .context("--audit-score-tol requires a non-negative number")?;
+                let tol = v
+                    .parse::<f64>()
+                    .context("--audit-score-tol must be a valid number")?;
+                if !tol.is_finite() || tol < 0.0 {
+                    bail!("--audit-score-tol must be finite and >= 0");
+                }
+                args.audit_score_tol = tol;
+            }
+            "--audit-price-tol-pct" => {
+                let v = it
+                    .next()
+                    .context("--audit-price-tol-pct requires a non-negative number")?;
+                let tol = v
+                    .parse::<f64>()
+                    .context("--audit-price-tol-pct must be a valid number")?;
+                if !tol.is_finite() || tol < 0.0 {
+                    bail!("--audit-price-tol-pct must be finite and >= 0");
+                }
+                args.audit_price_tol_pct = tol;
+            }
             other => bail!("unknown argument: {other} (pass --help for usage)"),
         }
     }
@@ -131,6 +164,9 @@ fn print_usage() {
            --test-days <N>       Walk-forward OOS test fold width in days (default: 7)\n\
            --horizon <N>         Triple-barrier horizon in regular-session hours (default: 6)\n\
            --cooldown <N>        Refractory cooldown in regular-session hours (default: 4)\n\
+           --audit-ledger        Audit live signal_ledger rows against offline replay\n\
+           --audit-score-tol <F> Score drift tolerance in points (default: 0.01)\n\
+           --audit-price-tol-pct <F> Entry price drift tolerance in % (default: 0.10)\n\
            --json <PATH>         Write full JSON report to PATH"
     );
 }
@@ -218,6 +254,7 @@ async fn main() -> Result<()> {
     let args = parse_args(env::args().skip(1))?;
     let dsn = args
         .dsn
+        .clone()
         .or_else(|| env::var("DATABASE_DSN").ok())
         .context("DATABASE_DSN env var or --dsn flag is required")?;
 
@@ -230,6 +267,9 @@ async fn main() -> Result<()> {
     let eval_start = eval_end - Duration::days(args.days);
 
     let pool = db::connect_read_only(&dsn).await?;
+    if args.audit_ledger {
+        return run_ledger_audit_mode(&pool, &args, eval_start, eval_end).await;
+    }
     let tracked = db::load_tracked_symbols(&pool, args.symbols.as_deref()).await?;
     if tracked.is_empty() {
         bail!("no matching active symbols found in tracked_symbols");
@@ -379,6 +419,153 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+async fn run_ledger_audit_mode(
+    pool: &sqlx::PgPool,
+    args: &CliArgs,
+    eval_start: chrono::DateTime<Utc>,
+    eval_end: chrono::DateTime<Utc>,
+) -> Result<()> {
+    let ledger_rows =
+        db::load_signal_ledger_rows(pool, eval_start, eval_end, args.symbols.as_deref()).await?;
+    let cfg = ledger_audit::LedgerAuditConfig {
+        score_tolerance_pts: args.audit_score_tol,
+        price_tolerance_pct: args.audit_price_tol_pct,
+        cooldown_bars: args.cooldown_bars,
+        conformal_window_days: ledger_audit::DEFAULT_CONFORMAL_WINDOW_DAYS,
+    };
+
+    if ledger_rows.is_empty() {
+        let empty = ledger_audit::audit_ledger_parity(&[], &[], cfg);
+        println!(
+            "Signal Ledger Parity Audit | {} .. {} UTC",
+            eval_start.format("%Y-%m-%d %H:%M"),
+            eval_end.format("%Y-%m-%d %H:%M"),
+        );
+        println!("No signal_ledger rows found in the requested window.");
+        if let Some(path) = &args.json_out {
+            let json = serde_json::to_string_pretty(&empty)?;
+            fs::write(path, json).with_context(|| format!("failed to write {}", path.display()))?;
+            println!("Wrote JSON audit report to {}", path.display());
+        }
+        return Ok(());
+    }
+
+    // Load ALL active tracked symbols so cross-symbol Mondrian q_bad matches live production.
+    let all_tracked = db::load_tracked_symbols(pool, None).await?;
+    if all_tracked.is_empty() {
+        bail!("no active symbols found in tracked_symbols");
+    }
+    let earliest_bucket = ledger_rows
+        .iter()
+        .map(|r| r.bucket_hour)
+        .min()
+        .unwrap_or(eval_start);
+    let replay_start = earliest_bucket - Duration::days(cfg.conformal_window_days);
+    let histories = db::load_histories(pool, &all_tracked, replay_start, eval_end).await?;
+    let timelines: Vec<_> = histories
+        .iter()
+        .map(|h| features::build_symbol_timeline(h, args.horizon_bars))
+        .collect();
+
+    let report = ledger_audit::audit_ledger_parity(&ledger_rows, &timelines, cfg);
+    let s = &report.summary;
+
+    println!(
+        "Signal Ledger Parity Audit | {} .. {} UTC",
+        eval_start.format("%Y-%m-%d %H:%M"),
+        eval_end.format("%Y-%m-%d %H:%M"),
+    );
+    println!(
+        "Rows: {} | Exact: {} | Missing: {} | NotEmitted: {} | ScoreDrift: {} | TierDrift: {} | PriceDrift: {} | OutcomeDrift: {}",
+        s.total_rows,
+        s.exact_matches,
+        s.missing_bars,
+        s.emission_mismatches,
+        s.score_mismatches,
+        s.tier_mismatches,
+        s.price_mismatches,
+        s.outcome_mismatches
+    );
+    println!(
+        "Max |ΔScore|: {:.3} pts (tol {:.3}) | Max |ΔPrice|: {:.3}% (tol {:.3}%) | Max |ΔRet|: {:.3}%",
+        s.max_abs_score_delta,
+        report.score_tolerance_pts,
+        s.max_abs_price_delta_pct,
+        report.price_tolerance_pct,
+        s.max_abs_return_delta_pct
+    );
+
+    println!("\n=== Live Paper Portfolio (Settled signal_ledger Rows) ===");
+    for (label, pf) in [
+        ("All Buy Tiers", &report.portfolio_all),
+        ("High Conviction", &report.portfolio_high_conviction),
+    ] {
+        println!(
+            "  {:<16} Equity ${:>9.2} ({:>+6.2}%) | MaxDD {:>5.2}% | Taken {:>3} / Skipped {:>3} (peak {}/{}) | NetPF {} | AvgNet {}",
+            label,
+            pf.final_equity,
+            pf.total_return_pct,
+            pf.max_drawdown_pct,
+            pf.trades_taken,
+            pf.trades_skipped_capacity,
+            pf.peak_concurrent,
+            pf.max_concurrent_positions,
+            fmt_pf(pf.net_profit_factor),
+            fmt_ret(pf.avg_net_trade_return_pct),
+        );
+    }
+
+    let drifted: Vec<_> = report
+        .rows
+        .iter()
+        .filter(|r| !r.drift_flags.is_empty())
+        .collect();
+    if drifted.is_empty() {
+        println!(
+            "\nAll {} ledger rows matched offline replay within tolerance.",
+            s.total_rows
+        );
+    } else {
+        println!("\n=== Drifted Ledger Rows ({}) ===", drifted.len());
+        println!(
+            "{:>5} {:<7} {:<16} {:>6} {:>6} {:>8} {:<15} {:<15} Flags",
+            "ID", "Symbol", "Bucket UTC", "Live", "Replay", "ΔPrice%", "LiveTier", "ReplayTier"
+        );
+        println!("{}", "-".repeat(110));
+        for r in drifted {
+            let r_score = r
+                .replay_score
+                .map(|v| format!("{v:>5.1}"))
+                .unwrap_or_else(|| "   - ".to_string());
+            let d_price = r
+                .entry_price_delta_pct
+                .map(|v| format!("{v:>+7.3}%"))
+                .unwrap_or_else(|| "     -  ".to_string());
+            let r_tier = r.replay_tier.as_deref().unwrap_or("-");
+            println!(
+                "{:>5} {:<7} {:<16} {:>6.1} {:>6} {:>8} {:<15} {:<15} {}",
+                r.id,
+                r.symbol,
+                r.bucket_hour.format("%Y-%m-%d %H:%M"),
+                r.live_score,
+                r_score,
+                d_price,
+                r.live_tier,
+                r_tier,
+                r.drift_flags.join(",")
+            );
+        }
+    }
+
+    if let Some(path) = &args.json_out {
+        let json = serde_json::to_string_pretty(&report)?;
+        fs::write(path, json).with_context(|| format!("failed to write {}", path.display()))?;
+        println!("\nWrote JSON audit report to {}", path.display());
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,11 +610,35 @@ mod tests {
         assert_eq!(custom.horizon_bars, 8);
         assert_eq!(custom.cooldown_bars, 3);
         assert_eq!(custom.json_out, Some(PathBuf::from("/tmp/out.json")));
+        assert!(!custom.audit_ledger);
+
+        let audit = parse_args(
+            [
+                "--audit-ledger",
+                "--audit-score-tol",
+                "0.5",
+                "--audit-price-tol-pct",
+                "0.25",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert!(audit.audit_ledger);
+        assert!((audit.audit_score_tol - 0.5).abs() < 1e-9);
+        assert!((audit.audit_price_tol_pct - 0.25).abs() < 1e-9);
     }
 
     #[test]
     fn parse_args_rejects_invalid_values() {
         assert!(parse_args(["--days", "0"].into_iter().map(String::from)).is_err());
+        assert!(parse_args(["--audit-score-tol", "-0.1"].into_iter().map(String::from)).is_err());
+        assert!(parse_args(
+            ["--audit-price-tol-pct", "NaN"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
         assert!(parse_args(["--unknown"].into_iter().map(String::from)).is_err());
     }
 }

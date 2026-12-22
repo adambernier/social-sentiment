@@ -10,7 +10,15 @@ import {
   ChevronRight,
   RefreshCw,
 } from "lucide-react";
-import type { SignalLedgerEntry } from "../types";
+import {
+  Area,
+  AreaChart,
+  ReferenceLine,
+  ResponsiveContainer,
+  Tooltip,
+  YAxis,
+} from "recharts";
+import type { PaperPortfolioView, SignalLedgerEntry } from "../types";
 import {
   useSignalLedger,
   type LedgerStatusFilter,
@@ -63,6 +71,10 @@ export default function SignalLedgerPanel({
 
   const summary = data?.summary;
   const hc = data?.highConviction;
+  const portfolio: PaperPortfolioView | undefined =
+    tierFilter === "high_conviction"
+      ? data?.highConvictionPortfolio
+      : data?.paperPortfolio;
   const signals = data?.signals ?? [];
   const hasActiveFilters =
     scopeSelectedOnly || tierFilter !== "all" || statusFilter !== "all";
@@ -296,6 +308,181 @@ export default function SignalLedgerPanel({
           </div>
         </div>
       </div>
+
+      {/* Paper-Portfolio Simulation Summary */}
+      {portfolio && (
+        <div className="rounded-xl border border-white/5 bg-slate-950/50 p-4 flex flex-col xl:flex-row xl:items-center gap-4">
+          <div className="flex-1 space-y-2.5">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
+                Paper Portfolio
+              </span>
+              <span className="text-[10px] text-slate-500 tabular-nums">
+                ${(portfolio.initialEquity / 1000).toFixed(0)}k · Max{" "}
+                {portfolio.maxConcurrentPositions} Concurrent ·{" "}
+                {portfolio.roundTripCostBps.toFixed(0)}bps Cost
+                {tierFilter === "high_conviction" ? " · ★ HC Only" : ""}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 tabular-nums">
+              <div>
+                <div className="text-[9px] font-semibold text-slate-500 uppercase tracking-wider">
+                  Final Equity
+                </div>
+                <div className="mt-0.5 flex items-baseline gap-1.5">
+                  <span className="text-sm font-black text-white">
+                    $
+                    {portfolio.finalEquity.toLocaleString(undefined, {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}
+                  </span>
+                  <span
+                    className={cn(
+                      "text-[11px] font-bold",
+                      portfolio.totalReturnPct >= 0
+                        ? "text-emerald-400"
+                        : "text-rose-400",
+                    )}
+                  >
+                    {fmtSignedPct(portfolio.totalReturnPct)}
+                  </span>
+                </div>
+              </div>
+              <div>
+                <div className="text-[9px] font-semibold text-slate-500 uppercase tracking-wider">
+                  Max Drawdown
+                </div>
+                <div
+                  className={cn(
+                    "mt-0.5 text-sm font-black",
+                    portfolio.maxDrawdownPct > 0
+                      ? "text-rose-400"
+                      : "text-slate-300",
+                  )}
+                >
+                  {portfolio.maxDrawdownPct > 0
+                    ? `-${portfolio.maxDrawdownPct.toFixed(2)}%`
+                    : "0.00%"}
+                </div>
+              </div>
+              <div>
+                <div className="text-[9px] font-semibold text-slate-500 uppercase tracking-wider">
+                  Taken / Skipped
+                </div>
+                <div className="mt-0.5 text-sm font-bold text-slate-200">
+                  {portfolio.tradesTaken}{" "}
+                  <span className="text-slate-500 font-normal">
+                    / {portfolio.tradesSkippedCapacity} cap
+                  </span>
+                  <span className="ml-1.5 text-[10px] text-slate-400 font-normal">
+                    (peak {portfolio.peakConcurrent}/
+                    {portfolio.maxConcurrentPositions})
+                  </span>
+                </div>
+              </div>
+              <div>
+                <div className="text-[9px] font-semibold text-slate-500 uppercase tracking-wider">
+                  Net PF / Avg Trade
+                </div>
+                <div className="mt-0.5 text-sm font-bold text-slate-200">
+                  {portfolio.netProfitFactor != null
+                    ? portfolio.netProfitFactor.toFixed(2)
+                    : "—"}
+                  <span className="ml-1.5 text-[11px] text-slate-400 font-semibold">
+                    {fmtSignedPct(portfolio.avgNetTradeReturnPct)}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="xl:w-72 shrink-0">
+            {portfolio.equityCurve.length >= 2 ? (
+              <div className="h-[72px] w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart
+                    data={portfolio.equityCurve}
+                    margin={{ top: 4, right: 4, bottom: 2, left: 4 }}
+                  >
+                    <defs>
+                      <linearGradient
+                        id="paperEquityGrad"
+                        x1="0"
+                        y1="0"
+                        x2="0"
+                        y2="1"
+                      >
+                        <stop
+                          offset="5%"
+                          stopColor={
+                            portfolio.totalReturnPct >= 0
+                              ? "#10b981"
+                              : "#f43f5e"
+                          }
+                          stopOpacity={0.35}
+                        />
+                        <stop
+                          offset="95%"
+                          stopColor={
+                            portfolio.totalReturnPct >= 0
+                              ? "#10b981"
+                              : "#f43f5e"
+                          }
+                          stopOpacity={0.0}
+                        />
+                      </linearGradient>
+                    </defs>
+                    <YAxis domain={["auto", "auto"]} hide />
+                    <ReferenceLine
+                      y={portfolio.initialEquity}
+                      stroke="#475569"
+                      strokeDasharray="3 3"
+                    />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: "#0f172a",
+                        border: "1px solid rgba(255,255,255,0.1)",
+                        borderRadius: "0.5rem",
+                        fontSize: "11px",
+                        color: "#e2e8f0",
+                      }}
+                      labelFormatter={(label) => {
+                        try {
+                          return format(new Date(String(label)), "MMM d, h:mm a");
+                        } catch {
+                          return String(label);
+                        }
+                      }}
+                      formatter={(val) => {
+                        const n = Number(val);
+                        return [
+                          Number.isFinite(n) ? `$${n.toFixed(2)}` : "—",
+                          "Equity",
+                        ];
+                      }}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="equity"
+                      stroke={
+                        portfolio.totalReturnPct >= 0 ? "#10b981" : "#f43f5e"
+                      }
+                      strokeWidth={1.75}
+                      fill="url(#paperEquityGrad)"
+                      isAnimationActive={false}
+                    />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+            ) : (
+              <div className="h-[72px] rounded-lg border border-dashed border-white/10 flex items-center justify-center text-[11px] text-slate-500 px-3 text-center">
+                Equity curve appears after settled trades resolve
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Error Banner */}
       {error && (

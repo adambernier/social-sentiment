@@ -13,6 +13,7 @@ pub mod bounds;
 pub mod conformal;
 pub mod market;
 pub mod ops;
+pub mod portfolio;
 pub mod postprocess;
 pub mod rollup;
 pub mod scoring;

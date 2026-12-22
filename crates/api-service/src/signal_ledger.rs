@@ -1,7 +1,11 @@
 //! Forward-only live signal ledger, automatic triple-barrier settlement,
 //! opt-in Discord DM / webhook alert delivery, and `GET /api/stats/signal-ledger`.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, LazyLock, Mutex as StdMutex,
+};
 use std::time::Duration as StdDuration;
 
 use axum::{
@@ -14,6 +18,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use social_sentiment_math::{
     conformal::wilson_hit_probability,
+    portfolio::{
+        simulate_paper_portfolio, PaperPortfolioConfig, PaperPortfolioSummary, PaperTrade,
+    },
     scoring::{
         evaluate_triple_barrier, SignalQuality, TRIPLE_BARRIER_DOWN_MULT,
         TRIPLE_BARRIER_HORIZON_OPEN_BARS, TRIPLE_BARRIER_MIN_MOVE, TRIPLE_BARRIER_UP_MULT,
@@ -33,6 +40,141 @@ const DEFAULT_POLL_SECONDS: u64 = 300;
 const DEFAULT_ALERT_MAX_AGE_HOURS: i64 = 2;
 const DEFAULT_EXPIRE_DAYS: i64 = 10;
 const LEDGER_HOUR_CLOSE_GRACE_MINUTES: u32 = 2;
+
+static LEDGER_EMITTED: LazyLock<StdMutex<BTreeMap<String, u64>>> = LazyLock::new(|| {
+    let mut map = BTreeMap::new();
+    for tier in ["abstain", "high_conviction", "standard_buy"] {
+        map.insert(tier.to_string(), 0);
+    }
+    StdMutex::new(map)
+});
+
+static LEDGER_SETTLED: LazyLock<StdMutex<BTreeMap<String, u64>>> = LazyLock::new(|| {
+    let mut map = BTreeMap::new();
+    for status in ["bad", "expired", "good"] {
+        map.insert(status.to_string(), 0);
+    }
+    StdMutex::new(map)
+});
+
+static ALERT_DELIVERIES: LazyLock<StdMutex<BTreeMap<(String, String), u64>>> =
+    LazyLock::new(|| {
+        let mut map = BTreeMap::new();
+        for status in ["error", "ok"] {
+            for kind in ["emission", "settlement"] {
+                map.insert((status.to_string(), kind.to_string()), 0);
+            }
+        }
+        StdMutex::new(map)
+    });
+
+static LEDGER_CYCLE_ERRORS: AtomicU64 = AtomicU64::new(0);
+static LEDGER_LAST_CYCLE_SUCCESS_TS: AtomicU64 = AtomicU64::new(0);
+static LEDGER_PENDING_SIGNALS: AtomicU64 = AtomicU64::new(0);
+static LEDGER_OLDEST_PENDING_AGE_SECS: AtomicU64 = AtomicU64::new(0);
+
+fn record_emitted(tier: &str) {
+    *LEDGER_EMITTED
+        .lock()
+        .expect("ledger emitted metrics lock")
+        .entry(tier.to_string())
+        .or_default() += 1;
+}
+
+fn record_settled(status: &str) {
+    *LEDGER_SETTLED
+        .lock()
+        .expect("ledger settled metrics lock")
+        .entry(status.to_string())
+        .or_default() += 1;
+}
+
+fn record_alert_delivery(status: &str, kind: &str) {
+    *ALERT_DELIVERIES
+        .lock()
+        .expect("alert delivery metrics lock")
+        .entry((status.to_string(), kind.to_string()))
+        .or_default() += 1;
+}
+
+fn record_cycle_error() {
+    LEDGER_CYCLE_ERRORS.fetch_add(1, Ordering::Relaxed);
+}
+
+fn record_cycle_success(ts: DateTime<Utc>) {
+    if let Ok(secs) = u64::try_from(ts.timestamp().max(0)) {
+        LEDGER_LAST_CYCLE_SUCCESS_TS.store(secs, Ordering::Relaxed);
+    }
+}
+
+fn set_pending_gauges(pending_count: u64, oldest_age_secs: u64) {
+    LEDGER_PENDING_SIGNALS.store(pending_count, Ordering::Relaxed);
+    LEDGER_OLDEST_PENDING_AGE_SECS.store(oldest_age_secs, Ordering::Relaxed);
+}
+
+/// Render signal-ledger Prometheus metrics in text exposition format `0.0.4`.
+pub(crate) fn prometheus_metrics_body() -> String {
+    let mut body = String::from(
+        "# HELP signal_ledger_emitted_total Total closed-hour signals emitted to signal_ledger.\n\
+         # TYPE signal_ledger_emitted_total counter\n",
+    );
+    {
+        let emitted = LEDGER_EMITTED.lock().expect("ledger emitted metrics lock");
+        for (tier, count) in emitted.iter() {
+            body.push_str(&format!(
+                "signal_ledger_emitted_total{{tier=\"{tier}\"}} {count}\n"
+            ));
+        }
+    }
+
+    body.push_str(
+        "# HELP signal_ledger_settled_total Total signal_ledger rows settled by terminal outcome.\n\
+         # TYPE signal_ledger_settled_total counter\n",
+    );
+    {
+        let settled = LEDGER_SETTLED.lock().expect("ledger settled metrics lock");
+        for (status, count) in settled.iter() {
+            body.push_str(&format!(
+                "signal_ledger_settled_total{{status=\"{status}\"}} {count}\n"
+            ));
+        }
+    }
+
+    body.push_str(
+        "# HELP signal_alert_deliveries_total Total outbound signal alert delivery attempts.\n\
+         # TYPE signal_alert_deliveries_total counter\n",
+    );
+    {
+        let deliveries = ALERT_DELIVERIES
+            .lock()
+            .expect("alert delivery metrics lock");
+        for ((status, kind), count) in deliveries.iter() {
+            body.push_str(&format!(
+                "signal_alert_deliveries_total{{status=\"{status}\",kind=\"{kind}\"}} {count}\n"
+            ));
+        }
+    }
+
+    body.push_str(&format!(
+        "# HELP signal_ledger_cycle_errors_total Total failed signal ledger background cycles.\n\
+         # TYPE signal_ledger_cycle_errors_total counter\n\
+         signal_ledger_cycle_errors_total {}\n\
+         # HELP signal_ledger_last_cycle_success_timestamp_seconds Unix timestamp of the latest successful signal ledger cycle.\n\
+         # TYPE signal_ledger_last_cycle_success_timestamp_seconds gauge\n\
+         signal_ledger_last_cycle_success_timestamp_seconds {}\n\
+         # HELP signal_ledger_pending_signals Number of currently pending rows in signal_ledger.\n\
+         # TYPE signal_ledger_pending_signals gauge\n\
+         signal_ledger_pending_signals {}\n\
+         # HELP signal_ledger_oldest_pending_age_seconds Age in seconds of the oldest pending row in signal_ledger.\n\
+         # TYPE signal_ledger_oldest_pending_age_seconds gauge\n\
+         signal_ledger_oldest_pending_age_seconds {}\n",
+        LEDGER_CYCLE_ERRORS.load(Ordering::Relaxed),
+        LEDGER_LAST_CYCLE_SUCCESS_TS.load(Ordering::Relaxed),
+        LEDGER_PENDING_SIGNALS.load(Ordering::Relaxed),
+        LEDGER_OLDEST_PENDING_AGE_SECS.load(Ordering::Relaxed),
+    ));
+    body
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct LedgerScanState {
@@ -113,6 +255,7 @@ pub struct SignalLedgerConfig {
     pub ledger_enabled: bool,
     pub poll_interval: StdDuration,
     pub alerts_enabled: bool,
+    pub settlement_alerts_enabled: bool,
     pub alert_format: AlertFormat,
     pub alert_min_tier: AlertMinTier,
     pub webhook_url: Option<String>,
@@ -162,6 +305,7 @@ impl SignalLedgerConfig {
             .unwrap_or(DEFAULT_POLL_SECONDS)
             .max(30);
         let alerts_enabled = parse_bool_env("SIGNAL_ALERTS_ENABLED", false);
+        let settlement_alerts_enabled = parse_bool_env("SIGNAL_SETTLEMENT_ALERTS_ENABLED", false);
         let alert_format = std::env::var("SIGNAL_ALERT_FORMAT")
             .ok()
             .map(|v| AlertFormat::from_env_str(&v))
@@ -191,6 +335,7 @@ impl SignalLedgerConfig {
             ledger_enabled,
             poll_interval: StdDuration::from_secs(poll_seconds),
             alerts_enabled,
+            settlement_alerts_enabled,
             alert_format,
             alert_min_tier,
             webhook_url,
@@ -203,6 +348,16 @@ impl SignalLedgerConfig {
     }
 }
 
+/// Normalize conformal tier strings from `social-sentiment-math` (`"standard"`)
+/// into the `signal_ledger_tier_ck` vocabulary (`"high_conviction" | "standard_buy" | "abstain"`).
+pub fn normalize_ledger_tier(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some("high_conviction") => "high_conviction",
+        Some("abstain") => "abstain",
+        _ => "standard_buy",
+    }
+}
+
 /// Pure eligibility gate for outbound alerts: enforces minimum conformal tier and
 /// staleness cap (`bucket_hour` is hour start; closed at `bucket_hour + 1h`).
 pub fn should_deliver_alert(
@@ -212,9 +367,12 @@ pub fn should_deliver_alert(
     now: DateTime<Utc>,
     max_age_hours: i64,
 ) -> bool {
+    let normalized = normalize_ledger_tier(Some(tier));
     let tier_ok = match min_tier {
-        AlertMinTier::HighConviction => tier == "high_conviction",
-        AlertMinTier::StandardBuy => tier == "high_conviction" || tier == "standard_buy",
+        AlertMinTier::HighConviction => normalized == "high_conviction",
+        AlertMinTier::StandardBuy => {
+            normalized == "high_conviction" || normalized == "standard_buy"
+        }
     };
     if !tier_ok {
         return false;
@@ -322,6 +480,107 @@ fn build_plain_summary(sig: &AlertSignalPayload, public_base_url: Option<&str>) 
     format!(
         "{} {} · {:.0}% | Entry ${:.2} | Barrier {} | {}{}",
         sig.symbol, tier_label, sig.score, sig.entry_price, barrier, sig.strategy, link
+    )
+}
+
+#[derive(Debug, Clone)]
+pub struct SettlementAlertPayload {
+    pub id: i64,
+    pub symbol: String,
+    pub bucket_hour: DateTime<Utc>,
+    pub resolved_at: DateTime<Utc>,
+    pub status: String,
+    pub conformal_tier: String,
+    pub score: f64,
+    pub entry_price: f64,
+    pub exit_price: Option<f64>,
+    pub realized_return_pct: Option<f64>,
+    pub excess_return_vs_future_pct: Option<f64>,
+    pub bars_observed: i32,
+    pub horizon_bars: i32,
+}
+
+/// Build a rich Discord embed JSON object for a settled triple-barrier outcome.
+pub fn build_settlement_discord_embed(
+    sig: &SettlementAlertPayload,
+    public_base_url: Option<&str>,
+) -> Value {
+    let status_upper = sig.status.to_ascii_uppercase();
+    let color = match sig.status.as_str() {
+        "good" => 0x10B981_u32,
+        "bad" => 0xF43F5E_u32,
+        _ => 0x64748B_u32,
+    };
+    let ret_str = sig
+        .realized_return_pct
+        .filter(|v| v.is_finite())
+        .map(|r| format!("{r:+.2}%"))
+        .unwrap_or_else(|| "N/A".to_string());
+    let ex_str = sig
+        .excess_return_vs_future_pct
+        .filter(|v| v.is_finite())
+        .map(|r| format!("{r:+.2}%"))
+        .unwrap_or_else(|| "N/A".to_string());
+    let exit_str = sig
+        .exit_price
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|p| format!("${p:.2}"))
+        .unwrap_or_else(|| "—".to_string());
+    let tier_label = if sig.conformal_tier == "high_conviction" {
+        "HIGH CONVICTION"
+    } else if sig.conformal_tier == "standard_buy" {
+        "STANDARD BUY"
+    } else {
+        "ABSTAIN"
+    };
+
+    let mut embed = json!({
+        "title": format!("{} SETTLED {} · {}", sig.symbol, status_upper, ret_str),
+        "color": color,
+        "fields": [
+            { "name": "Entry → Exit", "value": format!("${:.2} → {}", sig.entry_price, exit_str), "inline": true },
+            { "name": "Realized / vs NQ=F", "value": format!("{ret_str} / {ex_str}"), "inline": true },
+            { "name": "Tier & Score", "value": format!("{tier_label} · {:.0}%", sig.score), "inline": true },
+            { "name": "Bars Observed", "value": format!("{}/{}h", sig.bars_observed, sig.horizon_bars), "inline": true },
+        ],
+        "footer": {
+            "text": format!("Entry bar {} UTC · ledger #{}", sig.bucket_hour.format("%Y-%m-%d %H:%M"), sig.id)
+        },
+        "timestamp": sig.resolved_at.to_rfc3339(),
+    });
+    if let Some(base) = public_base_url {
+        embed["url"] = json!(format!("{base}/?symbol={}", sig.symbol));
+    }
+    embed
+}
+
+fn build_settlement_plain_summary(
+    sig: &SettlementAlertPayload,
+    public_base_url: Option<&str>,
+) -> String {
+    let status_upper = sig.status.to_ascii_uppercase();
+    let ret_str = sig
+        .realized_return_pct
+        .filter(|v| v.is_finite())
+        .map(|r| format!("{r:+.2}%"))
+        .unwrap_or_else(|| "n/a".to_string());
+    let exit_str = sig
+        .exit_price
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|p| format!("${p:.2}"))
+        .unwrap_or_else(|| "—".to_string());
+    let link = public_base_url
+        .map(|b| format!(" {b}/?symbol={}", sig.symbol))
+        .unwrap_or_default();
+    format!(
+        "{} SETTLED {} ({ret_str}) | ${:.2} → {} | {}/{}h{}",
+        sig.symbol,
+        status_upper,
+        sig.entry_price,
+        exit_str,
+        sig.bars_observed,
+        sig.horizon_bars,
+        link
     )
 }
 
@@ -499,6 +758,135 @@ impl AlertSender {
             }
         }
     }
+
+    pub async fn send_settlement(
+        &self,
+        sig: &SettlementAlertPayload,
+    ) -> anyhow::Result<&'static str> {
+        let base = self.config.public_base_url.as_deref();
+        match self.config.alert_format {
+            AlertFormat::DiscordDm => {
+                let token = self
+                    .config
+                    .discord_bot_token
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("DISCORD_BOT_TOKEN not set"))?;
+                let user_id = self
+                    .config
+                    .discord_dm_user_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("DISCORD_DM_USER_ID not set"))?;
+                let channel_id = self.resolve_discord_dm_channel(token, user_id).await?;
+                let embed = build_settlement_discord_embed(sig, base);
+                let resp = self
+                    .client
+                    .post(format!(
+                        "https://discord.com/api/v10/channels/{channel_id}/messages"
+                    ))
+                    .header("Authorization", format!("Bot {token}"))
+                    .json(&json!({ "embeds": [embed] }))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if status == reqwest::StatusCode::FORBIDDEN
+                    || status == reqwest::StatusCode::NOT_FOUND
+                {
+                    *self.discord_dm_channel_id.lock().await = None;
+                }
+                if !status.is_success() {
+                    anyhow::bail!("Discord DM settlement send failed with HTTP {status}");
+                }
+                Ok("discord_dm")
+            }
+            AlertFormat::DiscordWebhook => {
+                let url = self
+                    .config
+                    .webhook_url
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("SIGNAL_ALERT_WEBHOOK_URL not set"))?;
+                let embed = build_settlement_discord_embed(sig, base);
+                let resp = self
+                    .client
+                    .post(url)
+                    .json(&json!({ "embeds": [embed] }))
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    anyhow::bail!("Discord settlement webhook returned HTTP {}", resp.status());
+                }
+                Ok("discord")
+            }
+            AlertFormat::Slack => {
+                let url = self
+                    .config
+                    .webhook_url
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("SIGNAL_ALERT_WEBHOOK_URL not set"))?;
+                let text = build_settlement_plain_summary(sig, base);
+                let resp = self
+                    .client
+                    .post(url)
+                    .json(&json!({ "text": text }))
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    anyhow::bail!("Slack settlement webhook returned HTTP {}", resp.status());
+                }
+                Ok("slack")
+            }
+            AlertFormat::Ntfy => {
+                let url = self
+                    .config
+                    .webhook_url
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("SIGNAL_ALERT_WEBHOOK_URL not set"))?;
+                let text = build_settlement_plain_summary(sig, base);
+                let resp = self
+                    .client
+                    .post(url)
+                    .header(
+                        "Title",
+                        format!("{} Settled {}", sig.symbol, sig.status.to_ascii_uppercase()),
+                    )
+                    .body(text)
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    anyhow::bail!("ntfy settlement webhook returned HTTP {}", resp.status());
+                }
+                Ok("ntfy")
+            }
+            AlertFormat::Json => {
+                let url = self
+                    .config
+                    .webhook_url
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("SIGNAL_ALERT_WEBHOOK_URL not set"))?;
+                let payload = json!({
+                    "kind": "settlement",
+                    "id": sig.id,
+                    "symbol": sig.symbol,
+                    "bucketHour": sig.bucket_hour.to_rfc3339(),
+                    "resolvedAt": sig.resolved_at.to_rfc3339(),
+                    "status": sig.status,
+                    "conformalTier": sig.conformal_tier,
+                    "score": sig.score,
+                    "entryPrice": sig.entry_price,
+                    "exitPrice": sig.exit_price,
+                    "realizedReturnPct": sig.realized_return_pct,
+                    "excessReturnVsFuturePct": sig.excess_return_vs_future_pct,
+                    "barsObserved": sig.bars_observed,
+                    "horizonBars": sig.horizon_bars,
+                    "url": base.map(|b| format!("{b}/?symbol={}", sig.symbol)),
+                });
+                let resp = self.client.post(url).json(&payload).send().await?;
+                if !resp.status().is_success() {
+                    anyhow::bail!("JSON settlement webhook returned HTTP {}", resp.status());
+                }
+                Ok("json")
+            }
+        }
+    }
 }
 
 /// Spawn the background emission + alert + settlement loop inside `api-service`.
@@ -508,6 +896,7 @@ pub(crate) fn spawn_signal_ledger_loop(state: AppState) {
     info!(
         poll_seconds = config.poll_interval.as_secs(),
         alerts_enabled = config.alerts_enabled,
+        settlement_alerts_enabled = config.settlement_alerts_enabled,
         alert_format = config.alert_format.as_str(),
         alert_min_tier = config.alert_min_tier.as_str(),
         "Starting forward signal ledger background loop"
@@ -519,8 +908,12 @@ pub(crate) fn spawn_signal_ledger_loop(state: AppState) {
         let mut scan_state = LedgerScanState::default();
         loop {
             ticker.tick().await;
-            if let Err(err) = run_ledger_cycle(&state, &sender, &mut scan_state).await {
-                error!(%err, "signal ledger cycle failed");
+            match run_ledger_cycle(&state, &sender, &mut scan_state).await {
+                Ok(()) => record_cycle_success(Utc::now()),
+                Err(err) => {
+                    record_cycle_error();
+                    error!(%err, "signal ledger cycle failed");
+                }
             }
         }
     });
@@ -544,7 +937,7 @@ async fn run_ledger_cycle(
 
         for cand in &candidates {
             let cal = snap.summarize_at(cand.bucket_hour, Some(cand.score), cand.trailing_lead_r);
-            let tier = cal.current_tier.as_deref().unwrap_or("standard_buy");
+            let tier = normalize_ledger_tier(cal.current_tier.as_deref());
             let barrier_pct = evaluate_triple_barrier(
                 true,
                 Some(cand.entry_price),
@@ -568,8 +961,7 @@ async fn run_ledger_cycle(
             .await?
             {
                 emitted_count += 1;
-                metrics::counter!("signal_ledger_emitted_total", "tier" => tier.to_string())
-                    .increment(1);
+                record_emitted(tier);
             }
         }
 
@@ -581,8 +973,7 @@ async fn run_ledger_cycle(
         deliver_pending_alerts(&state.pool, &state.ledger_config, sender).await?;
     }
 
-    let settled_count =
-        settle_pending_signals(&state.pool, state.ledger_config.expire_after_days).await?;
+    let settled_count = settle_pending_signals(&state.pool, &state.ledger_config, sender).await?;
     if emitted_count > 0 || settled_count > 0 {
         info!(
             emitted = emitted_count,
@@ -736,12 +1127,11 @@ async fn deliver_pending_alerts(
                 .bind(channel)
                 .execute(pool)
                 .await?;
-                metrics::counter!("signal_alert_deliveries_total", "status" => "ok").increment(1);
+                record_alert_delivery("ok", "emission");
                 info!(id = payload.id, symbol = %payload.symbol, channel, "delivered signal alert");
             }
             Err(err) => {
-                metrics::counter!("signal_alert_deliveries_total", "status" => "error")
-                    .increment(1);
+                record_alert_delivery("error", "emission");
                 warn!(id = payload.id, symbol = %payload.symbol, %err, "failed to deliver signal alert");
             }
         }
@@ -751,14 +1141,17 @@ async fn deliver_pending_alerts(
 
 async fn settle_pending_signals(
     pool: &PgPool,
-    expire_after_days: i64,
+    config: &SignalLedgerConfig,
+    sender: &AlertSender,
 ) -> Result<usize, sqlx::Error> {
+    let expire_after_days = config.expire_after_days;
     let now = Utc::now();
     let pending = sqlx::query(
         r#"
         SELECT
             id, symbol, bucket_hour, entry_price, hourly_volatility,
-            horizon_bars, bars_observed, future_symbol, future_entry_price
+            horizon_bars, bars_observed, future_symbol, future_entry_price,
+            conformal_tier, alert_sent_at, score
         FROM signal_ledger
         WHERE status = 'pending'
         ORDER BY bucket_hour ASC
@@ -768,6 +1161,8 @@ async fn settle_pending_signals(
     .await?;
 
     let mut settled = 0_usize;
+    let mut remaining_pending = 0_u64;
+    let mut oldest_pending_bucket: Option<DateTime<Utc>> = None;
     for row in pending {
         let id: i64 = row.get("id");
         let symbol: String = row.get("symbol");
@@ -778,6 +1173,9 @@ async fn settle_pending_signals(
         let prev_bars_observed: i32 = row.get("bars_observed");
         let future_symbol: Option<String> = row.get("future_symbol");
         let future_entry_price: Option<f64> = row.get("future_entry_price");
+        let conformal_tier: String = row.get("conformal_tier");
+        let alert_sent_at: Option<DateTime<Utc>> = row.get("alert_sent_at");
+        let score: f64 = row.get("score");
 
         let bar_rows = sqlx::query(
             r#"
@@ -888,9 +1286,39 @@ async fn settle_pending_signals(
                 .bind(excess_vs_future)
                 .execute(pool)
                 .await?;
-                metrics::counter!("signal_ledger_settled_total", "status" => status.to_string())
-                    .increment(1);
+                record_settled(status);
                 settled += 1;
+
+                if config.alerts_enabled
+                    && config.settlement_alerts_enabled
+                    && alert_sent_at.is_some()
+                {
+                    let payload = SettlementAlertPayload {
+                        id,
+                        symbol: symbol.clone(),
+                        bucket_hour,
+                        resolved_at,
+                        status: status.to_string(),
+                        conformal_tier,
+                        score,
+                        entry_price,
+                        exit_price,
+                        realized_return_pct: eval.realized_return_pct,
+                        excess_return_vs_future_pct: excess_vs_future,
+                        bars_observed: eval.bars_observed as i32,
+                        horizon_bars,
+                    };
+                    match sender.send_settlement(&payload).await {
+                        Ok(channel) => {
+                            record_alert_delivery("ok", "settlement");
+                            info!(id, %symbol, status, channel, "delivered settlement alert");
+                        }
+                        Err(err) => {
+                            record_alert_delivery("error", "settlement");
+                            warn!(id, %symbol, status, %err, "failed to deliver settlement alert");
+                        }
+                    }
+                }
             }
             SignalQuality::Pending => {
                 if now - bucket_hour > Duration::days(expire_after_days) {
@@ -908,21 +1336,62 @@ async fn settle_pending_signals(
                     .bind(eval.bars_observed as i32)
                     .execute(pool)
                     .await?;
-                    metrics::counter!("signal_ledger_settled_total", "status" => "expired")
-                        .increment(1);
+                    record_settled("expired");
                     settled += 1;
-                } else if (eval.bars_observed as i32) > prev_bars_observed {
-                    sqlx::query(
-                        "UPDATE signal_ledger SET bars_observed = $2 WHERE id = $1 AND status = 'pending'",
-                    )
-                    .bind(id)
-                    .bind(eval.bars_observed as i32)
-                    .execute(pool)
-                    .await?;
+
+                    if config.alerts_enabled
+                        && config.settlement_alerts_enabled
+                        && alert_sent_at.is_some()
+                    {
+                        let payload = SettlementAlertPayload {
+                            id,
+                            symbol: symbol.clone(),
+                            bucket_hour,
+                            resolved_at: now,
+                            status: "expired".to_string(),
+                            conformal_tier,
+                            score,
+                            entry_price,
+                            exit_price: None,
+                            realized_return_pct: None,
+                            excess_return_vs_future_pct: None,
+                            bars_observed: eval.bars_observed as i32,
+                            horizon_bars,
+                        };
+                        match sender.send_settlement(&payload).await {
+                            Ok(channel) => {
+                                record_alert_delivery("ok", "settlement");
+                                info!(id, %symbol, status = "expired", channel, "delivered settlement alert");
+                            }
+                            Err(err) => {
+                                record_alert_delivery("error", "settlement");
+                                warn!(id, %symbol, status = "expired", %err, "failed to deliver settlement alert");
+                            }
+                        }
+                    }
+                } else {
+                    remaining_pending += 1;
+                    oldest_pending_bucket = match oldest_pending_bucket {
+                        Some(existing) if existing <= bucket_hour => Some(existing),
+                        _ => Some(bucket_hour),
+                    };
+                    if (eval.bars_observed as i32) > prev_bars_observed {
+                        sqlx::query(
+                            "UPDATE signal_ledger SET bars_observed = $2 WHERE id = $1 AND status = 'pending'",
+                        )
+                        .bind(id)
+                        .bind(eval.bars_observed as i32)
+                        .execute(pool)
+                        .await?;
+                    }
                 }
             }
         }
     }
+    let oldest_age_secs = oldest_pending_bucket
+        .and_then(|oldest| u64::try_from((now - oldest).num_seconds().max(0)).ok())
+        .unwrap_or(0);
+    set_pending_gauges(remaining_pending, oldest_age_secs);
     Ok(settled)
 }
 
@@ -1052,6 +1521,78 @@ pub struct SignalLedgerEntry {
     pub excess_return_vs_future_pct: Option<f64>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct EquityCurvePointView {
+    pub ts: String,
+    pub equity: f64,
+    #[serde(rename = "drawdownPct")]
+    pub drawdown_pct: f64,
+    #[serde(rename = "openPositions")]
+    pub open_positions: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PaperPortfolioView {
+    #[serde(rename = "initialEquity")]
+    pub initial_equity: f64,
+    #[serde(rename = "finalEquity")]
+    pub final_equity: f64,
+    #[serde(rename = "totalReturnPct")]
+    pub total_return_pct: f64,
+    #[serde(rename = "maxDrawdownPct")]
+    pub max_drawdown_pct: f64,
+    #[serde(rename = "tradesTaken")]
+    pub trades_taken: usize,
+    #[serde(rename = "tradesSkippedCapacity")]
+    pub trades_skipped_capacity: usize,
+    #[serde(rename = "peakConcurrent")]
+    pub peak_concurrent: usize,
+    #[serde(rename = "maxConcurrentPositions")]
+    pub max_concurrent_positions: usize,
+    #[serde(rename = "roundTripCostBps")]
+    pub round_trip_cost_bps: f64,
+    #[serde(rename = "netProfitFactor")]
+    pub net_profit_factor: Option<f64>,
+    #[serde(rename = "avgNetTradeReturnPct")]
+    pub avg_net_trade_return_pct: Option<f64>,
+    #[serde(rename = "equityCurve")]
+    pub equity_curve: Vec<EquityCurvePointView>,
+}
+
+impl From<PaperPortfolioSummary> for PaperPortfolioView {
+    fn from(s: PaperPortfolioSummary) -> Self {
+        let equity_curve = s
+            .equity_curve
+            .into_iter()
+            .map(|pt| {
+                let ts = DateTime::<Utc>::from_timestamp(pt.ts, 0)
+                    .map(|dt| dt.to_rfc3339().replace("+00:00", "Z"))
+                    .unwrap_or_else(|| pt.ts.to_string());
+                EquityCurvePointView {
+                    ts,
+                    equity: pt.equity,
+                    drawdown_pct: pt.drawdown_pct,
+                    open_positions: pt.open_positions,
+                }
+            })
+            .collect();
+        Self {
+            initial_equity: s.initial_equity,
+            final_equity: s.final_equity,
+            total_return_pct: s.total_return_pct,
+            max_drawdown_pct: s.max_drawdown_pct,
+            trades_taken: s.trades_taken,
+            trades_skipped_capacity: s.trades_skipped_capacity,
+            peak_concurrent: s.peak_concurrent,
+            max_concurrent_positions: s.max_concurrent_positions,
+            round_trip_cost_bps: s.round_trip_cost_bps,
+            net_profit_factor: s.net_profit_factor,
+            avg_net_trade_return_pct: s.avg_net_trade_return_pct,
+            equity_curve,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct SignalLedgerResponse {
     pub enabled: bool,
@@ -1064,15 +1605,57 @@ pub struct SignalLedgerResponse {
     pub summary: LedgerSliceSummary,
     #[serde(rename = "highConviction")]
     pub high_conviction: LedgerSliceSummary,
+    #[serde(rename = "paperPortfolio")]
+    pub paper_portfolio: PaperPortfolioView,
+    #[serde(rename = "highConvictionPortfolio")]
+    pub high_conviction_portfolio: PaperPortfolioView,
     pub signals: Vec<SignalLedgerEntry>,
 }
 
 #[derive(Debug, Clone)]
 pub struct LedgerMetricRow {
+    pub id: i64,
+    pub bucket_hour: DateTime<Utc>,
+    pub resolved_at: Option<DateTime<Utc>>,
     pub conformal_tier: String,
     pub status: String,
     pub realized_return_pct: Option<f64>,
     pub excess_return_vs_future_pct: Option<f64>,
+}
+
+fn build_paper_trades(rows: &[&LedgerMetricRow]) -> Vec<PaperTrade> {
+    rows.iter()
+        .filter(|r| r.status == "good" || r.status == "bad")
+        .filter_map(|r| {
+            let ret = r.realized_return_pct.filter(|v| v.is_finite())?;
+            let entry_ts = r.bucket_hour.timestamp();
+            let exit_ts = r
+                .resolved_at
+                .map(|t| t.timestamp())
+                .unwrap_or(entry_ts)
+                .max(entry_ts);
+            Some(PaperTrade {
+                id: r.id,
+                entry_ts,
+                exit_ts,
+                realized_return_pct: ret,
+            })
+        })
+        .collect()
+}
+
+pub fn build_paper_portfolio_views(
+    rows: &[LedgerMetricRow],
+) -> (PaperPortfolioView, PaperPortfolioView) {
+    let config = PaperPortfolioConfig::default();
+    let all_refs: Vec<&LedgerMetricRow> = rows.iter().collect();
+    let hc_refs: Vec<&LedgerMetricRow> = rows
+        .iter()
+        .filter(|r| r.conformal_tier == "high_conviction")
+        .collect();
+    let all_summary = simulate_paper_portfolio(&build_paper_trades(&all_refs), config);
+    let hc_summary = simulate_paper_portfolio(&build_paper_trades(&hc_refs), config);
+    (all_summary.into(), hc_summary.into())
 }
 
 fn summarize_slice(rows: &[&LedgerMetricRow]) -> LedgerSliceSummary {
@@ -1190,7 +1773,7 @@ pub(crate) async fn signal_ledger_handler(
 
     let metric_rows = sqlx::query(
         r#"
-        SELECT conformal_tier, status, realized_return_pct, excess_return_vs_future_pct
+        SELECT id, bucket_hour, resolved_at, conformal_tier, status, realized_return_pct, excess_return_vs_future_pct
         FROM signal_ledger
         WHERE ($1::text IS NULL OR symbol = $1)
           AND ($2::text IS NULL OR conformal_tier = $2)
@@ -1205,6 +1788,9 @@ pub(crate) async fn signal_ledger_handler(
     let metrics_vec: Vec<LedgerMetricRow> = metric_rows
         .into_iter()
         .map(|r| LedgerMetricRow {
+            id: r.get("id"),
+            bucket_hour: r.get("bucket_hour"),
+            resolved_at: r.get("resolved_at"),
             conformal_tier: r.get("conformal_tier"),
             status: r.get("status"),
             realized_return_pct: r.get("realized_return_pct"),
@@ -1212,6 +1798,7 @@ pub(crate) async fn signal_ledger_handler(
         })
         .collect();
     let (summary, high_conviction) = summarize_ledger_rows(&metrics_vec);
+    let (paper_portfolio, high_conviction_portfolio) = build_paper_portfolio_views(&metrics_vec);
 
     let signal_rows = sqlx::query(
         r#"
@@ -1294,6 +1881,8 @@ pub(crate) async fn signal_ledger_handler(
         alert_min_tier: state.ledger_config.alert_min_tier.as_str().to_string(),
         summary,
         high_conviction,
+        paper_portfolio,
+        high_conviction_portfolio,
         signals,
     }))
 }
@@ -1361,6 +1950,21 @@ mod tests {
             now,
             2
         ));
+        assert!(should_deliver_alert(
+            "standard",
+            AlertMinTier::StandardBuy,
+            fresh_closed,
+            now,
+            2
+        ));
+        assert_eq!(normalize_ledger_tier(Some("standard")), "standard_buy");
+        assert_eq!(normalize_ledger_tier(Some("standard_buy")), "standard_buy");
+        assert_eq!(
+            normalize_ledger_tier(Some("high_conviction")),
+            "high_conviction"
+        );
+        assert_eq!(normalize_ledger_tier(Some("abstain")), "abstain");
+        assert_eq!(normalize_ledger_tier(None), "standard_buy");
         assert!(!should_deliver_alert(
             "abstain",
             AlertMinTier::StandardBuy,
@@ -1417,26 +2021,42 @@ mod tests {
 
     #[test]
     fn summarize_ledger_rows_computes_metrics_and_hc_slice() {
+        let t0 = DateTime::parse_from_rfc3339("2026-12-19T15:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t1 = t0 + Duration::hours(6);
         let rows = vec![
             LedgerMetricRow {
+                id: 1,
+                bucket_hour: t0,
+                resolved_at: Some(t1),
                 conformal_tier: "high_conviction".to_string(),
                 status: "good".to_string(),
                 realized_return_pct: Some(3.0),
                 excess_return_vs_future_pct: Some(2.0),
             },
             LedgerMetricRow {
+                id: 2,
+                bucket_hour: t0,
+                resolved_at: Some(t1),
                 conformal_tier: "high_conviction".to_string(),
                 status: "good".to_string(),
                 realized_return_pct: Some(1.0),
                 excess_return_vs_future_pct: Some(0.5),
             },
             LedgerMetricRow {
+                id: 3,
+                bucket_hour: t0,
+                resolved_at: Some(t1),
                 conformal_tier: "standard_buy".to_string(),
                 status: "bad".to_string(),
                 realized_return_pct: Some(-2.0),
                 excess_return_vs_future_pct: Some(-1.0),
             },
             LedgerMetricRow {
+                id: 4,
+                bucket_hour: t0,
+                resolved_at: None,
                 conformal_tier: "high_conviction".to_string(),
                 status: "pending".to_string(),
                 realized_return_pct: None,
@@ -1455,6 +2075,99 @@ mod tests {
         assert_eq!(hc.resolved, 2);
         assert_eq!(hc.good, 2);
         assert!((hc.hit_rate.unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn build_paper_portfolio_views_separates_all_and_hc_slices() {
+        let t0 = DateTime::parse_from_rfc3339("2026-12-19T15:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t1 = t0 + Duration::hours(6);
+        let rows = vec![
+            LedgerMetricRow {
+                id: 1,
+                bucket_hour: t0,
+                resolved_at: Some(t1),
+                conformal_tier: "high_conviction".to_string(),
+                status: "good".to_string(),
+                realized_return_pct: Some(4.1),
+                excess_return_vs_future_pct: Some(2.0),
+            },
+            LedgerMetricRow {
+                id: 2,
+                bucket_hour: t0,
+                resolved_at: Some(t1),
+                conformal_tier: "standard_buy".to_string(),
+                status: "bad".to_string(),
+                realized_return_pct: Some(-1.9),
+                excess_return_vs_future_pct: Some(-1.0),
+            },
+            LedgerMetricRow {
+                id: 3,
+                bucket_hour: t0,
+                resolved_at: None,
+                conformal_tier: "high_conviction".to_string(),
+                status: "pending".to_string(),
+                realized_return_pct: None,
+                excess_return_vs_future_pct: None,
+            },
+        ];
+        let (all_pf, hc_pf) = build_paper_portfolio_views(&rows);
+        assert_eq!(all_pf.trades_taken, 2);
+        assert_eq!(hc_pf.trades_taken, 1);
+        // HC: $2,500 * 1.04 = $2,600 => $10,100
+        assert!((hc_pf.final_equity - 10_100.0).abs() < 1e-6);
+        // All: $2,500 * +4.0% (+$100) + $2,500 * -2.0% (-$50) => $10,050
+        assert!((all_pf.final_equity - 10_050.0).abs() < 1e-6);
+        assert!(!all_pf.equity_curve.is_empty());
+        assert!(all_pf.equity_curve[0].ts.ends_with('Z'));
+    }
+
+    #[test]
+    fn build_settlement_discord_embed_formats_outcome_and_link() {
+        let t0 = DateTime::parse_from_rfc3339("2026-12-19T15:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t1 = t0 + Duration::hours(5);
+        let payload = SettlementAlertPayload {
+            id: 99,
+            symbol: "AMD".to_string(),
+            bucket_hour: t0,
+            resolved_at: t1,
+            status: "good".to_string(),
+            conformal_tier: "high_conviction".to_string(),
+            score: 72.0,
+            entry_price: 120.0,
+            exit_price: Some(123.6),
+            realized_return_pct: Some(3.0),
+            excess_return_vs_future_pct: Some(1.5),
+            bars_observed: 5,
+            horizon_bars: 6,
+        };
+        let embed = build_settlement_discord_embed(&payload, Some("https://sentiment.example.com"));
+        assert_eq!(embed["color"], 0x10B981);
+        assert_eq!(embed["url"], "https://sentiment.example.com/?symbol=AMD");
+        assert!(embed["title"]
+            .as_str()
+            .unwrap()
+            .contains("AMD SETTLED GOOD"));
+    }
+
+    #[test]
+    fn prometheus_metrics_body_exposes_all_signal_ledger_metrics() {
+        let body = prometheus_metrics_body();
+        for name in [
+            "signal_ledger_emitted_total{tier=\"high_conviction\"}",
+            "signal_ledger_settled_total{status=\"good\"}",
+            "signal_alert_deliveries_total{status=\"error\",kind=\"emission\"}",
+            "signal_alert_deliveries_total{status=\"ok\",kind=\"settlement\"}",
+            "signal_ledger_cycle_errors_total",
+            "signal_ledger_last_cycle_success_timestamp_seconds",
+            "signal_ledger_pending_signals",
+            "signal_ledger_oldest_pending_age_seconds",
+        ] {
+            assert!(body.contains(name), "missing metric series: {name}");
+        }
     }
 
     #[test]

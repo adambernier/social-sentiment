@@ -20,7 +20,13 @@ def test_prometheus_scrapes_alpaca_and_loads_producer_alerts():
     alert_names = {
         rule["alert"] for group in rules["groups"] for rule in group["rules"]
     }
-    assert alert_names == {"ProducerMetricsTargetDown", "ProducerRateLimitBurst"}
+    assert alert_names == {
+        "ProducerMetricsTargetDown",
+        "ProducerRateLimitBurst",
+        "SignalLedgerCycleErrors",
+        "SignalAlertDeliveryFailures",
+        "SignalLedgerStalePending",
+    }
 
 
 def test_system_health_dashboard_distinguishes_zero_from_missing_metrics():
@@ -40,3 +46,14 @@ def test_system_health_dashboard_distinguishes_zero_from_missing_metrics():
 
     warnings = panels["Active Producer Warnings"]
     assert "ALERTS" in warnings["targets"][0]["expr"]
+
+    ledger_activity = panels["Signal Ledger Activity"]
+    activity_exprs = [target["expr"] for target in ledger_activity["targets"]]
+    assert any("signal_ledger_emitted_total" in expr for expr in activity_exprs)
+    assert any("signal_ledger_settled_total" in expr for expr in activity_exprs)
+
+    ledger_health = panels["Signal Ledger Health & Alerts"]
+    health_exprs = [target["expr"] for target in ledger_health["targets"]]
+    assert any("signal_ledger_pending_signals" in expr for expr in health_exprs)
+    assert any("signal_alert_deliveries_total" in expr for expr in health_exprs)
+    assert any("signal_ledger_cycle_errors_total" in expr for expr in health_exprs)
