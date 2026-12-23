@@ -428,8 +428,15 @@ mod tests {
             price: Some(price),
             support: Some(price * 0.99),
             resistance: Some(price * 1.05),
+            hourly_atr: Some(price * 0.015),
+            hourly_volatility: Some(0.01),
+            support_distance_atr: Some(0.67),
+            resistance_distance_atr: Some(3.33),
+            pe_relative: Some(0.1),
             decayed_sentiment: 0.2,
             sentiment_sma: 0.05,
+            sentiment_macd_hist: Some(0.01),
+            sample_count: 10,
             effective_sample_size: 10.0,
             sentiment_z_score: Some(1.1),
             buzz_z: Some(0.5),
@@ -437,8 +444,12 @@ mod tests {
             future_ret_3h_pct: Some(0.2),
             news_sentiment: Some(0.15),
             social_sentiment: Some(0.25),
+            news_social_divergence: Some(-0.10),
             has_news: true,
             has_catalyst_topic: false,
+            catalyst_post_share: Some(0.0),
+            earnings_post_share: Some(0.0),
+            technical_post_share: Some(0.2),
             vix_price: Some(20.0),
             days_to_earnings: None,
             days_since_earnings: None,
@@ -456,6 +467,8 @@ mod tests {
             forward_resolved_at: (quality != SignalQuality::Pending)
                 .then_some(bucket_hour + Duration::hours(4)),
             forward_excess_return_pct: realized_return_pct,
+            forward_realized_range_pct: Some(2.5),
+            forward_range_vol_ratio: Some(1.02),
         }
     }
 

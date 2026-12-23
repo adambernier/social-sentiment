@@ -12,6 +12,7 @@
 
 mod db;
 mod eval;
+mod export;
 mod features;
 mod ledger_audit;
 mod stats;
@@ -36,6 +37,8 @@ struct CliArgs {
     audit_ledger: bool,
     audit_score_tol: f64,
     audit_price_tol_pct: f64,
+    export_features: Option<PathBuf>,
+    export_calibration: Option<PathBuf>,
 }
 
 impl Default for CliArgs {
@@ -52,6 +55,8 @@ impl Default for CliArgs {
             audit_ledger: false,
             audit_score_tol: ledger_audit::DEFAULT_SCORE_TOLERANCE_PTS,
             audit_price_tol_pct: ledger_audit::DEFAULT_PRICE_TOLERANCE_PCT,
+            export_features: None,
+            export_calibration: None,
         }
     }
 }
@@ -146,6 +151,18 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs> {
                 }
                 args.audit_price_tol_pct = tol;
             }
+            "--export-features" => {
+                let v = it
+                    .next()
+                    .context("--export-features requires a file path")?;
+                args.export_features = Some(PathBuf::from(v));
+            }
+            "--export-calibration" => {
+                let v = it
+                    .next()
+                    .context("--export-calibration requires a file path")?;
+                args.export_calibration = Some(PathBuf::from(v));
+            }
             other => bail!("unknown argument: {other} (pass --help for usage)"),
         }
     }
@@ -167,6 +184,8 @@ fn print_usage() {
            --audit-ledger        Audit live signal_ledger rows against offline replay\n\
            --audit-score-tol <F> Score drift tolerance in points (default: 0.01)\n\
            --audit-price-tol-pct <F> Entry price drift tolerance in % (default: 0.10)\n\
+           --export-features <PATH> Export regular-session causal features & targets to CSV\n\
+           --export-calibration <PATH> Export scored posts & forward 6h returns to CSV\n\
            --json <PATH>         Write full JSON report to PATH"
     );
 }
@@ -280,6 +299,25 @@ async fn main() -> Result<()> {
         .iter()
         .map(|h| features::build_symbol_timeline(h, args.horizon_bars))
         .collect();
+
+    if let Some(ref path) = args.export_features {
+        let rows = export::export_features_csv(
+            path,
+            &timelines,
+            eval_start,
+            eval_end,
+            args.cooldown_bars,
+        )?;
+        println!("Exported {rows} feature rows to {}", path.display());
+    }
+    if let Some(ref path) = args.export_calibration {
+        let posts = db::load_calibration_posts(&pool, &tracked, eval_start, eval_end).await?;
+        let rows = export::export_calibration_csv(path, &posts, &timelines)?;
+        println!(
+            "Exported {rows} calibration post rows to {}",
+            path.display()
+        );
+    }
 
     let report = eval::evaluate_all(
         &timelines,
@@ -627,6 +665,20 @@ mod tests {
         assert!(audit.audit_ledger);
         assert!((audit.audit_score_tol - 0.5).abs() < 1e-9);
         assert!((audit.audit_price_tol_pct - 0.25).abs() < 1e-9);
+
+        let exp = parse_args(
+            [
+                "--export-features",
+                "/tmp/f.csv",
+                "--export-calibration",
+                "/tmp/c.csv",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(exp.export_features, Some(PathBuf::from("/tmp/f.csv")));
+        assert_eq!(exp.export_calibration, Some(PathBuf::from("/tmp/c.csv")));
     }
 
     #[test]

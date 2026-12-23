@@ -451,6 +451,14 @@ docker compose --profile eval run --rm signal-eval --audit-ledger --days 30
 
 Audit tolerance flags: `--audit-score-tol 0.01`, `--audit-price-tol-pct 0.10`.
 
+To export causal feature/target CSVs and scored posts off-hours for offline ML feature attribution, volatility modeling, and NLP probability calibration (`ml-research/analyze.py` & `ml-research/feature_attribution.ipynb`):
+
+```bash
+mkdir -p ml-research/data ml-research/reports
+docker compose --profile eval run --rm -v "$PWD/ml-research/data:/data" signal-eval --days 180 --export-features /data/features.csv --export-calibration /data/calibration.csv
+python3 ml-research/analyze.py --features ml-research/data/features.csv --calibration ml-research/data/calibration.csv --report-out ml-research/reports/latest.md
+```
+
 ## Dashboard
 
 The `ui-service` is a real-time **Next.js** dashboard. With the stack running
@@ -478,6 +486,7 @@ environment variable (defaults to the in-network `http://api-service:8000`).
 
 ## Recent changes
 
+- Added the offline **ML feature attribution, volatility modeling & NLP probability calibration** workflow: zero-dependency `--export-features` / `--export-calibration` CSV exporters in `crates/signal-eval` (including MACD histogram, ATR-scaled S/R distance, topic shares, and 6h realized-range targets), plus `ml-research/analyze.py` (purged/embargoed walk-forward L2 Logistic + Ridge + optional EBM, OOS permutation importance, Temperature/Platt scaling) and `ml-research/feature_attribution.ipynb`.
 - Closed the live-validation loop on the **Forward Signal Ledger** (`0013_signal_ledger.sql`, `/api/stats/signal-ledger`, `SignalLedgerPanel.tsx`): added a pure equal-weight, capacity-capped paper-portfolio simulator in `social-sentiment-math/src/portfolio.rs` (+3 Kani proofs) with UI equity sparkline, real in-process Prometheus metrics & Grafana panels/alerts for ledger health and delivery failures, opt-in settlement outcome alerts (`SIGNAL_SETTLEMENT_ALERTS_ENABLED`), and the `signal-eval --audit-ledger` live-vs-backtest parity audit mode.
 - Added the read-only **`crates/signal-eval`** walk-forward evaluation & ablation CLI (`docker compose --profile eval run --rm signal-eval`) reusing `social-sentiment-math` directly against PostgreSQL cold+hot facts, with null baselines, rule ablations, regime/ticker slices, and head-to-head `v2` vs. `v3` walk-forward comparison.
 - Shipped **dual-model NLP & ingestion quality upgrades** (`0010_nlp_ingestion_quality.sql`): bundled INT8 quantized FinBERT (`sentiment-service/news_model_quant/`, Git LFS) for financial news with `0.7/0.3` headline weighting, declarative publisher credibility tiers, 24h URL/SimHash cross-platform near-duplicate suppression, per-author hourly spam caps, multi-ticker entity-targeted clause extraction, Stocktwits native self-label capture + `GET /api/stats/calibration`, and 28-day per-ticker `sentimentZScore`.

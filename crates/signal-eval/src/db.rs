@@ -538,6 +538,94 @@ fn accumulate_sentiment(
     if is_catalyst_topic(topic) {
         bar.catalyst_posts += posts;
     }
+    match topic {
+        "Earnings & Guidance" => bar.earnings_posts += posts,
+        "M&A & Partnerships" => bar.ma_posts += posts,
+        "Macro & Regulation" => bar.macro_posts += posts,
+        "Product & Tech" => bar.product_posts += posts,
+        "Management & Insider" => bar.management_posts += posts,
+        "Technical Analysis" => bar.technical_posts += posts,
+        _ => {}
+    }
+}
+
+/// Scored post record loaded for offline NLP probability calibration (`Platt` / `Temperature`).
+#[derive(Debug, Clone)]
+pub struct CalibrationPostRecord {
+    pub timestamp: DateTime<Utc>,
+    pub symbol: String,
+    pub platform: String,
+    pub source_tier: Option<i16>,
+    pub source_publisher: Option<String>,
+    pub sentiment: String,
+    pub p_positive: f64,
+    pub p_neutral: f64,
+    pub p_negative: f64,
+    pub native_sentiment: Option<String>,
+}
+
+/// Load scored hot-tier posts within `[eval_start, eval_end]` for offline NLP calibration.
+pub async fn load_calibration_posts(
+    pool: &PgPool,
+    symbols: &[TrackedSymbolInfo],
+    eval_start: DateTime<Utc>,
+    eval_end: DateTime<Utc>,
+) -> Result<Vec<CalibrationPostRecord>> {
+    if symbols.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sym_names: Vec<String> = symbols.iter().map(|s| s.symbol.clone()).collect();
+    let rows = sqlx::query(
+        r#"
+        SELECT
+            timestamp,
+            symbol,
+            platform,
+            source_tier,
+            source_publisher,
+            sentiment,
+            COALESCE(
+                (scores ->> 'positive')::DOUBLE PRECISION,
+                CASE WHEN sentiment = 'positive' THEN 1.0 ELSE 0.0 END
+            ) AS p_positive,
+            COALESCE(
+                (scores ->> 'neutral')::DOUBLE PRECISION,
+                CASE WHEN sentiment NOT IN ('positive', 'negative') THEN 1.0 ELSE 0.0 END
+            ) AS p_neutral,
+            COALESCE(
+                (scores ->> 'negative')::DOUBLE PRECISION,
+                CASE WHEN sentiment = 'negative' THEN 1.0 ELSE 0.0 END
+            ) AS p_negative,
+            native_sentiment
+        FROM posts
+        WHERE symbol = ANY($1)
+          AND timestamp >= $2
+          AND timestamp <= $3
+        ORDER BY timestamp ASC
+        "#,
+    )
+    .bind(&sym_names)
+    .bind(eval_start)
+    .bind(eval_end)
+    .fetch_all(pool)
+    .await
+    .context("failed to query posts for NLP calibration export")?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| CalibrationPostRecord {
+            timestamp: r.get("timestamp"),
+            symbol: r.get("symbol"),
+            platform: r.get("platform"),
+            source_tier: r.get("source_tier"),
+            source_publisher: r.get("source_publisher"),
+            sentiment: r.get("sentiment"),
+            p_positive: r.get("p_positive"),
+            p_neutral: r.get("p_neutral"),
+            p_negative: r.get("p_negative"),
+            native_sentiment: r.get("native_sentiment"),
+        })
+        .collect())
 }
 
 fn floor_hour(ts: DateTime<Utc>) -> DateTime<Utc> {

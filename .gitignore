@@ -21,6 +21,10 @@ __pycache__/
 # Local database backups
 /backups/
 
+# Offline ML research exports and generated reports
+ml-research/data/
+ml-research/reports/
+
 # Qualification gate evidence artifacts
 /artifacts/
 

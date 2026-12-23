@@ -13,9 +13,9 @@ use social_sentiment_math::scoring::{
     TRIPLE_BARRIER_DOWN_MULT, TRIPLE_BARRIER_MIN_MOVE, TRIPLE_BARRIER_UP_MULT,
 };
 use social_sentiment_math::timeseries::{
-    decayed_sentiment_series, pearson, rolling_hourly_atr, rolling_hourly_volatility,
-    simple_return, trailing_trading_support_resistance, DEFAULT_ATR_MIN_BARS,
-    DEFAULT_ATR_OPEN_BARS,
+    compute_sentiment_macd, decayed_sentiment_series, pearson, rolling_hourly_atr,
+    rolling_hourly_volatility, simple_return, trailing_trading_support_resistance,
+    DEFAULT_ATR_MIN_BARS, DEFAULT_ATR_OPEN_BARS,
 };
 use std::collections::{HashMap, VecDeque};
 
@@ -23,6 +23,8 @@ use std::collections::{HashMap, VecDeque};
 pub const SIGNAL_WARMUP_HOURS: i64 = 120;
 pub const SENTIMENT_HOURLY_DECAY: f64 = 0.85;
 pub const SIGNAL_SMA_PERIOD: usize = 12;
+pub const SIGNAL_MACD_SLOW_PERIOD: usize = 26;
+pub const SIGNAL_MACD_SIGNAL_PERIOD: usize = 9;
 pub const SIGNAL_SR_OPEN_BARS: usize = 24;
 pub const SIGNAL_SR_MIN_OPEN_BARS: usize = 4;
 pub const SIGNAL_VOL_OPEN_BARS: usize = 24;
@@ -77,6 +79,12 @@ pub struct SentimentBar {
     pub social_total_weighted: f64,
     pub social_weighted_signal: f64,
     pub catalyst_posts: i64,
+    pub earnings_posts: i64,
+    pub ma_posts: i64,
+    pub macro_posts: i64,
+    pub product_posts: i64,
+    pub management_posts: i64,
+    pub technical_posts: i64,
 }
 
 impl SentimentBar {
@@ -150,10 +158,15 @@ pub struct EvaluatedBar {
     pub support: Option<f64>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub resistance: Option<f64>,
-    #[cfg_attr(not(test), allow(dead_code))]
+    pub hourly_atr: Option<f64>,
+    pub hourly_volatility: Option<f64>,
+    pub support_distance_atr: Option<f64>,
+    pub resistance_distance_atr: Option<f64>,
+    pub pe_relative: Option<f64>,
     pub decayed_sentiment: f64,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub sentiment_sma: f64,
+    pub sentiment_macd_hist: Option<f64>,
+    pub sample_count: u64,
     pub effective_sample_size: f64,
     pub sentiment_z_score: Option<f64>,
     pub buzz_z: Option<f64>,
@@ -161,8 +174,12 @@ pub struct EvaluatedBar {
     pub future_ret_3h_pct: Option<f64>,
     pub news_sentiment: Option<f64>,
     pub social_sentiment: Option<f64>,
+    pub news_social_divergence: Option<f64>,
     pub has_news: bool,
     pub has_catalyst_topic: bool,
+    pub catalyst_post_share: Option<f64>,
+    pub earnings_post_share: Option<f64>,
+    pub technical_post_share: Option<f64>,
     pub vix_price: Option<f64>,
     pub days_to_earnings: Option<i32>,
     pub days_since_earnings: Option<i32>,
@@ -180,6 +197,10 @@ pub struct EvaluatedBar {
     pub forward_resolved_at: Option<DateTime<Utc>>,
     /// Realized excess return (`symbol_ret_pct - future_ret_pct`) at the exact barrier exit bar.
     pub forward_excess_return_pct: Option<f64>,
+    /// Realized high-to-low percentage range over the next `horizon_bars` regular-session open bars.
+    pub forward_realized_range_pct: Option<f64>,
+    /// Ratio of `forward_realized_range_pct` to trailing `hourly_volatility * sqrt(horizon_bars) * 100`.
+    pub forward_range_vol_ratio: Option<f64>,
 }
 
 /// Calendar days until the next upcoming earnings event (skipping same-day `bmo` once >= 09 ET)
@@ -385,6 +406,9 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
     let mut social_sent: Vec<Option<f64>> = Vec::with_capacity(total_hours);
     let mut has_news: Vec<bool> = Vec::with_capacity(total_hours);
     let mut has_catalyst: Vec<bool> = Vec::with_capacity(total_hours);
+    let mut catalyst_shares: Vec<Option<f64>> = Vec::with_capacity(total_hours);
+    let mut earnings_shares: Vec<Option<f64>> = Vec::with_capacity(total_hours);
+    let mut technical_shares: Vec<Option<f64>> = Vec::with_capacity(total_hours);
 
     let mut cur = history.start_hour;
     while cur <= history.end_hour {
@@ -428,6 +452,16 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             social_sent.push(s.social_sentiment());
             has_news.push(s.news_posts > 0);
             has_catalyst.push(s.catalyst_posts > 0);
+            if count > 0 {
+                let denom = count as f64;
+                catalyst_shares.push(Some((s.catalyst_posts.max(0) as f64) / denom));
+                earnings_shares.push(Some((s.earnings_posts.max(0) as f64) / denom));
+                technical_shares.push(Some((s.technical_posts.max(0) as f64) / denom));
+            } else {
+                catalyst_shares.push(None);
+                earnings_shares.push(None);
+                technical_shares.push(None);
+            }
         } else {
             sample_counts.push(0);
             raw_sentiment.push(None);
@@ -437,6 +471,9 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             social_sent.push(None);
             has_news.push(false);
             has_catalyst.push(false);
+            catalyst_shares.push(None);
+            earnings_shares.push(None);
+            technical_shares.push(None);
         }
 
         cur += chrono::Duration::hours(1);
@@ -444,6 +481,13 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
 
     let n = times.len();
     let decayed = decayed_sentiment_series(&raw_sentiment, SENTIMENT_HOURLY_DECAY);
+    let decayed_opts: Vec<Option<f64>> = decayed.iter().copied().map(Some).collect();
+    let macd_series = compute_sentiment_macd(
+        &decayed_opts,
+        SIGNAL_SMA_PERIOD,
+        SIGNAL_MACD_SLOW_PERIOD,
+        SIGNAL_MACD_SIGNAL_PERIOD,
+    );
     let trailing_sr = trailing_trading_support_resistance(
         &prices,
         &is_open,
@@ -601,14 +645,18 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             trailing_lead_r,
         });
 
-        // Ex-post forward triple-barrier evaluation (open-session bars only).
+        // Ex-post forward triple-barrier evaluation & realized range (open-session bars only).
         let mut forward_open_prices = Vec::with_capacity(horizon_bars);
+        let mut forward_open_highs = Vec::with_capacity(horizon_bars);
+        let mut forward_open_lows = Vec::with_capacity(horizon_bars);
         let mut forward_future_prices = Vec::with_capacity(horizon_bars);
         let mut forward_open_times = Vec::with_capacity(horizon_bars);
         for j in (i + 1)..n {
             if is_open[j] {
                 if let Some(rp) = prices[j] {
                     forward_open_prices.push(rp);
+                    forward_open_highs.push(highs[j].unwrap_or(rp));
+                    forward_open_lows.push(lows[j].unwrap_or(rp));
                     forward_future_prices.push(future_prices[j]);
                     forward_open_times.push(times[j]);
                     if forward_open_prices.len() >= horizon_bars {
@@ -617,6 +665,60 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
                 }
             }
         }
+
+        let forward_realized_range_pct = match prices[i] {
+            Some(entry)
+                if entry.is_finite()
+                    && entry > 0.0
+                    && horizon_bars > 0
+                    && forward_open_prices.len() == horizon_bars =>
+            {
+                let max_h = forward_open_highs
+                    .iter()
+                    .copied()
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let min_l = forward_open_lows
+                    .iter()
+                    .copied()
+                    .fold(f64::INFINITY, f64::min);
+                if max_h.is_finite() && min_l.is_finite() && max_h >= min_l {
+                    Some(((max_h - min_l) / entry) * 100.0)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let forward_range_vol_ratio = match (forward_realized_range_pct, trailing_vol[i]) {
+            (Some(range_pct), Some(vol))
+                if range_pct.is_finite() && vol.is_finite() && vol > 0.0 && horizon_bars > 0 =>
+            {
+                let expected_pct = vol * (horizon_bars as f64).sqrt() * 100.0;
+                (expected_pct.is_finite() && expected_pct > 0.0).then_some(range_pct / expected_pct)
+            }
+            _ => None,
+        };
+
+        let support_distance_atr = match (prices[i], support, trailing_atr[i]) {
+            (Some(p), Some(s), Some(atr))
+                if p.is_finite() && s.is_finite() && atr.is_finite() && atr > 0.0 =>
+            {
+                Some((p - s) / atr)
+            }
+            _ => None,
+        };
+        let resistance_distance_atr = match (prices[i], resistance, trailing_atr[i]) {
+            (Some(p), Some(r), Some(atr))
+                if p.is_finite() && r.is_finite() && atr.is_finite() && atr > 0.0 =>
+            {
+                Some((r - p) / atr)
+            }
+            _ => None,
+        };
+        let news_social_divergence = match (news_sent[i], social_sent[i]) {
+            (Some(ns), Some(ss)) if ns.is_finite() && ss.is_finite() => Some(ns - ss),
+            _ => None,
+        };
 
         let forward_barrier = evaluate_triple_barrier(
             true,
@@ -661,8 +763,15 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             price: prices[i],
             support,
             resistance,
+            hourly_atr: trailing_atr[i],
+            hourly_volatility: trailing_vol[i],
+            support_distance_atr,
+            resistance_distance_atr,
+            pe_relative: pit_pe.map(SectorRelativeScore::value),
             decayed_sentiment: decayed[i],
             sentiment_sma,
+            sentiment_macd_hist: macd_series.get(i).and_then(|m| m.hist),
+            sample_count: sample_counts[i],
             effective_sample_size: eff_sizes[i],
             sentiment_z_score,
             buzz_z,
@@ -670,8 +779,12 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             future_ret_3h_pct,
             news_sentiment: news_sent[i],
             social_sentiment: social_sent[i],
+            news_social_divergence,
             has_news: has_news[i],
             has_catalyst_topic: has_catalyst[i],
+            catalyst_post_share: catalyst_shares[i],
+            earnings_post_share: earnings_shares[i],
+            technical_post_share: technical_shares[i],
             vix_price: pit_vix,
             days_to_earnings,
             days_since_earnings,
@@ -683,6 +796,8 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             forward_barrier,
             forward_resolved_at,
             forward_excess_return_pct,
+            forward_realized_range_pct,
+            forward_range_vol_ratio,
         });
 
         // Update strictly-prior causal buffers AFTER evaluating bar `i`.
