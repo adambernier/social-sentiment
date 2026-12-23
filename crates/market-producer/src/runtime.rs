@@ -224,7 +224,12 @@ async fn poll_fundamentals(
             continue;
         }
         limiter.acquire().await;
-        let baseline = symbol.sector.as_deref().unwrap_or("SPY");
+        let baseline = symbol
+            .sector
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("SPY");
         let outcome = provider
             .fetch_fundamentals(&symbol.symbol, baseline)
             .await?;
