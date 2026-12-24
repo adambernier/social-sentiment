@@ -27,6 +27,20 @@ export interface LeaderboardEntry {
   buzz_z: number | null;
   baseline_hourly: number;
   baseline_samples: number;
+  setup_score?: number | null;
+  setup_classification?: string | null;
+  trailing_lead_r?: number | null;
+  expected_6h_range_pct?: number | null;
+  vol_regime?: "low" | "normal" | "elevated" | "extreme" | null;
+  implied_6h_range_pct?: number | null;
+  atm_iv_pct?: number | null;
+  vol_edge_ratio?: number | null;
+  vol_pricing_edge?: "cheap_iv" | "fair_iv" | "rich_iv" | null;
+  vol_pricing_edge_label?: string | null;
+  put_call_volume_ratio?: number | null;
+  days_to_earnings?: number | null;
+  has_recent_8k?: boolean | null;
+  has_recent_insider_buy?: boolean | null;
 }
 export interface MarketQuote { timestamp: string; price: number; volume: number; market_session: string; }
 export interface DeltaData { reference_price: number; latest_price: number; pct_change: number; abs_change: number; }

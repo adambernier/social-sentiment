@@ -931,6 +931,7 @@ async fn run_ledger_cycle(
             &state.pool,
             &state.vix_symbol,
             &state.conformal_sentiment_cache,
+            &state.vol_model,
         )
         .await?;
         state.conformal_cache.set(snap.clone()).await;

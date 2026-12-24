@@ -2,7 +2,6 @@ import React from "react";
 import { cn } from "./utils";
 import { topicProgressColors } from "./constants";
 import type { DashboardDataProps } from "../hooks/useDashboardData";
-import SectorScorecard from "./SectorScorecard";
 
 export default function Sidebar({ state, computed, setters }: DashboardDataProps) {
   const { sortedTopics, totalTopicCount } = computed;
@@ -11,9 +10,6 @@ export default function Sidebar({ state, computed, setters }: DashboardDataProps
 
   return (
     <div className="xl:col-span-4 space-y-6">
-
-      {/* Sector Scorecard */}
-      <SectorScorecard state={state} computed={computed} setters={setters} />
 
       {/* Topic Distribution */}
       <section className="bg-slate-900/40 backdrop-blur-xl border border-white/5 rounded-2xl p-6 shadow-2xl flex flex-col">
@@ -33,7 +29,7 @@ export default function Sidebar({ state, computed, setters }: DashboardDataProps
           NLP zero-shot classification · click a topic to filter
         </p>
 
-        <div className="space-y-2.5 max-h-[240px] overflow-y-auto pr-1 custom-scrollbar">
+        <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-1 custom-scrollbar">
           {sortedTopics.map((topic, idx) => {
             const rawLabel = topic.topic_label || "General / Outlier";
             const displayLabel = topic.topic_label === "General / Outlier" || !topic.topic_label ? "General Chat" : topic.topic_label;

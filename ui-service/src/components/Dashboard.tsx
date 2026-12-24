@@ -6,7 +6,6 @@ import { useDashboardData } from "./hooks/useDashboardData";
 import Header from "./dashboard/Header";
 import TickerActivity from "./dashboard/TickerActivity";
 import TelemetryGrid from "./dashboard/TelemetryGrid";
-import LagSweepChart from "./dashboard/LagSweepChart";
 import CorrelationChart from "./dashboard/CorrelationChart";
 import OpportunityScanner from "./dashboard/OpportunityScanner";
 import SignalLedgerPanel from "./dashboard/SignalLedgerPanel";
@@ -50,7 +49,6 @@ export default function Dashboard() {
           <Feed {...dashboardData} />
           <Sidebar {...dashboardData} />
         </div>
-        <LagSweepChart {...dashboardData} />
       </div>
     </div>
   );

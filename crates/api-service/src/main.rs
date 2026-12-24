@@ -221,6 +221,34 @@ pub(crate) struct LeaderboardEntry {
     buzz_z: Option<f64>,
     baseline_hourly: f64,
     baseline_samples: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setup_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setup_classification: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trailing_lead_r: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_6h_range_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vol_regime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    implied_6h_range_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    atm_iv_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vol_edge_ratio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vol_pricing_edge: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vol_pricing_edge_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    put_call_volume_ratio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    days_to_earnings: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    has_recent_8k: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    has_recent_insider_buy: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1226,14 +1254,82 @@ async fn leaderboard_handler(
         return Ok(Json(cached));
     }
 
-    let rows = sqlx::query(LEADERBOARD_SQL)
+    type LatestOptionsMetrics = (Option<f64>, Option<f64>, Option<f64>);
+    let options_fut = async {
+        let rows = sqlx::query(
+            r#"
+            SELECT DISTINCT ON (symbol)
+                symbol, atm_iv, implied_6h_range_pct, put_call_volume_ratio
+            FROM symbol_options_snapshots
+            WHERE observed_at >= NOW() - INTERVAL '7 days'
+            ORDER BY symbol, observed_at DESC
+            "#,
+        )
         .fetch_all(&state.pool)
-        .await
-        .map_err(internal_error)?;
+        .await;
+        let mut map: std::collections::HashMap<String, LatestOptionsMetrics> =
+            std::collections::HashMap::new();
+        if let Ok(list) = rows {
+            for r in list {
+                map.insert(
+                    r.get("symbol"),
+                    (
+                        r.get("atm_iv"),
+                        r.get("implied_6h_range_pct"),
+                        r.get("put_call_volume_ratio"),
+                    ),
+                );
+            }
+        }
+        map
+    };
+    let sec_flags_fut = async {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                symbol,
+                bool_or(form_type IN ('8-K', '8-K/A', '6-K', '6-K/A')) AS has_8k,
+                bool_or(form_type IN ('4', '4/A') AND transaction_code = 'P') AS has_insider_buy
+            FROM sec_filings
+            WHERE accepted_at >= NOW() - INTERVAL '14 days'
+            GROUP BY symbol
+            "#,
+        )
+        .fetch_all(&state.pool)
+        .await;
+        let mut map: std::collections::HashMap<String, (bool, bool)> =
+            std::collections::HashMap::new();
+        if let Ok(list) = rows {
+            for r in list {
+                map.insert(
+                    r.get("symbol"),
+                    (
+                        r.get::<Option<bool>, _>("has_8k").unwrap_or(false),
+                        r.get::<Option<bool>, _>("has_insider_buy").unwrap_or(false),
+                    ),
+                );
+            }
+        }
+        map
+    };
+    let lb_fut = async {
+        sqlx::query(LEADERBOARD_SQL)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(internal_error)
+    };
+    let (rows_res, snap_opt, options_map, sec_flags_map) = tokio::join!(
+        lb_fut,
+        get_or_refresh_conformal_snapshot(&state),
+        options_fut,
+        sec_flags_fut
+    );
+    let rows = rows_res?;
 
     let entries: Vec<LeaderboardEntry> = rows
         .into_iter()
         .map(|row| {
+            let symbol: String = row.get("symbol");
             let post_count_4h: i64 = row.get("post_count_4h");
             let positive_count_4h: i64 = row.get("positive_count_4h");
             let negative_count_4h: i64 = row.get("negative_count_4h");
@@ -1245,8 +1341,24 @@ async fn leaderboard_handler(
                 signal_sq_sum,
                 DEFAULT_ALPHA,
             );
+            let radar = snap_opt
+                .as_ref()
+                .and_then(|s| s.radar_by_symbol.get(&symbol));
+            let (atm_iv, implied_6h, pc_ratio) = options_map
+                .get(&symbol)
+                .copied()
+                .unwrap_or((None, None, None));
+            let edge_info = radar
+                .and_then(|r| r.expected_6h_range_pct)
+                .zip(implied_6h)
+                .and_then(|(pred, imp)| classify_vol_pricing_edge(pred, imp));
+            let (has_8k, has_insider_buy) = sec_flags_map
+                .get(&symbol)
+                .copied()
+                .unwrap_or((false, false));
+
             LeaderboardEntry {
-                symbol: row.get("symbol"),
+                symbol,
                 post_count_4h,
                 sentiment_index_4h: row.get("sentiment_index_4h"),
                 sentiment_ci_low_4h: ci.map(|c| c.lower),
@@ -1257,6 +1369,20 @@ async fn leaderboard_handler(
                 buzz_z: row.get("buzz_z"),
                 baseline_hourly: row.get("baseline_hourly"),
                 baseline_samples: row.get("baseline_samples"),
+                setup_score: radar.map(|r| r.setup_score),
+                setup_classification: radar.map(|r| r.classification.clone()),
+                trailing_lead_r: radar.and_then(|r| r.trailing_lead_r),
+                expected_6h_range_pct: radar.and_then(|r| r.expected_6h_range_pct),
+                vol_regime: radar.and_then(|r| r.vol_regime.clone()),
+                implied_6h_range_pct: implied_6h,
+                atm_iv_pct: atm_iv.map(|v| v * 100.0),
+                vol_edge_ratio: edge_info.map(|(ratio, _)| ratio),
+                vol_pricing_edge: edge_info.map(|(_, e)| e.as_str().to_string()),
+                vol_pricing_edge_label: edge_info.map(|(_, e)| e.label().to_string()),
+                put_call_volume_ratio: pc_ratio,
+                days_to_earnings: radar.and_then(|r| r.days_to_earnings),
+                has_recent_8k: Some(has_8k),
+                has_recent_insider_buy: Some(has_insider_buy),
             }
         })
         .collect();
@@ -3320,6 +3446,7 @@ async fn get_or_refresh_conformal_snapshot(
         &state.pool,
         &state.vix_symbol,
         &state.conformal_sentiment_cache,
+        &state.vol_model,
     )
     .await
     {

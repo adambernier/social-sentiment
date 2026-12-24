@@ -30,6 +30,7 @@ use social_sentiment_math::{
         decayed_sentiment_series, rolling_hourly_atr, rolling_hourly_volatility, simple_return,
         trailing_trading_support_resistance, DEFAULT_ATR_MIN_BARS, DEFAULT_ATR_OPEN_BARS,
     },
+    volatility::{predict_6h_volatility, VolatilityForecastInputs, VolatilityModelWeights},
 };
 use sqlx::{PgPool, Row};
 use tokio::sync::Mutex;
@@ -59,10 +60,22 @@ pub struct ResolvedV3Event {
 }
 
 #[derive(Debug, Clone)]
+pub struct SymbolRadarSnapshot {
+    pub setup_score: f64,
+    pub classification: String,
+    pub trailing_lead_r: Option<f64>,
+    pub expected_6h_range_pct: Option<f64>,
+    pub vol_regime: Option<String>,
+    pub days_to_earnings: Option<i32>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ConformalCalibrationSnapshot {
     pub computed_at: DateTime<Utc>,
     /// Sorted ascending by `resolved_at`.
     pub events: Vec<ResolvedV3Event>,
+    /// Latest per-symbol v3 setup score, 28d lead/lag, and 6h volatility forecast.
+    pub radar_by_symbol: HashMap<String, SymbolRadarSnapshot>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -120,6 +133,7 @@ impl ConformalCalibrationSnapshot {
         let mut snap = Self {
             computed_at,
             events,
+            radar_by_symbol: HashMap::new(),
         };
         let mut hc_flags = Vec::with_capacity(snap.events.len());
         for ev in &snap.events {
@@ -267,6 +281,7 @@ struct CalSentimentBar {
     news_weighted_signal: f64,
     social_total_weighted: f64,
     social_weighted_signal: f64,
+    catalyst_posts: i64,
 }
 
 impl CalSentimentBar {
@@ -283,6 +298,7 @@ impl CalSentimentBar {
         self.news_weighted_signal += other.news_weighted_signal;
         self.social_total_weighted += other.social_total_weighted;
         self.social_weighted_signal += other.social_weighted_signal;
+        self.catalyst_posts += other.catalyst_posts;
     }
 }
 
@@ -452,7 +468,8 @@ impl ConformalSentimentCache {
                 COALESCE(SUM(weight_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar')), 0.0)::DOUBLE PRECISION AS news_total_weighted,
                 COALESCE(SUM(weighted_signal_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar')), 0.0)::DOUBLE PRECISION AS news_weighted_signal,
                 COALESCE(SUM(weight_sum) FILTER (WHERE platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_total_weighted,
-                COALESCE(SUM(weighted_signal_sum) FILTER (WHERE platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_weighted_signal
+                COALESCE(SUM(weighted_signal_sum) FILTER (WHERE platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_weighted_signal,
+                COALESCE(SUM(post_count) FILTER (WHERE topic_label IN ('Earnings & Guidance', 'M&A & Partnerships', 'Management & Insider', 'Product & Tech', 'Macro & Regulation')), 0)::BIGINT AS catalyst_posts
             FROM hourly_sentiment_facts
             WHERE symbol = ANY($1) AND bucket_hour >= $2 AND bucket_hour <= $3
             GROUP BY symbol, bucket_hour
@@ -479,7 +496,8 @@ impl ConformalSentimentCache {
                 COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar')), 0.0)::DOUBLE PRECISION AS news_total_weighted,
                 COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar')), 0.0)::DOUBLE PRECISION AS news_weighted_signal,
                 COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_total_weighted,
-                COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_weighted_signal
+                COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_weighted_signal,
+                COALESCE(SUM(CASE WHEN p.topic_label IN ('Earnings & Guidance', 'M&A & Partnerships', 'Management & Insider', 'Product & Tech', 'Macro & Regulation') THEN 1 ELSE 0 END), 0)::BIGINT AS catalyst_posts
             FROM posts AS p
             CROSS JOIN LATERAL (
                 SELECT
@@ -530,6 +548,7 @@ impl ConformalSentimentCache {
                 news_weighted_signal: r.get("news_weighted_signal"),
                 social_total_weighted: r.get("social_total_weighted"),
                 social_weighted_signal: r.get("social_weighted_signal"),
+                catalyst_posts: r.get("catalyst_posts"),
             };
             delta
                 .entry(sym)
@@ -590,9 +609,11 @@ pub async fn build_conformal_snapshot(
     pool: &PgPool,
     vix_symbol: &str,
     sentiment_cache: &ConformalSentimentCache,
+    vol_model: &VolatilityModelWeights,
 ) -> Result<ConformalCalibrationSnapshot, sqlx::Error> {
     let (snap, _) =
-        build_conformal_snapshot_with_candidates(pool, vix_symbol, sentiment_cache).await?;
+        build_conformal_snapshot_with_candidates(pool, vix_symbol, sentiment_cache, vol_model)
+            .await?;
     Ok(snap)
 }
 
@@ -603,6 +624,7 @@ pub async fn build_conformal_snapshot_with_candidates(
     pool: &PgPool,
     vix_symbol: &str,
     sentiment_cache: &ConformalSentimentCache,
+    vol_model: &VolatilityModelWeights,
 ) -> Result<(ConformalCalibrationSnapshot, Vec<ClosedHourCandidate>), sqlx::Error> {
     let now = Utc::now();
     let end_hour = now
@@ -803,6 +825,7 @@ pub async fn build_conformal_snapshot_with_candidates(
     let closed_range = (end_hour - Duration::hours(2), end_hour - Duration::hours(1));
     let mut all_events = Vec::new();
     let mut candidates = Vec::new();
+    let mut radar_by_symbol = HashMap::with_capacity(symbols.len());
     for sym in &symbols {
         let market = market_by_sym.get(sym);
         let fut_sym = future_by_sym.get(sym).map(String::as_str);
@@ -810,7 +833,7 @@ pub async fn build_conformal_snapshot_with_candidates(
         let sent = sent_by_sym.get(sym);
         let pe_hist = pe_by_sym.get(sym).map(Vec::as_slice).unwrap_or(&[]);
         let earnings = earnings_by_sym.get(sym).map(Vec::as_slice).unwrap_or(&[]);
-        replay_symbol_v3_events(
+        if let Some(radar) = replay_symbol_v3_events(
             sym,
             fut_sym,
             fut_market,
@@ -821,15 +844,17 @@ pub async fn build_conformal_snapshot_with_candidates(
             pe_hist,
             &vix_history,
             earnings,
+            vol_model,
             &mut all_events,
             &mut candidates,
-        );
+        ) {
+            radar_by_symbol.insert(sym.clone(), radar);
+        }
     }
 
-    Ok((
-        ConformalCalibrationSnapshot::from_events(now, all_events),
-        candidates,
-    ))
+    let mut snap = ConformalCalibrationSnapshot::from_events(now, all_events);
+    snap.radar_by_symbol = radar_by_symbol;
+    Ok((snap, candidates))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -844,10 +869,14 @@ fn replay_symbol_v3_events(
     pe_history: &[(DateTime<Utc>, SectorRelativeScore)],
     vix_history: &[(DateTime<Utc>, f64)],
     earnings_calendar: &[(chrono::NaiveDate, Option<String>)],
+    vol_model: &VolatilityModelWeights,
     out: &mut Vec<ResolvedV3Event>,
     candidates_out: &mut Vec<ClosedHourCandidate>,
-) {
+) -> Option<SymbolRadarSnapshot> {
     let n = times.len();
+    if n == 0 {
+        return None;
+    }
     let mut prices: Vec<Option<f64>> = Vec::with_capacity(n);
     let mut highs: Vec<Option<f64>> = Vec::with_capacity(n);
     let mut lows: Vec<Option<f64>> = Vec::with_capacity(n);
@@ -859,6 +888,7 @@ fn replay_symbol_v3_events(
     let mut sample_vars: Vec<Option<f64>> = Vec::with_capacity(n);
     let mut news_sent: Vec<Option<f64>> = Vec::with_capacity(n);
     let mut social_sent: Vec<Option<f64>> = Vec::with_capacity(n);
+    let mut catalyst_posts: Vec<i64> = Vec::with_capacity(n);
 
     for &ts in times {
         let mb = market.and_then(|m| m.get(&ts));
@@ -894,6 +924,7 @@ fn replay_symbol_v3_events(
                 (sb.social_total_weighted > 0.0)
                     .then_some(sb.social_weighted_signal / sb.social_total_weighted),
             );
+            catalyst_posts.push(sb.catalyst_posts);
         } else {
             sample_counts.push(0);
             raw_sentiment.push(None);
@@ -901,6 +932,7 @@ fn replay_symbol_v3_events(
             sample_vars.push(None);
             news_sent.push(None);
             social_sent.push(None);
+            catalyst_posts.push(0);
         }
     }
 
@@ -955,8 +987,13 @@ fn replay_symbol_v3_events(
         vec![None; n];
     let mut prior_active_sent: VecDeque<f64> = VecDeque::with_capacity(BASELINE_Z_WINDOW_HOURS + 1);
     let mut prior_vol_by_et_hour: HashMap<u32, VecDeque<f64>> = HashMap::new();
+    let mut last_open_idx: Option<usize> = None;
+    let mut latest_class: &'static str = "NO SETUP / WAIT";
 
     for i in 0..n {
+        if is_open[i] {
+            last_open_idx = Some(i);
+        }
         let ts = times[i];
         let et_hour = ts.with_timezone(&New_York).hour();
         let sma_start = (i + 1).saturating_sub(SIGNAL_SMA_PERIOD);
@@ -981,14 +1018,14 @@ fn replay_symbol_v3_events(
         };
         rvol_series[i] = rvol;
 
-        let trailing_lead_r = if is_open[i] {
+        let trailing_lead_r = if is_open[i] || i + 1 == n {
             causal_lead_correlation(&decayed, &open_returns, i, BASELINE_Z_WINDOW_HOURS, 10)
         } else {
             None
         };
         lead_rs[i] = trailing_lead_r;
 
-        if is_open[i] {
+        if is_open[i] || i + 1 == n {
             let pit_vix = point_in_time_lookup(vix_history, ts);
             let pit_pe = point_in_time_lookup(pe_history, ts);
             let days_to_earnings = days_to_next_earnings(earnings_calendar, ts);
@@ -1011,14 +1048,17 @@ fn replay_symbol_v3_events(
                 rvol,
                 vix_price: pit_vix,
                 pe_relative: pit_pe,
-                et_hour: Some(et_hour),
+                et_hour: is_open[i].then_some(et_hour),
                 days_to_earnings,
                 trailing_lead_r,
             });
             scores[i] = opp.score;
-            raw_buy[i] = opp.class.is_buy_signal();
-            if raw_buy[i] && ts >= closed_range.0 && ts <= closed_range.1 {
-                opp_snapshots[i] = Some(opp);
+            latest_class = opp.classification;
+            if is_open[i] {
+                raw_buy[i] = opp.class.is_buy_signal();
+                if raw_buy[i] && ts >= closed_range.0 && ts <= closed_range.1 {
+                    opp_snapshots[i] = Some(opp);
+                }
             }
         }
 
@@ -1116,6 +1156,43 @@ fn replay_symbol_v3_events(
             was_high_conviction: false,
         });
     }
+
+    let last_idx = n - 1;
+    let vol_idx = if is_open[last_idx] {
+        last_idx
+    } else {
+        last_open_idx.unwrap_or(last_idx)
+    };
+    let vol_price = prices.iter().rev().flatten().copied().next();
+    let days_to_earnings = days_to_next_earnings(earnings_calendar, times[last_idx]);
+    let vol_fc = predict_6h_volatility(
+        &VolatilityForecastInputs {
+            hourly_volatility: trailing_vol[vol_idx],
+            days_to_earnings,
+            has_catalyst_topic: catalyst_posts[vol_idx] > 0,
+            price: vol_price,
+            resistance: trailing_sr[vol_idx].map(|(_, r)| r),
+            hourly_atr: trailing_atr[vol_idx],
+            effective_sample_size: eff_sizes[vol_idx],
+            news_sentiment: news_sent[vol_idx],
+            social_sentiment: social_sent[vol_idx],
+            sentiment_z_score: z_series[vol_idx],
+        },
+        vol_model,
+    );
+    let radar_score = if is_open[last_idx] {
+        scores[last_idx]
+    } else {
+        last_open_idx.map_or(scores[last_idx], |idx| scores[idx])
+    };
+    Some(SymbolRadarSnapshot {
+        setup_score: radar_score,
+        classification: latest_class.to_owned(),
+        trailing_lead_r: lead_rs[vol_idx],
+        expected_6h_range_pct: vol_fc.as_ref().map(|fc| fc.expected_6h_range_pct),
+        vol_regime: vol_fc.as_ref().map(|fc| fc.regime.as_str().to_owned()),
+        days_to_earnings,
+    })
 }
 
 #[cfg(test)]

@@ -369,15 +369,6 @@ export function useDashboardData() {
     }
   }, [vixQuote]);
 
-  const scorecardData = useMemo(() => {
-    if (!metrics) return [];
-    return [
-      { name: "Valuation", value: metrics.pe_relative_sector ? metrics.pe_relative_sector * 100 : 0 },
-      { name: "Risk", value: metrics.beta_relative_sector ? metrics.beta_relative_sector * 100 : 0 },
-      { name: "Returns", value: metrics.return_relative_sector ? metrics.return_relative_sector * 100 : 0 }
-    ];
-  }, [metrics]);
-
   const topicFilteredPosts = useMemo(() => {
     const sourcePosts = selectedHour ? drillDownPosts : posts;
     if (selectedTopic === "all") return sourcePosts;
@@ -418,7 +409,7 @@ export function useDashboardData() {
     },
     computed: {
       totalMentions, bullishCount, bearishCount, neutralCount, bullishPct, bearishPct, neutralPct,
-      marketSession, divergenceStatus, vixRegime, scorecardData, filteredFeedPosts,
+      marketSession, divergenceStatus, vixRegime, filteredFeedPosts,
       socialFeedCount, newsFeedCount, totalTopicCount, sortedTopics
     }
   };
