@@ -206,9 +206,9 @@ export default function OpportunityScanner({ state }: DashboardDataProps) {
                       <span
                         className={cn(
                           "text-[11px] font-bold",
-                          vf.volExpansionRatio >= 1.15
+                          vf.volExpansionRatio >= 1.25
                             ? "text-amber-300"
-                            : vf.volExpansionRatio <= 0.85
+                            : vf.volExpansionRatio <= 0.80
                               ? "text-sky-300"
                               : "text-slate-400"
                         )}
