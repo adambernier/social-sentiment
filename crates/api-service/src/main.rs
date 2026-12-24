@@ -1937,12 +1937,16 @@ fn evaluate_signal_timeline(
         raw_buy[i] = opp.class.is_buy_signal();
 
         if i + 1 == n {
+            let vol_price = raw_prices[..=i]
+                .iter()
+                .rev()
+                .find_map(|p| p.filter(|v| v.is_finite() && *v > 0.0));
             let vol_fc = predict_6h_volatility(
                 &VolatilityForecastInputs {
                     hourly_volatility: trailing_vol[i],
                     days_to_earnings,
                     has_catalyst_topic: accum[i].catalyst_posts > 0,
-                    price: raw_prices[i],
+                    price: vol_price,
                     resistance: bucket_res,
                     hourly_atr: trailing_atr[i],
                     effective_sample_size: eff_sizes[i],
@@ -3571,6 +3575,35 @@ mod tests {
             Some(1.0)
         );
         assert_eq!(point_in_time_lookup(&series, t2), Some(2.0));
+    }
+
+    #[test]
+    fn volatility_forecast_falls_back_to_last_known_price_after_hours() {
+        let start = DateTime::parse_from_rfc3339("2026-08-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let (mut buckets, accum) = sample_timeline(start, 200);
+        let last_idx = buckets.len() - 1;
+        buckets[last_idx].raw_price = None;
+        buckets[last_idx].is_market_open = false;
+
+        let last_price = buckets[..last_idx]
+            .iter()
+            .rev()
+            .find_map(|b| b.raw_price.filter(|v| v.is_finite() && *v > 0.0))
+            .expect("expected prior valid price in sample timeline");
+
+        let default_vol = super::VolatilityModelWeights::default();
+        let res =
+            evaluate_signal_timeline(&mut buckets, &accum, &[], &[], &[], &default_vol, "default");
+        let fc = res
+            .volatility_forecast
+            .expect("expected volatility forecast");
+        let dollars = fc
+            .expected_6h_move_dollars
+            .expect("expected dollar move using last known price");
+        let expected_dollars = last_price * fc.expected_6h_range_pct / 100.0;
+        assert!((dollars - expected_dollars).abs() < 1e-9);
     }
 
     #[tokio::test]
