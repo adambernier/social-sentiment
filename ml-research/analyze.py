@@ -81,6 +81,23 @@ MISSING_INDICATOR_FEATURES: set[str] = {
 }
 
 LAMBDA_GRID: tuple[float, ...] = (0.5, 2.0, 10.0, 50.0)
+META_LAMBDA_GRID: tuple[float, ...] = (1.0, 5.0, 20.0, 100.0)
+
+META_FEATURE_COLUMNS: list[str] = [
+    "prod_v3_score",
+    "vix_price",
+    "hourly_volatility",
+    "support_distance_atr",
+    "resistance_distance_atr",
+    "sentiment_z_score",
+    "sentiment_sma",
+    "buzz_z",
+    "rvol",
+    "news_social_divergence",
+    "earnings_post_share",
+    "sec_catalyst_8k_3d",
+    "trailing_lead_r",
+]
 
 
 def _parse_iso_ts(raw: str) -> float:
@@ -126,6 +143,7 @@ def parse_features_dataset(rows: list[dict[str, str]]) -> dict[str, Any]:
             "prod_v3_score": np.empty(0, dtype=np.float64),
             "prod_v3_emitted": np.empty(0, dtype=bool),
             "symbols": np.empty(0, dtype=object),
+            "symbol_bar_index": np.empty(0, dtype=np.int64),
         }
 
     order = sorted(
@@ -143,6 +161,8 @@ def parse_features_dataset(rows: list[dict[str, str]]) -> dict[str, Any]:
     prod_v3_score = np.full(n, np.nan, dtype=np.float64)
     prod_v3_emitted = np.zeros(n, dtype=bool)
     symbols = np.empty(n, dtype=object)
+    symbol_bar_index = np.zeros(n, dtype=np.int64)
+    seen_counts: dict[str, int] = {}
 
     for out_i, src_i in enumerate(order):
         r = rows[src_i]
@@ -156,7 +176,11 @@ def parse_features_dataset(rows: list[dict[str, str]]) -> dict[str, Any]:
         range_vol_ratio[out_i] = _parse_float(r.get("forward_range_vol_ratio", ""))
         prod_v3_score[out_i] = _parse_float(r.get("prod_v3_score", ""))
         prod_v3_emitted[out_i] = (r.get("prod_v3_emitted") or "").strip() in ("1", "true", "True")
-        symbols[out_i] = (r.get("symbol") or "").strip().upper()
+        sym = (r.get("symbol") or "").strip().upper()
+        symbols[out_i] = sym
+        idx_for_sym = seen_counts.get(sym, 0)
+        symbol_bar_index[out_i] = idx_for_sym
+        seen_counts[sym] = idx_for_sym + 1
 
     return {
         "timestamps_s": timestamps_s,
@@ -170,6 +194,7 @@ def parse_features_dataset(rows: list[dict[str, str]]) -> dict[str, Any]:
         "prod_v3_score": prod_v3_score,
         "prod_v3_emitted": prod_v3_emitted,
         "symbols": symbols,
+        "symbol_bar_index": symbol_bar_index,
     }
 
 
@@ -179,6 +204,8 @@ def build_purged_folds(
     train_days: int = 42,
     test_days: int = 14,
     embargo_hours: int = 6,
+    min_train: int = 20,
+    min_test: int = 5,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
     """Build strictly purged, embargoed walk-forward index folds.
 
@@ -220,7 +247,7 @@ def build_purged_folds(
         )
         train_idx = np.flatnonzero(train_mask)
         test_idx = np.flatnonzero(test_mask)
-        if train_idx.size >= 20 and test_idx.size >= 5:
+        if train_idx.size >= min_train and test_idx.size >= min_test:
             folds.append((train_idx, test_idx))
         test_start = test_end
     return folds
@@ -685,7 +712,10 @@ def run_direction_analysis(
 
         if ebm_available and ExplainableBoostingClassifier is not None:
             ebm = ExplainableBoostingClassifier(
-                interactions=3, max_bins=32, random_state=seed
+                feature_names=prep.output_names,
+                interactions=3,
+                max_bins=32,
+                random_state=seed,
             )
             ebm.fit(X_tr, y_all[tr_idx])
             ebm_prob_parts.append(ebm.predict_proba(X_te)[:, 1])
@@ -761,12 +791,20 @@ def run_direction_analysis(
     coefs.sort(key=lambda d: abs(d["coef"]), reverse=True)
 
     ebm_summary: dict[str, Any] | None = None
-    if ebm_available and ebm_prob_parts:
+    if ebm_available and ExplainableBoostingClassifier is not None and ebm_prob_parts:
         ebm_probs = np.concatenate(ebm_prob_parts)
+        full_ebm = ExplainableBoostingClassifier(
+            feature_names=full_prep.output_names,
+            interactions=3,
+            max_bins=32,
+            random_state=seed,
+        )
+        full_ebm.fit(full_prep.transform(X_all), y_all)
         ebm_summary = {
             "auc": round(roc_auc_score(y_oos, ebm_probs) or 0.0, 4),
             "brier": round(brier_score(y_oos, ebm_probs), 5),
             "log_loss": round(log_loss(y_oos, ebm_probs), 5),
+            "top_terms": _extract_ebm_top_terms(full_ebm, full_prep.output_names, top_k=12),
         }
 
     return {
@@ -877,7 +915,10 @@ def _evaluate_volatility_target(
 
         if ebm_available and ExplainableBoostingRegressor is not None:
             ebm = ExplainableBoostingRegressor(
-                interactions=3, max_bins=32, random_state=seed
+                feature_names=prep.output_names,
+                interactions=3,
+                max_bins=32,
+                random_state=seed,
             )
             ebm.fit(X_tr, y_all[tr_idx])
             ebm_pred_parts.append(ebm.predict(X_te))
@@ -918,14 +959,23 @@ def _evaluate_volatility_target(
     )
 
     ebm_summary: dict[str, Any] | None = None
-    if ebm_available and ebm_pred_parts:
+    if ebm_available and ExplainableBoostingRegressor is not None and ebm_pred_parts:
         ebm_pred = np.concatenate(ebm_pred_parts)
         e_r2 = r2_score(y_oos, ebm_pred)
         e_sp = spearman_corr(y_oos, ebm_pred)
+        full_prep = FeaturePreprocessor.fit(X_all, feature_names)
+        full_ebm = ExplainableBoostingRegressor(
+            feature_names=full_prep.output_names,
+            interactions=3,
+            max_bins=32,
+            random_state=seed,
+        )
+        full_ebm.fit(full_prep.transform(X_all), y_all)
         ebm_summary = {
             "r2": round(e_r2, 4) if e_r2 is not None else None,
             "mae": round(float(np.mean(np.abs(y_oos - ebm_pred))), 5),
             "spearman": round(e_sp, 4) if e_sp is not None else None,
+            "top_terms": _extract_ebm_top_terms(full_ebm, full_prep.output_names, top_k=12),
         }
 
     return {
@@ -1151,6 +1201,554 @@ def run_nlp_calibration(rows: list[dict[str, str]]) -> dict[str, Any]:
     }
 
 
+def apply_per_symbol_cooldown(
+    symbols: np.ndarray,
+    bar_indices: np.ndarray,
+    selected_mask: np.ndarray,
+    cooldown_bars: int = 4,
+) -> np.ndarray:
+    """Enforce per-symbol open-bar spacing matching `apply_signal_cooldown` in Rust."""
+    n = len(selected_mask)
+    emitted = np.zeros(n, dtype=bool)
+    last_bar: dict[str, int] = {}
+    cd = max(0, int(cooldown_bars))
+    for i in range(n):
+        if not bool(selected_mask[i]):
+            continue
+        sym = str(symbols[i])
+        bidx = int(bar_indices[i])
+        prev = last_bar.get(sym)
+        if prev is None or (bidx - prev) >= cd:
+            emitted[i] = True
+            last_bar[sym] = bidx
+    return emitted
+
+
+def simulate_paper_portfolio_py(
+    entry_ts_s: np.ndarray,
+    exit_ts_s: np.ndarray,
+    realized_ret_pct: np.ndarray,
+    initial_equity: float = 10_000.0,
+    max_concurrent: int = 4,
+    cost_bps: float = 10.0,
+) -> dict[str, Any]:
+    """Python mirror of `social_sentiment_math::portfolio::simulate_paper_portfolio`."""
+    init_eq = float(initial_equity) if math.isfinite(initial_equity) and initial_equity > 0.0 else 10_000.0
+    max_slots = max(1, int(max_concurrent))
+    c_bps = float(cost_bps) if math.isfinite(cost_bps) and cost_bps >= 0.0 else 10.0
+
+    trades: list[tuple[float, float, int, float]] = []
+    for idx in range(len(realized_ret_pct)):
+        ret = float(realized_ret_pct[idx])
+        en = float(entry_ts_s[idx])
+        ex = float(exit_ts_s[idx]) if math.isfinite(float(exit_ts_s[idx])) else en
+        if not (math.isfinite(ret) and math.isfinite(en)):
+            continue
+        net_frac = max(-1.0, (ret - c_bps / 100.0) / 100.0)
+        trades.append((en, max(en, ex), idx, net_frac))
+    trades.sort(key=lambda t: (t[0], t[1], t[2]))
+
+    cash = init_eq
+    peak_equity = init_eq
+    max_dd_pct = 0.0
+    peak_concurrent = 0
+    taken = 0
+    skipped = 0
+    gross_win = 0.0
+    gross_loss = 0.0
+    net_ret_sum = 0.0
+    open_pos: list[tuple[float, float, float]] = []  # (exit_ts, allocated, net_frac)
+
+    def _settle_one(pos: tuple[float, float, float], remaining: list[tuple[float, float, float]]) -> None:
+        nonlocal cash, peak_equity, max_dd_pct, gross_win, gross_loss
+        _, alloc, net_f = pos
+        proceeds = max(0.0, alloc * (1.0 + net_f))
+        pnl = proceeds - alloc
+        if pnl > 0.0:
+            gross_win += pnl
+        elif pnl < 0.0:
+            gross_loss += -pnl
+        cash += proceeds
+        marked = cash + sum(p[1] for p in remaining)
+        if marked > peak_equity:
+            peak_equity = marked
+        if peak_equity > 0.0 and marked < peak_equity:
+            dd = min(100.0, max(0.0, ((peak_equity - marked) / peak_equity) * 100.0))
+            if dd > max_dd_pct:
+                max_dd_pct = dd
+
+    for entry_ts, exit_ts, _, net_frac in trades:
+        to_settle = sorted([p for p in open_pos if p[0] <= entry_ts], key=lambda p: p[0])
+        open_pos = [p for p in open_pos if p[0] > entry_ts]
+        for k, pos in enumerate(to_settle):
+            _settle_one(pos, open_pos + to_settle[k + 1 :])
+
+        if len(open_pos) >= max_slots or cash <= 0.0:
+            skipped += 1
+            continue
+        slots_left = max_slots - len(open_pos)
+        alloc = min(cash, cash / float(slots_left))
+        if alloc <= 0.0:
+            skipped += 1
+            continue
+        cash = max(0.0, cash - alloc)
+        open_pos.append((exit_ts, alloc, net_frac))
+        if len(open_pos) > peak_concurrent:
+            peak_concurrent = len(open_pos)
+        taken += 1
+        net_ret_sum += net_frac * 100.0
+
+    open_pos.sort(key=lambda p: p[0])
+    for k, pos in enumerate(open_pos):
+        _settle_one(pos, open_pos[k + 1 :])
+
+    total_ret_pct = ((cash - init_eq) / init_eq) * 100.0
+    net_pf = (gross_win / gross_loss) if gross_loss > 0.0 else None
+    return {
+        "initial_equity": round(init_eq, 2),
+        "final_equity": round(cash, 2),
+        "total_return_pct": round(total_ret_pct, 2),
+        "max_drawdown_pct": round(max_dd_pct, 2),
+        "trades_taken": taken,
+        "trades_skipped_capacity": skipped,
+        "peak_concurrent": peak_concurrent,
+        "net_profit_factor": round(net_pf, 3) if net_pf is not None else None,
+        "avg_net_trade_return_pct": round(net_ret_sum / taken, 4) if taken > 0 else None,
+    }
+
+
+def _extract_ebm_top_terms(
+    ebm_model: Any, feature_names: list[str], top_k: int = 12
+) -> list[dict[str, Any]]:
+    try:
+        global_exp = ebm_model.explain_global()
+        data = global_exp.data()
+        names = data.get("names") or []
+        scores = data.get("scores") or []
+        pairs: list[tuple[str, float]] = []
+        for raw_name, score in zip(names, scores):
+            if not math.isfinite(float(score)):
+                continue
+            name_str = str(raw_name)
+            # Map fallback `feature_0000` labels if interpret ignored feature_names
+            if name_str.startswith("feature_"):
+                parts = [p.strip() for p in name_str.split("&")]
+                mapped: list[str] = []
+                for p in parts:
+                    if p.startswith("feature_"):
+                        try:
+                            idx = int(p.split("_", 1)[1])
+                            mapped.append(feature_names[idx] if 0 <= idx < len(feature_names) else p)
+                        except ValueError:
+                            mapped.append(p)
+                    else:
+                        mapped.append(p)
+                name_str = " & ".join(mapped)
+            pairs.append((name_str, float(score)))
+        pairs.sort(key=lambda item: item[1], reverse=True)
+        return [{"term": name, "importance": round(score, 5)} for name, score in pairs[:top_k]]
+    except Exception:
+        return []
+
+
+def _select_lambda_meta(
+    X_raw: np.ndarray,
+    y: np.ndarray,
+    timestamps_s: np.ndarray,
+    resolved_s: np.ndarray,
+    feature_names: list[str],
+) -> float:
+    n = len(y)
+    if n < 40:
+        return 10.0
+    split_idx = int(n * 0.7)
+    val_start = timestamps_s[split_idx]
+    label_end = np.where(np.isfinite(resolved_s), resolved_s, timestamps_s + 6 * 3600.0)
+    tr_idx = np.flatnonzero((np.arange(n) < split_idx) & (label_end < val_start))
+    va_idx = np.flatnonzero(np.arange(n) >= split_idx)
+    if tr_idx.size < 15 or va_idx.size < 5 or len(np.unique(y[tr_idx])) < 2:
+        return 10.0
+    prep = FeaturePreprocessor.fit(X_raw[tr_idx], feature_names)
+    X_tr = prep.transform(X_raw[tr_idx])
+    X_va = prep.transform(X_raw[va_idx])
+    best_lam = 10.0
+    best_ll = math.inf
+    for lam in META_LAMBDA_GRID:
+        model = fit_l2_logistic(X_tr, y[tr_idx], l2_lambda=lam)
+        ll = log_loss(y[va_idx], predict_logistic_proba(model, X_va))
+        if ll < best_ll:
+            best_ll = ll
+            best_lam = lam
+    return best_lam
+
+
+def _summarize_meta_slice(
+    name: str,
+    selected_mask: np.ndarray,
+    y_oos: np.ndarray,
+    ret_oos: np.ndarray,
+    ts_oos: np.ndarray,
+    res_oos: np.ndarray,
+    sym_oos: np.ndarray,
+    bidx_oos: np.ndarray,
+    cooldown_bars: int,
+) -> dict[str, Any]:
+    emitted = apply_per_symbol_cooldown(sym_oos, bidx_oos, selected_mask, cooldown_bars)
+    n_sel = int(np.sum(emitted))
+    if n_sel == 0:
+        return {
+            "slice": name,
+            "count": 0,
+            "hit_rate": None,
+            "avg_return_pct": None,
+            "profit_factor": None,
+            "portfolio": simulate_paper_portfolio_py(
+                np.empty(0), np.empty(0), np.empty(0)
+            ),
+        }
+    y_s = y_oos[emitted]
+    r_s = ret_oos[emitted]
+    r_fin = r_s[np.isfinite(r_s)]
+    gross_win = float(np.sum(r_fin[r_fin > 0.0]))
+    gross_loss = float(np.sum(-r_fin[r_fin < 0.0]))
+    pf = (gross_win / gross_loss) if gross_loss > 0.0 else None
+    portfolio = simulate_paper_portfolio_py(ts_oos[emitted], res_oos[emitted], r_s)
+    return {
+        "slice": name,
+        "count": n_sel,
+        "hit_rate": round(float(np.mean(y_s)), 4),
+        "avg_return_pct": round(float(np.mean(r_fin)), 4) if r_fin.size > 0 else None,
+        "profit_factor": round(pf, 3) if pf is not None else None,
+        "portfolio": portfolio,
+    }
+
+
+def run_meta_labeling_analysis(
+    dataset: dict[str, Any],
+    candidate_threshold: float = 35.0,
+    cooldown_bars: int = 4,
+    train_days: int = 42,
+    test_days: int = 14,
+    embargo_hours: int = 6,
+    n_repeats: int = 20,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Train a compact meta-labeler exclusively on `prod_v3_score >= candidate_threshold` setups."""
+    q = dataset["quality"]
+    v3_score_full = dataset["prod_v3_score"]
+    mask = ((q == "good") | (q == "bad")) & np.isfinite(v3_score_full) & (
+        v3_score_full >= float(candidate_threshold)
+    )
+    n = int(np.sum(mask))
+    if n < 30:
+        return {
+            "status": "insufficient_data",
+            "candidate_threshold": candidate_threshold,
+            "n_rows": n,
+        }
+
+    # Build compact meta-feature matrix
+    full_feat_idx = {name: j for j, name in enumerate(dataset["feature_names"])}
+    cols: list[np.ndarray] = []
+    for name in META_FEATURE_COLUMNS:
+        if name == "prod_v3_score":
+            cols.append(v3_score_full[mask])
+        else:
+            cols.append(dataset["X"][mask, full_feat_idx[name]])
+    X_meta = np.column_stack(cols)
+    y_all = (q[mask] == "good").astype(np.float64)
+    ts_all = dataset["timestamps_s"][mask]
+    res_all = dataset["resolved_s"][mask]
+    ret_all = dataset["realized_ret_pct"][mask]
+    v3_all = v3_score_full[mask]
+    sym_all = dataset["symbols"][mask]
+    bidx_all = dataset.get("symbol_bar_index")
+    if bidx_all is None or len(bidx_all) != len(q):
+        bidx_all = np.arange(len(q), dtype=np.int64)
+    bidx_sub = bidx_all[mask]
+
+    if len(np.unique(y_all)) < 2:
+        return {
+            "status": "insufficient_data",
+            "candidate_threshold": candidate_threshold,
+            "n_rows": n,
+        }
+
+    folds = build_purged_folds(
+        ts_all,
+        res_all,
+        train_days=train_days,
+        test_days=test_days,
+        embargo_hours=embargo_hours,
+        min_train=15,
+        min_test=3,
+    )
+    if not folds:
+        split_idx = int(n * 0.7)
+        val_start = ts_all[split_idx]
+        label_end = np.where(np.isfinite(res_all), res_all, ts_all + embargo_hours * 3600.0)
+        tr_idx = np.flatnonzero((np.arange(n) < split_idx) & (label_end < val_start))
+        te_idx = np.flatnonzero(np.arange(n) >= split_idx)
+        if tr_idx.size < 15 or te_idx.size < 3:
+            return {
+                "status": "insufficient_folds",
+                "candidate_threshold": candidate_threshold,
+                "n_rows": n,
+            }
+        folds = [(tr_idx, te_idx)]
+
+    ebm_available = False
+    try:
+        from interpret.glassbox import ExplainableBoostingClassifier  # type: ignore[import-not-found]
+
+        ebm_available = True
+    except ImportError:
+        ExplainableBoostingClassifier = None
+
+    oos_idx_parts: list[np.ndarray] = []
+    oos_prob_parts: list[np.ndarray] = []
+    oos_top30_parts: list[np.ndarray] = []
+    oos_ebm_parts: list[np.ndarray] = []
+    oos_ebm_top30_parts: list[np.ndarray] = []
+    fold_models: list[tuple[FeaturePreprocessor, LinearModel, np.ndarray]] = []
+    chosen_lambdas: list[float] = []
+
+    for tr_idx, te_idx in folds:
+        if len(np.unique(y_all[tr_idx])) < 2:
+            continue
+        lam = _select_lambda_meta(
+            X_meta[tr_idx], y_all[tr_idx], ts_all[tr_idx], res_all[tr_idx], META_FEATURE_COLUMNS
+        )
+        chosen_lambdas.append(lam)
+        prep = FeaturePreprocessor.fit(X_meta[tr_idx], META_FEATURE_COLUMNS)
+        X_tr = prep.transform(X_meta[tr_idx])
+        X_te = prep.transform(X_meta[te_idx])
+        model = fit_l2_logistic(X_tr, y_all[tr_idx], l2_lambda=lam)
+        tr_probs = predict_logistic_proba(model, X_tr)
+        te_probs = predict_logistic_proba(model, X_te)
+        cut_30 = float(np.quantile(tr_probs, 0.70))
+
+        oos_idx_parts.append(te_idx)
+        oos_prob_parts.append(te_probs)
+        oos_top30_parts.append(te_probs >= cut_30)
+        fold_models.append((prep, model, te_idx))
+
+        if ebm_available and ExplainableBoostingClassifier is not None:
+            ebm = ExplainableBoostingClassifier(
+                feature_names=prep.output_names,
+                interactions=4,
+                max_bins=16,
+                random_state=seed,
+            )
+            ebm.fit(X_tr, y_all[tr_idx])
+            ebm_tr_probs = ebm.predict_proba(X_tr)[:, 1]
+            ebm_te_probs = ebm.predict_proba(X_te)[:, 1]
+            ebm_cut_30 = float(np.quantile(ebm_tr_probs, 0.70))
+            oos_ebm_parts.append(ebm_te_probs)
+            oos_ebm_top30_parts.append(ebm_te_probs >= ebm_cut_30)
+
+    if not oos_idx_parts:
+        return {
+            "status": "insufficient_folds",
+            "candidate_threshold": candidate_threshold,
+            "n_rows": n,
+        }
+
+    oos_idx = np.concatenate(oos_idx_parts)
+    oos_prob = np.concatenate(oos_prob_parts)
+    oos_top30 = np.concatenate(oos_top30_parts)
+
+    y_oos = y_all[oos_idx]
+    ret_oos = ret_all[oos_idx]
+    ts_oos = ts_all[oos_idx]
+    res_oos = res_all[oos_idx]
+    v3_oos = v3_all[oos_idx]
+    sym_oos = sym_all[oos_idx]
+    bidx_oos = bidx_sub[oos_idx]
+
+    base_rate = float(np.mean(y_oos))
+    base_brier = brier_score(y_oos, np.full_like(y_oos, base_rate))
+    model_brier = brier_score(y_oos, oos_prob)
+    model_auc = roc_auc_score(y_oos, oos_prob)
+    model_ece, _ = expected_calibration_error(y_oos, oos_prob)
+
+    comparisons = [
+        _summarize_meta_slice(
+            f"candidates_v3>={candidate_threshold:.0f}",
+            np.ones(len(oos_idx), dtype=bool),
+            y_oos,
+            ret_oos,
+            ts_oos,
+            res_oos,
+            sym_oos,
+            bidx_oos,
+            cooldown_bars,
+        ),
+        _summarize_meta_slice(
+            "prod_v3>=50",
+            v3_oos >= 50.0,
+            y_oos,
+            ret_oos,
+            ts_oos,
+            res_oos,
+            sym_oos,
+            bidx_oos,
+            cooldown_bars,
+        ),
+        _summarize_meta_slice(
+            "meta_logistic_p>=0.50",
+            oos_prob >= 0.50,
+            y_oos,
+            ret_oos,
+            ts_oos,
+            res_oos,
+            sym_oos,
+            bidx_oos,
+            cooldown_bars,
+        ),
+        _summarize_meta_slice(
+            "meta_logistic_p>=0.55",
+            oos_prob >= 0.55,
+            y_oos,
+            ret_oos,
+            ts_oos,
+            res_oos,
+            sym_oos,
+            bidx_oos,
+            cooldown_bars,
+        ),
+        _summarize_meta_slice(
+            "meta_logistic_causal_top30",
+            oos_top30,
+            y_oos,
+            ret_oos,
+            ts_oos,
+            res_oos,
+            sym_oos,
+            bidx_oos,
+            cooldown_bars,
+        ),
+    ]
+
+    # Seeded OOS permutation importance on compact meta feature set
+    rng = np.random.default_rng(seed)
+    perm_importance: list[dict[str, Any]] = []
+    for j, name in enumerate(META_FEATURE_COLUMNS):
+        delta_briers: list[float] = []
+        delta_aucs: list[float] = []
+        for _ in range(n_repeats):
+            perm_parts: list[np.ndarray] = []
+            for prep, model, te_idx in fold_models:
+                X_perm = X_meta[te_idx].copy()
+                rng.shuffle(X_perm[:, j])
+                perm_parts.append(predict_logistic_proba(model, prep.transform(X_perm)))
+            perm_probs = np.concatenate(perm_parts)
+            delta_briers.append(brier_score(y_oos, perm_probs) - model_brier)
+            if model_auc is not None:
+                p_auc = roc_auc_score(y_oos, perm_probs)
+                if p_auc is not None:
+                    delta_aucs.append(model_auc - p_auc)
+        perm_importance.append(
+            {
+                "feature": name,
+                "delta_brier": round(float(np.mean(delta_briers)), 6),
+                "delta_auc": round(float(np.mean(delta_aucs)), 6) if delta_aucs else None,
+            }
+        )
+    perm_importance.sort(key=lambda d: d["delta_brier"], reverse=True)
+
+    median_lam = float(np.median(chosen_lambdas))
+    full_prep = FeaturePreprocessor.fit(X_meta, META_FEATURE_COLUMNS)
+    full_model = fit_l2_logistic(full_prep.transform(X_meta), y_all, l2_lambda=median_lam)
+    coefs = [
+        {
+            "feature": fname,
+            "coef": round(float(c), 4),
+            "odds_ratio_1sd": round(math.exp(float(np.clip(c, -10.0, 10.0))), 4),
+        }
+        for fname, c in zip(full_prep.output_names, full_model.coef)
+    ]
+    coefs.sort(key=lambda d: abs(d["coef"]), reverse=True)
+
+    ebm_summary: dict[str, Any] | None = None
+    if ebm_available and ExplainableBoostingClassifier is not None and oos_ebm_parts:
+        ebm_probs = np.concatenate(oos_ebm_parts)
+        ebm_top30 = np.concatenate(oos_ebm_top30_parts)
+        comparisons.extend(
+            [
+                _summarize_meta_slice(
+                    "meta_ebm_p>=0.50",
+                    ebm_probs >= 0.50,
+                    y_oos,
+                    ret_oos,
+                    ts_oos,
+                    res_oos,
+                    sym_oos,
+                    bidx_oos,
+                    cooldown_bars,
+                ),
+                _summarize_meta_slice(
+                    "meta_ebm_p>=0.55",
+                    ebm_probs >= 0.55,
+                    y_oos,
+                    ret_oos,
+                    ts_oos,
+                    res_oos,
+                    sym_oos,
+                    bidx_oos,
+                    cooldown_bars,
+                ),
+                _summarize_meta_slice(
+                    "meta_ebm_causal_top30",
+                    ebm_top30,
+                    y_oos,
+                    ret_oos,
+                    ts_oos,
+                    res_oos,
+                    sym_oos,
+                    bidx_oos,
+                    cooldown_bars,
+                ),
+            ]
+        )
+        full_ebm = ExplainableBoostingClassifier(
+            feature_names=full_prep.output_names,
+            interactions=4,
+            max_bins=16,
+            random_state=seed,
+        )
+        full_ebm.fit(full_prep.transform(X_meta), y_all)
+        ebm_summary = {
+            "auc": round(roc_auc_score(y_oos, ebm_probs) or 0.0, 4),
+            "brier": round(brier_score(y_oos, ebm_probs), 5),
+            "log_loss": round(log_loss(y_oos, ebm_probs), 5),
+            "top_terms": _extract_ebm_top_terms(full_ebm, full_prep.output_names, top_k=12),
+        }
+
+    return {
+        "status": "ok",
+        "candidate_threshold": candidate_threshold,
+        "cooldown_bars": cooldown_bars,
+        "n_rows": n,
+        "n_oos": int(len(oos_idx)),
+        "n_folds": len(fold_models),
+        "median_lambda": median_lam,
+        "base_rate": round(base_rate, 4),
+        "baseline_brier": round(base_brier, 5),
+        "logistic_oos": {
+            "auc": round(model_auc, 4) if model_auc is not None else None,
+            "brier": round(model_brier, 5),
+            "brier_skill": round(1.0 - model_brier / base_brier, 4) if base_brier > 0 else None,
+            "log_loss": round(log_loss(y_oos, oos_prob), 5),
+            "ece": round(model_ece, 4),
+        },
+        "ebm_oos": ebm_summary,
+        "comparisons": comparisons,
+        "permutation_importance": perm_importance,
+        "coefficients": coefs,
+    }
+
+
 def render_markdown_report(report: dict[str, Any]) -> str:
     lines: list[str] = [
         "# Offline ML Feature Attribution, Volatility & Calibration Report",
@@ -1180,6 +1778,10 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             lines.append(
                 f"- Optional EBM OOS: AUC **{ebm['auc']}**, Brier `{ebm['brier']}`, Log-Loss `{ebm['log_loss']}`"
             )
+            if ebm.get("top_terms"):
+                lines.extend(["", "#### Top Global EBM Terms / Interactions", "", "| Term | Importance |", "| --- | ---: |"])
+                for item in ebm["top_terms"][:10]:
+                    lines.append(f"| `{item['term']}` | {item['importance']:.5f} |")
         lines.extend(
             [
                 "",
@@ -1233,6 +1835,10 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             lines.append(
                 f"- Optional EBM OOS: R² **{eo['r2']}**, MAE `{eo['mae']}`, Spearman `{eo['spearman']}`"
             )
+            if eo.get("top_terms"):
+                lines.extend(["", "| EBM Term | Importance |", "| --- | ---: |"])
+                for item in eo["top_terms"][:8]:
+                    lines.append(f"| `{item['term']}` | {item['importance']:.5f} |")
         lines.extend(
             [
                 "",
@@ -1281,6 +1887,80 @@ def render_markdown_report(report: dict[str, Any]) -> str:
                 )
             lines.append("")
 
+    meta = report.get("meta_labeling")
+    if meta:
+        lines.extend(
+            [
+                f"## 4. Meta-Labeling on `v3` Candidates (`prod_v3_score >= {meta.get('candidate_threshold', 35):.0f}`)",
+                "",
+            ]
+        )
+        if meta.get("status") != "ok":
+            lines.append(f"- Status: `{meta.get('status')}` (rows: {meta.get('n_rows', 0)})")
+        else:
+            mlo = meta["logistic_oos"]
+            lines.extend(
+                [
+                    f"- Candidate bars: **{meta['n_rows']}** ({meta['n_oos']} strictly OOS across **{meta['n_folds']}** purged folds, cooldown `{meta['cooldown_bars']}h`, median `lambda={meta['median_lambda']}`)",
+                    f"- Candidate OOS base rate: **{meta['base_rate']:.1%}** (Brier `{meta['baseline_brier']}`)",
+                    f"- Meta L2 Logistic OOS: AUC **{mlo['auc']}**, Brier `{mlo['brier']}` (skill `{mlo['brier_skill']}`), Log-Loss `{mlo['log_loss']}`, ECE `{mlo['ece']}`",
+                ]
+            )
+            if meta.get("ebm_oos"):
+                me = meta["ebm_oos"]
+                lines.append(
+                    f"- Meta EBM OOS: AUC **{me['auc']}**, Brier `{me['brier']}`, Log-Loss `{me['log_loss']}`"
+                )
+            lines.extend(
+                [
+                    "",
+                    "### Head-to-Head OOS Strategy & Paper Portfolio ($10k · Max 4 Slots · 10bps)",
+                    "",
+                    "| Slice | n (cd) | Hit% | AvgRet | PF | Equity | Port Ret | MaxDD | NetPF |",
+                    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                ]
+            )
+            for c in meta["comparisons"]:
+                pf_str = f"{c['profit_factor']:.2f}" if c["profit_factor"] is not None else "—"
+                hr_str = f"{c['hit_rate']:.1%}" if c["hit_rate"] is not None else "—"
+                ar_str = f"{c['avg_return_pct']:+.2f}%" if c["avg_return_pct"] is not None else "—"
+                port = c["portfolio"]
+                npf_str = (
+                    f"{port['net_profit_factor']:.2f}"
+                    if port["net_profit_factor"] is not None
+                    else "—"
+                )
+                lines.append(
+                    f"| `{c['slice']}` | {c['count']} | {hr_str} | {ar_str} | {pf_str} | "
+                    f"${port['final_equity']:,.0f} | {port['total_return_pct']:+.2f}% | "
+                    f"{port['max_drawdown_pct']:.2f}% | {npf_str} |"
+                )
+            lines.extend(
+                [
+                    "",
+                    "### Top Meta-Labeling Drivers (OOS Permutation Importance)",
+                    "",
+                    "| Feature | ΔBrier | ΔAUC |",
+                    "| --- | ---: | ---: |",
+                ]
+            )
+            for item in meta["permutation_importance"][:10]:
+                dauc = f"{item['delta_auc']:+.6f}" if item["delta_auc"] is not None else "—"
+                lines.append(f"| `{item['feature']}` | {item['delta_brier']:+.6f} | {dauc} |")
+            if meta.get("ebm_oos") and meta["ebm_oos"].get("top_terms"):
+                lines.extend(
+                    [
+                        "",
+                        "### Top Meta EBM Terms / Interactions",
+                        "",
+                        "| Term | Importance |",
+                        "| --- | ---: |",
+                    ]
+                )
+                for item in meta["ebm_oos"]["top_terms"][:10]:
+                    lines.append(f"| `{item['term']}` | {item['importance']:.5f} |")
+            lines.append("")
+
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -1294,6 +1974,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--test-days", type=int, default=14, help="Purged walk-forward test window (default: 14)")
     parser.add_argument("--embargo-hours", type=int, default=6, help="Fallback embargo hours when resolved_at is missing (default: 6)")
     parser.add_argument("--repeats", type=int, default=20, help="Permutation importance repeats (default: 20)")
+    parser.add_argument("--meta-threshold", type=float, default=35.0, help="Minimum prod_v3_score for meta-labeling candidate pool (default: 35.0)")
+    parser.add_argument("--cooldown-bars", type=int, default=4, help="Per-symbol open-bar cooldown for meta-labeling comparisons (default: 4)")
     parser.add_argument("--report-out", type=Path, default=None, help="Write Markdown report to this path")
     parser.add_argument("--json-out", type=Path, default=None, help="Write full JSON report to this path")
     return parser.parse_args(argv)
@@ -1311,6 +1993,8 @@ def main(argv: list[str] | None = None) -> int:
             "test_days": args.test_days,
             "embargo_hours": args.embargo_hours,
             "repeats": args.repeats,
+            "meta_threshold": args.meta_threshold,
+            "cooldown_bars": args.cooldown_bars,
         },
         "direction": run_direction_analysis(
             dataset,
@@ -1321,6 +2005,15 @@ def main(argv: list[str] | None = None) -> int:
         ),
         "volatility": run_volatility_analysis(
             dataset,
+            train_days=args.train_days,
+            test_days=args.test_days,
+            embargo_hours=args.embargo_hours,
+            n_repeats=args.repeats,
+        ),
+        "meta_labeling": run_meta_labeling_analysis(
+            dataset,
+            candidate_threshold=args.meta_threshold,
+            cooldown_bars=args.cooldown_bars,
             train_days=args.train_days,
             test_days=args.test_days,
             embargo_hours=args.embargo_hours,

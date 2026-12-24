@@ -199,7 +199,105 @@ def test_cli_end_to_end_and_notebook_structure(tmp_path: Path):
     payload = json.loads(json_out.read_text(encoding="utf-8"))
     assert payload["direction"]["status"] == "ok"
     assert payload["volatility"]["realized_range_pct_log1p"]["status"] == "ok"
+    assert "meta_labeling" in payload
 
     nb = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
     assert nb["nbformat"] == 4
     assert any(cell["cell_type"] == "code" for cell in nb["cells"])
+
+
+def test_apply_per_symbol_cooldown_and_paper_portfolio_mirror():
+    analyze = _load_analyze()
+    symbols = np.array(["NVDA", "NVDA", "NVDA", "AMD", "NVDA"], dtype=object)
+    bar_idx = np.array([0, 2, 4, 0, 8], dtype=np.int64)
+    selected = np.array([True, True, True, True, True], dtype=bool)
+    emitted = analyze.apply_per_symbol_cooldown(symbols, bar_idx, selected, cooldown_bars=4)
+    assert emitted.tolist() == [True, False, True, True, True]
+
+    # 4 simultaneous trades at +2.0% + 1 skipped + 1 compounding trade at +4.0% (0 bps)
+    entry_ts = np.array([100, 100, 100, 100, 100, 200], dtype=np.float64)
+    exit_ts = np.array([200, 200, 200, 200, 200, 300], dtype=np.float64)
+    ret_pct = np.array([2.0, 2.0, 2.0, 2.0, 10.0, 4.0], dtype=np.float64)
+    pf = analyze.simulate_paper_portfolio_py(
+        entry_ts, exit_ts, ret_pct, initial_equity=10_000.0, max_concurrent=4, cost_bps=0.0
+    )
+    assert pf["trades_taken"] == 5
+    assert pf["trades_skipped_capacity"] == 1
+    assert pf["peak_concurrent"] == 4
+    assert abs(pf["final_equity"] - 10_302.0) < 0.01
+
+    # Single trade with 10 bps cost: 4.10% gross -> 4.00% net on $2,500 slot -> $10,100
+    pf_cost = analyze.simulate_paper_portfolio_py(
+        np.array([1000.0]),
+        np.array([2000.0]),
+        np.array([4.10]),
+        initial_equity=10_000.0,
+        max_concurrent=4,
+        cost_bps=10.0,
+    )
+    assert abs(pf_cost["final_equity"] - 10_100.0) < 0.01
+    assert pf_cost["max_drawdown_pct"] == 0.0
+
+
+def test_meta_labeling_improves_candidate_hit_rate_and_portfolio():
+    analyze = _load_analyze()
+    rng = np.random.default_rng(2026)
+    start = datetime(2026, 7, 1, 15, 0, tzinfo=timezone.utc)
+    rows: list[dict[str, str]] = []
+    for i in range(240):
+        ts = start + timedelta(hours=i * 8)
+        resolved = ts + timedelta(hours=6)
+        v3_score = float(rng.uniform(35.0, 75.0))
+        vix = float(rng.normal(20.0, 5.0))
+        sent_z = float(rng.normal(0.0, 1.0))
+        # Strong synthetic winner separator among v3>=35 candidates
+        p_good = 1.0 / (1.0 + math.exp(-(1.8 * sent_z + 0.25 * (vix - 20.0))))
+        is_good = float(rng.random()) < p_good
+        row: dict[str, str] = {
+            "timestamp": ts.isoformat(),
+            "symbol": "NVDA" if i % 2 == 0 else "AMD",
+            "et_hour": "11",
+            "price": "100.0",
+            "forward_barrier_quality": "good" if is_good else "bad",
+            "forward_realized_return_pct": f"{2.5 if is_good else -2.0:.4f}",
+            "forward_excess_return_pct": f"{2.0 if is_good else -2.0:.4f}",
+            "forward_barrier_pct": "2.0",
+            "forward_resolved_at": resolved.isoformat(),
+            "forward_realized_range_pct": "4.0",
+            "forward_range_vol_ratio": "1.0",
+            "prod_v2_score": "50.0",
+            "prod_v3_score": f"{v3_score:.2f}",
+            "prod_v3_emitted": "1" if v3_score >= 50.0 else "0",
+        }
+        for col in analyze.FEATURE_COLUMNS:
+            if col == "sentiment_z_score":
+                row[col] = f"{sent_z:.6f}"
+            elif col == "vix_price":
+                row[col] = f"{vix:.6f}"
+            elif col in analyze.BINARY_FEATURES:
+                row[col] = "1" if rng.random() < 0.3 else "0"
+            else:
+                row[col] = f"{float(rng.normal(0.0, 1.0)):.6f}"
+        rows.append(row)
+
+    dataset = analyze.parse_features_dataset(rows)
+    res = analyze.run_meta_labeling_analysis(
+        dataset,
+        candidate_threshold=35.0,
+        cooldown_bars=1,
+        train_days=28,
+        test_days=14,
+        embargo_hours=6,
+        n_repeats=5,
+        seed=11,
+    )
+    assert res["status"] == "ok"
+    assert res["logistic_oos"]["auc"] is not None
+    assert res["logistic_oos"]["auc"] > 0.72
+    by_slice = {c["slice"]: c for c in res["comparisons"]}
+    cand = by_slice["candidates_v3>=35"]
+    meta_55 = by_slice["meta_logistic_p>=0.55"]
+    assert meta_55["count"] > 0
+    assert meta_55["hit_rate"] > cand["hit_rate"]
+    assert meta_55["portfolio"]["total_return_pct"] > cand["portfolio"]["total_return_pct"]
+    assert res["permutation_importance"][0]["feature"] in ("sentiment_z_score", "vix_price")

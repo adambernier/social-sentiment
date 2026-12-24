@@ -32,7 +32,21 @@ python3 ml-research/analyze.py \
   --json-out ml-research/reports/latest.json
 ```
 
-Optional flags: `--train-days 42 --test-days 14 --embargo-hours 6 --repeats 20`.
+Optional flags: `--train-days 42 --test-days 14 --embargo-hours 6 --repeats 20 --meta-threshold 35 --cooldown-bars 4`.
+
+### Running in Docker with optional EBM (`interpret`)
+
+On hosts without Python ML packages installed:
+
+```bash
+docker run --rm -v "$PWD:/work" -w /work python:3.11-slim bash -lc \
+  'pip install -q numpy interpret && python3 ml-research/analyze.py \
+    --features ml-research/data/features.csv \
+    --calibration ml-research/data/calibration.csv \
+    --meta-threshold 35 \
+    --report-out ml-research/reports/latest.md \
+    --json-out ml-research/reports/latest.json'
+```
 
 ## Optional: Interactive Notebook & EBM (Explainable Boosting Machines)
 
