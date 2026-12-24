@@ -61,7 +61,8 @@ function formatTooltip(item: LeaderboardEntry): string {
     );
   }
   if (typeof item.trailing_lead_r === "number") {
-    parts.push(`28d lead r = ${item.trailing_lead_r >= 0 ? "+" : ""}${item.trailing_lead_r.toFixed(2)}`);
+    const rounded = Math.abs(item.trailing_lead_r) < 0.005 ? 0 : item.trailing_lead_r;
+    parts.push(`28d lead r = ${rounded > 0 ? "+" : ""}${rounded.toFixed(2)}`);
   }
   if (typeof item.expected_6h_range_pct === "number") {
     let volStr = `Pred 6h: ${item.expected_6h_range_pct.toFixed(1)}%`;
@@ -417,11 +418,19 @@ export default function TickerActivity({ state, setters }: DashboardDataProps) {
                       </div>
                     </td>
                     <td className="py-2 px-2">
-                      {typeof leadR === "number" ? (
-                        <span className={cn("font-semibold", leadR >= 0.1 ? "text-emerald-400" : leadR < 0 ? "text-rose-400/80" : "text-slate-400")}>
-                          {leadR >= 0 ? "+" : ""}{leadR.toFixed(2)}
-                        </span>
-                      ) : (
+                      {typeof leadR === "number" ? (() => {
+                        const rounded = Math.abs(leadR) < 0.005 ? 0 : leadR;
+                        return (
+                          <span
+                            className={cn(
+                              "font-semibold",
+                              rounded >= 0.1 ? "text-emerald-400" : rounded < 0 ? "text-rose-400/80" : "text-slate-400"
+                            )}
+                          >
+                            {rounded > 0 ? "+" : ""}{rounded.toFixed(2)}
+                          </span>
+                        );
+                      })() : (
                         <span className="text-slate-500">—</span>
                       )}
                     </td>
