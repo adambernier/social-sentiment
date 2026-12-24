@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # Full history so PR diff mode can resolve the merge-base
-      - uses: adambernier/aegis-ci@5dce61767d634cd9837507d34485e2f93df82c30 # v0.8.0
+      - uses: adambernier/aegis-ci@e9d8e395513e6792a5ea313187faf3b2e8077c6f # v0.8.2
         with:
           fail-on: high
           upload-sarif: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
