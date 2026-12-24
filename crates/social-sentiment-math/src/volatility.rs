@@ -121,14 +121,21 @@ pub struct VolatilityModelWeights {
 }
 
 impl Default for VolatilityModelWeights {
-    /// Conservative prior weights calibrated from the 9,498-bar empirical distribution.
-    /// Replace at runtime via `VOLATILITY_MODEL_PATH` exported from `ml-research/analyze.py`.
+    /// Calibrated weights from the 180-day empirical dataset (9,486 bars;
+    /// purged walk-forward OOS R² 0.4977, Spearman 0.7173).
+    /// Override at runtime via `VOLATILITY_MODEL_PATH` exported from `ml-research/analyze.py`.
     fn default() -> Self {
         Self {
-            intercept: 1.54,
-            means: [0.0095, 0.08, 0.66, 2.8, 30.0, 0.05, 0.30, 0.70],
-            stds: [0.0055, 0.20, 0.47, 3.2, 45.0, 0.45, 0.35, 0.80],
-            coefs: [0.46, 0.10, 0.09, 0.04, 0.06, -0.05, 0.04, 0.04],
+            intercept: 1.608832,
+            means: [
+                0.009582, 0.019358, 0.66382, 3.191455, 32.621461, 0.100511, 0.497866, 0.566386,
+            ],
+            stds: [
+                0.005615, 0.099227, 0.472401, 3.845293, 56.846883, 0.589637, 0.3334, 0.460131,
+            ],
+            coefs: [
+                0.385976, 0.025855, 0.056001, 0.027305, 0.057864, -0.019289, 0.011045, -0.012796,
+            ],
         }
     }
 }
