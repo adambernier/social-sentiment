@@ -113,6 +113,18 @@ export interface ConformalCalibrationSummary {
 }
 export interface ClosedRegion { start: string; end: string; }
 export interface LagSweepValue { lag: number; r: number; }
+export interface VolatilityForecast {
+  expected6hRangePct: number;
+  expected6hMoveDollars: number | null;
+  trailingExpected6hPct: number | null;
+  volExpansionRatio: number | null;
+  regime: "low" | "normal" | "elevated" | "extreme";
+  regimeLabel: string;
+  color: "sky" | "slate" | "amber" | "rose";
+  drivers: string[];
+  modelSource: string;
+}
+
 export interface CorrelationData {
   data: CorrelationBucket[]; closedRegions: ClosedRegion[];
   supportPrice: number; supportPct: number; resistancePrice: number; resistancePct: number;
@@ -121,6 +133,7 @@ export interface CorrelationData {
   nextEarnings?: EarningsInfo | null;
   recentSecFilings?: SecFilingSummary[];
   conformalCalibration?: ConformalCalibrationSummary | null;
+  volatilityForecast?: VolatilityForecast | null;
 }
 
 export interface GlobalLagRelationship {

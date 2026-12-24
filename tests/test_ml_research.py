@@ -301,3 +301,47 @@ def test_meta_labeling_improves_candidate_hit_rate_and_portfolio():
     assert meta_55["hit_rate"] > cand["hit_rate"]
     assert meta_55["portfolio"]["total_return_pct"] > cand["portfolio"]["total_return_pct"]
     assert res["permutation_importance"][0]["feature"] in ("sentiment_z_score", "vix_price")
+
+
+def test_compact_vol_weights_export_schema(tmp_path: Path):
+    rows = _make_synthetic_feature_rows(260)
+    rng = np.random.default_rng(77)
+    for r in rows:
+        hv = float(np.clip(0.010 + rng.normal(0.0, 0.004), 0.002, 0.030))
+        r["hourly_volatility"] = f"{hv:.6f}"
+        range_pct = max(0.2, math.exp(1.1 + 65.0 * hv + float(rng.normal(0.0, 0.08))) - 1.0)
+        r["forward_realized_range_pct"] = f"{range_pct:.4f}"
+    feat_csv = tmp_path / "features.csv"
+    with feat_csv.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    weights_out = tmp_path / "vol_model.json"
+    subprocess.run(
+        [
+            sys.executable,
+            str(ANALYZE_PATH),
+            "--features",
+            str(feat_csv),
+            "--train-days",
+            "20",
+            "--test-days",
+            "10",
+            "--repeats",
+            "2",
+            "--export-vol-weights",
+            str(weights_out),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(weights_out.read_text(encoding="utf-8"))
+    assert len(payload["feature_names"]) == 8
+    assert len(payload["means"]) == 8
+    assert len(payload["stds"]) == 8
+    assert len(payload["coefs"]) == 8
+    assert all(s > 0.0 for s in payload["stds"])
+    assert math.isfinite(payload["intercept"])
+    assert payload["oos_r2"] is not None and payload["oos_r2"] > 0.5

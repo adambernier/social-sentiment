@@ -166,6 +166,78 @@ export default function OpportunityScanner({ state }: DashboardDataProps) {
               <p className="text-xs text-slate-400 leading-relaxed font-medium">{opp.description}</p>
             </div>
 
+            {correlationData.volatilityForecast && (() => {
+              const vf = correlationData.volatilityForecast;
+              const volThemeMap: Record<string, string> = {
+                sky: "bg-sky-500/10 text-sky-300 border-sky-500/25",
+                slate: "bg-slate-700/40 text-slate-300 border-white/10",
+                amber: "bg-amber-500/15 text-amber-300 border-amber-500/30",
+                rose: "bg-rose-500/15 text-rose-300 border-rose-500/30",
+              };
+              const volBadge = volThemeMap[vf.color] || volThemeMap.slate;
+              return (
+                <div className="bg-slate-950/50 border border-white/5 rounded-xl p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[9px] font-bold text-slate-500 uppercase tracking-wider">
+                      Expected 6h Move
+                    </span>
+                    <span
+                      className={cn(
+                        "text-[9px] font-bold px-1.5 py-0.5 rounded border uppercase tracking-wider",
+                        volBadge
+                      )}
+                      title={`8-feature Ridge volatility model (${vf.modelSource})`}
+                    >
+                      {vf.regimeLabel}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline justify-between gap-2 tabular-nums">
+                    <div className="flex items-baseline gap-2">
+                      <span className="text-lg font-black text-white">
+                        {vf.expected6hRangePct.toFixed(1)}%
+                      </span>
+                      {vf.expected6hMoveDollars != null && (
+                        <span className="text-xs font-semibold text-slate-400">
+                          ~${vf.expected6hMoveDollars.toFixed(2)} range
+                        </span>
+                      )}
+                    </div>
+                    {vf.volExpansionRatio != null && (
+                      <span
+                        className={cn(
+                          "text-[11px] font-bold",
+                          vf.volExpansionRatio >= 1.15
+                            ? "text-amber-300"
+                            : vf.volExpansionRatio <= 0.85
+                              ? "text-sky-300"
+                              : "text-slate-400"
+                        )}
+                        title={
+                          vf.trailingExpected6hPct != null
+                            ? `vs ${vf.trailingExpected6hPct.toFixed(1)}% trailing 6h baseline`
+                            : undefined
+                        }
+                      >
+                        {vf.volExpansionRatio.toFixed(2)}× baseline
+                      </span>
+                    )}
+                  </div>
+                  {vf.drivers.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {vf.drivers.slice(0, 3).map((driver) => (
+                        <span
+                          key={driver}
+                          className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-slate-900/80 border border-white/5 text-slate-300"
+                        >
+                          {driver}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             <div className="space-y-2">
               <div className="text-[9px] font-bold text-slate-500 uppercase tracking-wider mb-2">Signal Checklist</div>
               {checklistItems.map((item) => (

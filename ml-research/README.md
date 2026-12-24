@@ -32,7 +32,9 @@ python3 ml-research/analyze.py \
   --json-out ml-research/reports/latest.json
 ```
 
-Optional flags: `--train-days 42 --test-days 14 --embargo-hours 6 --repeats 20 --meta-threshold 35 --cooldown-bars 4`.
+Optional flags: `--train-days 42 --test-days 14 --embargo-hours 6 --repeats 20 --meta-threshold 35 --cooldown-bars 4 --export-vol-weights ml-research/reports/vol_model.json`.
+
+To deploy calibrated 6h volatility weights into `api-service`, mount the exported JSON and set `VOLATILITY_MODEL_PATH` in `.env` (otherwise `api-service` uses built-in default weights).
 
 ### Running in Docker with optional EBM (`interpret`)
 

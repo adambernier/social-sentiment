@@ -29,8 +29,66 @@ use tokio::sync::{broadcast, RwLock};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing::{error, info, warn};
 
+use social_sentiment_math::{
+    scoring::refine_strategy_with_volatility,
+    volatility::{
+        predict_6h_volatility, VolatilityForecastInputs, VolatilityModelWeights, VOL_FEATURE_COUNT,
+    },
+};
+
 const DEFAULT_STATS_CACHE_TTL_SECONDS: u64 = 15;
 const DEFAULT_CONFORMAL_CACHE_TTL_SECONDS: u64 = 600;
+
+#[derive(Debug, Deserialize)]
+struct VolatilityModelFile {
+    intercept: f64,
+    means: Vec<f64>,
+    stds: Vec<f64>,
+    coefs: Vec<f64>,
+}
+
+fn load_volatility_model_from_json(raw: &str) -> Option<VolatilityModelWeights> {
+    let parsed: VolatilityModelFile = serde_json::from_str(raw).ok()?;
+    if parsed.means.len() != VOL_FEATURE_COUNT
+        || parsed.stds.len() != VOL_FEATURE_COUNT
+        || parsed.coefs.len() != VOL_FEATURE_COUNT
+    {
+        return None;
+    }
+    let weights = VolatilityModelWeights {
+        intercept: parsed.intercept,
+        means: parsed.means.try_into().ok()?,
+        stds: parsed.stds.try_into().ok()?,
+        coefs: parsed.coefs.try_into().ok()?,
+    };
+    weights.is_valid().then_some(weights)
+}
+
+fn load_volatility_model_from_env() -> (VolatilityModelWeights, &'static str) {
+    let Some(path) = std::env::var("VOLATILITY_MODEL_PATH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return (VolatilityModelWeights::default(), "default");
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => match load_volatility_model_from_json(&raw) {
+            Some(weights) => {
+                info!(path = %path, "loaded calibrated 6h volatility model weights");
+                (weights, "calibrated_file")
+            }
+            None => {
+                warn!(path = %path, "invalid volatility model file; falling back to default weights");
+                (VolatilityModelWeights::default(), "default")
+            }
+        },
+        Err(error) => {
+            warn!(path = %path, %error, "failed to read volatility model file; falling back to default weights");
+            (VolatilityModelWeights::default(), "default")
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct TtlCache<T> {
@@ -107,6 +165,8 @@ pub(crate) struct AppState {
     conformal_cache: TtlCache<conformal_cal::ConformalCalibrationSnapshot>,
     pub(crate) conformal_sentiment_cache: conformal_cal::ConformalSentimentCache,
     pub(crate) ledger_config: signal_ledger::SignalLedgerConfig,
+    pub(crate) vol_model: VolatilityModelWeights,
+    pub(crate) vol_model_source: &'static str,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -352,6 +412,25 @@ struct LagSweepValue {
     r: f64,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct VolatilityForecastResponse {
+    #[serde(rename = "expected6hRangePct")]
+    expected_6h_range_pct: f64,
+    #[serde(rename = "expected6hMoveDollars")]
+    expected_6h_move_dollars: Option<f64>,
+    #[serde(rename = "trailingExpected6hPct")]
+    trailing_expected_6h_pct: Option<f64>,
+    #[serde(rename = "volExpansionRatio")]
+    vol_expansion_ratio: Option<f64>,
+    regime: String,
+    #[serde(rename = "regimeLabel")]
+    regime_label: String,
+    color: String,
+    drivers: Vec<String>,
+    #[serde(rename = "modelSource")]
+    model_source: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct OpportunityResponse {
     score: f64,
@@ -409,6 +488,8 @@ struct CorrelationResponse {
         skip_serializing_if = "Option::is_none"
     )]
     conformal_calibration: Option<conformal_cal::ConformalCalibrationSummary>,
+    #[serde(rename = "volatilityForecast", skip_serializing_if = "Option::is_none")]
+    volatility_forecast: Option<VolatilityForecastResponse>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1585,9 +1666,15 @@ struct BucketAccum {
     news_weighted_signal: f64,
     social_total_weighted: f64,
     social_weighted_signal: f64,
+    catalyst_posts: i64,
     high_price: Option<f64>,
     low_price: Option<f64>,
     volume: Option<f64>,
+}
+
+struct TimelineEvaluation {
+    opportunity: Option<OpportunityResponse>,
+    volatility_forecast: Option<VolatilityForecastResponse>,
 }
 
 fn causal_lead_correlation(
@@ -1646,17 +1733,23 @@ fn days_to_next_earnings(
 /// volatility, CI-gated opportunity scores, open-session cooldown, and volatility-scaled
 /// triple-barrier evaluations across `buckets` (warmup + display).
 ///
-/// Returns the latest bucket's `OpportunityResponse`.
+/// Returns the latest bucket's `OpportunityResponse` and `VolatilityForecastResponse`.
+#[allow(clippy::too_many_arguments)]
 fn evaluate_signal_timeline(
     buckets: &mut [CorrelationBucket],
     accum: &[BucketAccum],
     vix_history: &[(DateTime<Utc>, f64)],
     pe_history: &[(DateTime<Utc>, SectorRelativeScore)],
     earnings_calendar: &[(chrono::NaiveDate, Option<String>)],
-) -> Option<OpportunityResponse> {
+    vol_model: &VolatilityModelWeights,
+    vol_model_source: &str,
+) -> TimelineEvaluation {
     let n = buckets.len();
     if n == 0 {
-        return None;
+        return TimelineEvaluation {
+            opportunity: None,
+            volatility_forecast: None,
+        };
     }
 
     // 1. Raw per-hour sentiment + finite-sample CIs + Kish effective sample size
@@ -1772,6 +1865,7 @@ fn evaluate_signal_timeline(
     // 5. Point-in-time v3 multi-factor opportunity scoring (causal z-score, RVOL, news/social consensus)
     let mut raw_buy = vec![false; n];
     let mut last_opp = None;
+    let mut last_vol_forecast = None;
     let mut prior_active_sent: std::collections::VecDeque<f64> =
         std::collections::VecDeque::with_capacity(BASELINE_Z_WINDOW_HOURS + 1);
     let mut prior_vol_by_et_hour: std::collections::HashMap<u32, std::collections::VecDeque<f64>> =
@@ -1843,13 +1937,48 @@ fn evaluate_signal_timeline(
         raw_buy[i] = opp.class.is_buy_signal();
 
         if i + 1 == n {
+            let vol_fc = predict_6h_volatility(
+                &VolatilityForecastInputs {
+                    hourly_volatility: trailing_vol[i],
+                    days_to_earnings,
+                    has_catalyst_topic: accum[i].catalyst_posts > 0,
+                    price: raw_prices[i],
+                    resistance: bucket_res,
+                    hourly_atr: trailing_atr[i],
+                    effective_sample_size: eff_sizes[i],
+                    news_sentiment,
+                    social_sentiment,
+                    sentiment_z_score: sentiment_z,
+                },
+                vol_model,
+            );
+            let refined_strategy = refine_strategy_with_volatility(
+                opp.class,
+                pit_vix,
+                vol_fc.as_ref().map(|fc| fc.regime),
+            );
             last_opp = Some(OpportunityResponse {
                 score: opp.score,
                 classification: opp.classification.to_string(),
                 color: opp.color.to_string(),
-                strategy: opp.strategy.to_string(),
-                description: opp.description.to_string(),
+                strategy: refined_strategy.as_str().to_string(),
+                description: refined_strategy.description().to_string(),
                 checklist: opp.checklist_strings(),
+            });
+            last_vol_forecast = vol_fc.map(|fc| VolatilityForecastResponse {
+                expected_6h_range_pct: fc.expected_6h_range_pct,
+                expected_6h_move_dollars: fc.expected_6h_move_dollars,
+                trailing_expected_6h_pct: fc.trailing_expected_6h_pct,
+                vol_expansion_ratio: fc.vol_expansion_ratio,
+                regime: fc.regime.as_str().to_string(),
+                regime_label: fc.regime.label().to_string(),
+                color: fc.regime.color().to_string(),
+                drivers: fc
+                    .drivers
+                    .into_iter()
+                    .map(|d| d.as_str().to_string())
+                    .collect(),
+                model_source: vol_model_source.to_string(),
             });
         }
 
@@ -1910,7 +2039,10 @@ fn evaluate_signal_timeline(
         buckets[i].signal_horizon_bars = Some(TRIPLE_BARRIER_HORIZON_OPEN_BARS);
     }
 
-    last_opp
+    TimelineEvaluation {
+        opportunity: last_opp,
+        volatility_forecast: last_vol_forecast,
+    }
 }
 
 fn lagged_correlations(buckets: &[CorrelationBucket]) -> (f64, i32, Vec<LagSweepValue>) {
@@ -1968,7 +2100,9 @@ const HOT_POSTS_HOURLY_SQL: &str = r#"
         COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION
             AS social_total_weighted,
         COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION
-            AS social_weighted_signal
+            AS social_weighted_signal,
+        COALESCE(SUM(CASE WHEN p.topic_label IN ('Earnings & Guidance', 'M&A & Partnerships', 'Management & Insider', 'Product & Tech', 'Macro & Regulation') THEN 1 ELSE 0 END), 0)::BIGINT
+            AS catalyst_posts
     FROM posts AS p
     CROSS JOIN LATERAL (
         SELECT
@@ -2296,7 +2430,9 @@ async fn correlation_handler(
                     COALESCE(SUM(weight_sum) FILTER (WHERE platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::double precision
                         AS social_total_weighted,
                     COALESCE(SUM(weighted_signal_sum) FILTER (WHERE platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::double precision
-                        AS social_weighted_signal
+                        AS social_weighted_signal,
+                    COALESCE(SUM(post_count) FILTER (WHERE topic_label IN ('Earnings & Guidance', 'M&A & Partnerships', 'Management & Insider', 'Product & Tech', 'Macro & Regulation')), 0)::bigint
+                        AS catalyst_posts
                 FROM hourly_sentiment_facts
                 WHERE symbol = $1 AND bucket_hour >= $2
                   AND ($3::TEXT IS NULL OR platform = $3)
@@ -2330,7 +2466,8 @@ async fn correlation_handler(
                     0.0::double precision AS news_total_weighted,
                     0.0::double precision AS news_weighted_signal,
                     0.0::double precision AS social_total_weighted,
-                    0.0::double precision AS social_weighted_signal
+                    0.0::double precision AS social_weighted_signal,
+                    0::bigint AS catalyst_posts
                 FROM hourly_sentiment_agg AS legacy
                 WHERE legacy.symbol = $1
                   AND legacy.bucket_hour >= $2
@@ -2358,6 +2495,7 @@ async fn correlation_handler(
                 news_weighted_signal,
                 social_total_weighted,
                 social_weighted_signal,
+                catalyst_posts,
                 (weighted_signal_sum / NULLIF(total_weighted, 0))::double precision AS sentiment_index
             FROM canonical
             UNION ALL
@@ -2378,6 +2516,7 @@ async fn correlation_handler(
                 news_weighted_signal,
                 social_total_weighted,
                 social_weighted_signal,
+                catalyst_posts,
                 (weighted_signal_sum / NULLIF(total_weighted, 0))::double precision AS sentiment_index
             FROM legacy
             ORDER BY bucket_hour
@@ -2679,6 +2818,7 @@ async fn correlation_handler(
             news_weighted_signal: 0.0,
             social_total_weighted: 0.0,
             social_weighted_signal: 0.0,
+            catalyst_posts: 0,
             high_price: None,
             low_price: None,
             volume: None,
@@ -2826,6 +2966,7 @@ async fn correlation_handler(
             accum[idx].news_weighted_signal = row.get("news_weighted_signal");
             accum[idx].social_total_weighted = row.get("social_total_weighted");
             accum[idx].social_weighted_signal = row.get("social_weighted_signal");
+            accum[idx].catalyst_posts = row.get("catalyst_posts");
         }
     }
 
@@ -2850,19 +2991,24 @@ async fn correlation_handler(
             accum[idx].news_weighted_signal += row.get::<f64, _>("news_weighted_signal");
             accum[idx].social_total_weighted += row.get::<f64, _>("social_total_weighted");
             accum[idx].social_weighted_signal += row.get::<f64, _>("social_weighted_signal");
+            accum[idx].catalyst_posts += row.get::<i64, _>("catalyst_posts");
         }
     }
 
     // 4. Evaluate decayed sentiment, fixed SMA/MACD, trailing S/R, volatility,
     //    causal 28d z-score & RVOL, point-in-time v3 opportunity scores, cooldown,
     //    and triple-barrier outcomes.
-    let current_opp = evaluate_signal_timeline(
+    let timeline_eval = evaluate_signal_timeline(
         &mut full_buckets,
         &accum,
         &vix_history,
         &pe_history,
         &earnings_calendar,
+        &state.vol_model,
+        state.vol_model_source,
     );
+    let current_opp = timeline_eval.opportunity;
+    let volatility_forecast = timeline_eval.volatility_forecast;
 
     // 5. Trim warmup prefix to return exactly the requested display window (`hours + 1`)
     let display_start = full_buckets.len().saturating_sub(hours as usize + 1);
@@ -3051,6 +3197,7 @@ async fn correlation_handler(
         next_earnings,
         recent_sec_filings,
         conformal_calibration,
+        volatility_forecast,
     }))
 }
 
@@ -3176,6 +3323,7 @@ async fn main() -> Result<()> {
     let cache_ttl = stats_cache_ttl_from_env();
     let conformal_ttl = conformal_cache_ttl_from_env();
     let ledger_config = signal_ledger::SignalLedgerConfig::from_env();
+    let (vol_model, vol_model_source) = load_volatility_model_from_env();
     let state = AppState {
         pool,
         post_events,
@@ -3187,6 +3335,8 @@ async fn main() -> Result<()> {
         conformal_cache: TtlCache::new(conformal_ttl),
         conformal_sentiment_cache: conformal_cal::ConformalSentimentCache::new(),
         ledger_config: ledger_config.clone(),
+        vol_model,
+        vol_model_source,
     };
     if ledger_config.ledger_enabled {
         signal_ledger::spawn_signal_ledger_loop(state.clone());
@@ -3291,6 +3441,7 @@ mod tests {
                 news_weighted_signal: if pos > 0 { 1.8 * sig_mean } else { 0.0 },
                 social_total_weighted: if n > 0.0 { n * w } else { 0.0 },
                 social_weighted_signal: if n > 0.0 { n * w * sig_mean } else { 0.0 },
+                catalyst_posts: if i % 24 == 12 { 1 } else { 0 },
                 high_price: Some(price + 0.5),
                 low_price: Some((price - 0.5).max(0.01)),
                 volume: is_open.then_some(1_000_000.0 + (i % 7) as f64 * 100_000.0),
@@ -3355,12 +3506,15 @@ mod tests {
         let len_168 = (168 + SIGNAL_WARMUP_HOURS) as usize + 1;
         let offset_168 = total - len_168;
         let mut b_168 = full_buckets[offset_168..].to_vec();
+        let default_vol = super::VolatilityModelWeights::default();
         evaluate_signal_timeline(
             &mut b_168,
             &full_accum[offset_168..],
             &vix_hist,
             &pe_hist,
             &[],
+            &default_vol,
+            "default",
         );
         let display_168 = b_168.split_off(b_168.len() - 169);
 
@@ -3374,6 +3528,8 @@ mod tests {
             &vix_hist,
             &pe_hist,
             &[],
+            &default_vol,
+            "default",
         );
         let display_24 = b_24.split_off(b_24.len() - 25);
 
@@ -3455,6 +3611,31 @@ mod tests {
 
         assert!(HOT_POSTS_HOURLY_SQL.contains("GROUP BY date_trunc('hour', p.timestamp, 'UTC')"));
         assert!(HOT_POSTS_HOURLY_SQL.contains("weighted_signal_sum"));
+        assert!(HOT_POSTS_HOURLY_SQL.contains("catalyst_posts"));
+    }
+
+    #[test]
+    fn loads_valid_volatility_model_json_and_rejects_invalid() {
+        let valid_json = r#"{
+            "intercept": 1.5,
+            "means": [0.01, 0.1, 0.5, 2.0, 20.0, 0.0, 0.2, 0.5],
+            "stds": [0.005, 0.2, 0.5, 1.5, 10.0, 0.4, 0.2, 0.5],
+            "coefs": [0.4, 0.1, 0.08, 0.03, 0.05, -0.04, 0.03, 0.02]
+        }"#;
+        let parsed = super::load_volatility_model_from_json(valid_json).unwrap();
+        assert!((parsed.intercept - 1.5).abs() < 1e-12);
+        assert_eq!(parsed.coefs[0], 0.4);
+
+        let bad_std = r#"{
+            "intercept": 1.5,
+            "means": [0.01, 0.1, 0.5, 2.0, 20.0, 0.0, 0.2, 0.5],
+            "stds": [0.0, 0.2, 0.5, 1.5, 10.0, 0.4, 0.2, 0.5],
+            "coefs": [0.4, 0.1, 0.08, 0.03, 0.05, -0.04, 0.03, 0.02]
+        }"#;
+        assert!(super::load_volatility_model_from_json(bad_std).is_none());
+
+        let wrong_len = r#"{"intercept": 1.5, "means": [0.0], "stds": [1.0], "coefs": [0.1]}"#;
+        assert!(super::load_volatility_model_from_json(wrong_len).is_none());
         assert!(HOT_POSTS_HOURLY_SQL.contains("signal_sq_sum"));
         assert!(HOT_POSTS_HOURLY_SQL.contains("total_weight_sq"));
         assert!(HOT_POSTS_HOURLY_SQL.contains("p.source_tier"));

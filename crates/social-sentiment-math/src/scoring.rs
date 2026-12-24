@@ -2,6 +2,7 @@
 
 use crate::market::SectorRelativeScore;
 use crate::timeseries::sqrt_nonneg;
+use crate::volatility::VolatilityRegime;
 
 /// Support proximity band around the support price (`±2.5%`).
 pub const SUPPORT_NEAR_BAND: f64 = 0.025;
@@ -934,6 +935,42 @@ pub fn compute_opportunity_v3(inputs: &OpportunityV3Inputs) -> OpportunityResult
         strategy: strategy_kind.as_str(),
         description: strategy_kind.description(),
         items,
+    }
+}
+
+/// Refine an options/equity strategy recommendation using single-stock 6-hour
+/// predicted volatility regime alongside market-wide `VIX`.
+pub fn refine_strategy_with_volatility(
+    class: OpportunityClass,
+    vix_price: Option<f64>,
+    vol_regime: Option<VolatilityRegime>,
+) -> OpportunityStrategy {
+    let vix = vix_price.filter(|v| v.is_finite()).unwrap_or(15.0);
+    let high_single_stock = matches!(
+        vol_regime,
+        Some(VolatilityRegime::Elevated | VolatilityRegime::Extreme)
+    );
+    let low_single_stock = matches!(vol_regime, Some(VolatilityRegime::Low));
+
+    match class {
+        OpportunityClass::StrongBuy | OpportunityClass::Accumulate => {
+            if high_single_stock || vix > 22.0 {
+                OpportunityStrategy::SellPutCreditSpreads
+            } else if (low_single_stock && vix < 18.0) || (vol_regime.is_none() && vix < 15.0) {
+                OpportunityStrategy::LongCallOption
+            } else {
+                OpportunityStrategy::LongSharesOrBullCallSpread
+            }
+        }
+        OpportunityClass::HoldNeutral => OpportunityStrategy::HoldOrSellCoveredCalls,
+        OpportunityClass::NoSetup => OpportunityStrategy::StandAside,
+        OpportunityClass::CautionOverbought => {
+            if high_single_stock || vix > 22.0 {
+                OpportunityStrategy::SellCallCreditSpreads
+            } else {
+                OpportunityStrategy::ProtectLongsOrBuyPuts
+            }
+        }
     }
 }
 
@@ -2424,6 +2461,40 @@ mod kani_proofs {
             evaluate_signal_quality_with_threshold(true, Some(curr), threshold, &[fp1, fp2_higher]);
         if q == SignalQuality::Good {
             assert_eq!(q_higher, SignalQuality::Good);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_refine_strategy_preserves_directional_polarity() {
+        let class = match kani::any::<u8>() % 5 {
+            0 => OpportunityClass::StrongBuy,
+            1 => OpportunityClass::Accumulate,
+            2 => OpportunityClass::HoldNeutral,
+            3 => OpportunityClass::NoSetup,
+            _ => OpportunityClass::CautionOverbought,
+        };
+        let vix = if kani::any() { Some(kani::any()) } else { None };
+        let regime = match kani::any::<u8>() % 5 {
+            0 => Some(VolatilityRegime::Low),
+            1 => Some(VolatilityRegime::Normal),
+            2 => Some(VolatilityRegime::Elevated),
+            3 => Some(VolatilityRegime::Extreme),
+            _ => None,
+        };
+        let strat = refine_strategy_with_volatility(class, vix, regime);
+        match class {
+            OpportunityClass::StrongBuy | OpportunityClass::Accumulate => {
+                assert!(strat.is_bullish());
+            }
+            OpportunityClass::CautionOverbought => {
+                assert!(strat.is_bearish());
+            }
+            OpportunityClass::HoldNeutral => {
+                assert_eq!(strat, OpportunityStrategy::HoldOrSellCoveredCalls);
+            }
+            OpportunityClass::NoSetup => {
+                assert_eq!(strat, OpportunityStrategy::StandAside);
+            }
         }
     }
 }

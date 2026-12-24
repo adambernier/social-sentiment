@@ -99,6 +99,17 @@ META_FEATURE_COLUMNS: list[str] = [
     "trailing_lead_r",
 ]
 
+COMPACT_VOL_FEATURE_NAMES: list[str] = [
+    "hourly_volatility",
+    "earnings_proximity",
+    "has_catalyst_topic",
+    "resistance_distance_atr",
+    "effective_sample_size",
+    "news_sentiment",
+    "abs_news_social_divergence",
+    "abs_sentiment_z",
+]
+
 
 def _parse_iso_ts(raw: str) -> float:
     text = raw.strip()
@@ -1040,6 +1051,131 @@ def run_volatility_analysis(
     return {
         "realized_range_pct_log1p": abs_range,
         "vol_surprise_ratio_log": vol_surprise,
+        "compact_8_feature_model": fit_compact_volatility_model(
+            dataset,
+            train_days=train_days,
+            test_days=test_days,
+            embargo_hours=embargo_hours,
+        ),
+    }
+
+
+def _build_compact_vol_matrix(dataset: dict[str, Any], mask: np.ndarray) -> np.ndarray:
+    """Build the exact 8-feature matrix matching `social_sentiment_math::volatility::VOL_FEATURE_NAMES`."""
+    idx = {name: j for j, name in enumerate(dataset["feature_names"])}
+    X = dataset["X"][mask]
+    n = X.shape[0]
+    out = np.full((n, len(COMPACT_VOL_FEATURE_NAMES)), np.nan, dtype=np.float64)
+
+    out[:, 0] = X[:, idx["hourly_volatility"]]
+
+    days = X[:, idx["days_to_earnings"]]
+    prox = np.where(
+        np.isfinite(days) & (days >= 0.0) & (days <= 30.0),
+        1.0 / (1.0 + days / 7.0),
+        0.0,
+    )
+    out[:, 1] = np.clip(prox, 0.0, 1.0)
+
+    cat = X[:, idx["has_catalyst_topic"]]
+    out[:, 2] = np.where(np.isfinite(cat) & (cat > 0.0), 1.0, 0.0)
+    out[:, 3] = X[:, idx["resistance_distance_atr"]]
+    out[:, 4] = X[:, idx["effective_sample_size"]]
+    out[:, 5] = X[:, idx["news_sentiment"]]
+    div = X[:, idx["news_social_divergence"]]
+    out[:, 6] = np.where(np.isfinite(div), np.abs(div), np.nan)
+    sz = X[:, idx["sentiment_z_score"]]
+    out[:, 7] = np.where(np.isfinite(sz), np.abs(sz), np.nan)
+    return out
+
+
+def fit_compact_volatility_model(
+    dataset: dict[str, Any],
+    train_days: int = 42,
+    test_days: int = 14,
+    embargo_hours: int = 6,
+    l2_lambda: float = 25.0,
+) -> dict[str, Any]:
+    """Fit & evaluate the compact 8-feature Ridge volatility model exportable to Rust."""
+    idx = {name: j for j, name in enumerate(dataset["feature_names"])}
+    range_raw = dataset["realized_range_pct"]
+    hv_raw = dataset["X"][:, idx["hourly_volatility"]] if len(range_raw) > 0 else np.empty(0)
+    mask = np.isfinite(range_raw) & (range_raw >= 0.0) & np.isfinite(hv_raw) & (hv_raw > 0.0)
+    n = int(np.sum(mask))
+    if n < 50:
+        return {"status": "insufficient_data", "n_rows": n}
+
+    X_c = _build_compact_vol_matrix(dataset, mask)
+    y_raw = range_raw[mask]
+    y_c = np.log1p(y_raw)
+    ts_c = dataset["timestamps_s"][mask]
+    res_c = dataset["resolved_s"][mask]
+
+    def _fit_std(X_in: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        means = np.zeros(X_in.shape[1], dtype=np.float64)
+        stds = np.ones(X_in.shape[1], dtype=np.float64)
+        for j in range(X_in.shape[1]):
+            col = X_in[:, j]
+            fin = col[np.isfinite(col)]
+            if fin.size > 0:
+                means[j] = float(np.mean(fin))
+                s = float(np.std(fin))
+                stds[j] = s if s > 1e-8 else 1.0
+        return means, stds
+
+    def _transform_std(X_in: np.ndarray, means: np.ndarray, stds: np.ndarray) -> np.ndarray:
+        imp = np.where(np.isfinite(X_in), X_in, means)
+        return np.clip((imp - means) / stds, -4.0, 4.0)
+
+    folds = build_purged_folds(ts_c, res_c, train_days, test_days, embargo_hours)
+    if not folds:
+        split_idx = int(n * 0.7)
+        val_start = ts_c[split_idx]
+        label_end = np.where(np.isfinite(res_c), res_c, ts_c + embargo_hours * 3600.0)
+        tr_idx = np.flatnonzero((np.arange(n) < split_idx) & (label_end < val_start))
+        te_idx = np.flatnonzero(np.arange(n) >= split_idx)
+        if tr_idx.size >= 20 and te_idx.size >= 5:
+            folds = [(tr_idx, te_idx)]
+
+    oos_idx_parts: list[np.ndarray] = []
+    oos_pred_parts: list[np.ndarray] = []
+    for tr_idx, te_idx in folds:
+        m, s = _fit_std(X_c[tr_idx])
+        model = fit_ridge(_transform_std(X_c[tr_idx], m, s), y_c[tr_idx], l2_lambda=l2_lambda)
+        oos_idx_parts.append(te_idx)
+        oos_pred_parts.append(predict_ridge(model, _transform_std(X_c[te_idx], m, s)))
+
+    oos_r2 = None
+    oos_mae = None
+    oos_sp = None
+    n_oos = 0
+    if oos_idx_parts:
+        oos_idx = np.concatenate(oos_idx_parts)
+        oos_pred = np.concatenate(oos_pred_parts)
+        y_oos = y_c[oos_idx]
+        n_oos = int(len(oos_idx))
+        oos_r2 = round(r2_score(y_oos, oos_pred), 4) if r2_score(y_oos, oos_pred) is not None else None
+        oos_mae = round(float(np.mean(np.abs(y_oos - oos_pred))), 5)
+        oos_sp = round(sp, 4) if (sp := spearman_corr(y_oos, oos_pred)) is not None else None
+
+    full_means, full_stds = _fit_std(X_c)
+    full_model = fit_ridge(_transform_std(X_c, full_means, full_stds), y_c, l2_lambda=l2_lambda)
+
+    return {
+        "status": "ok",
+        "version": 1,
+        "feature_names": list(COMPACT_VOL_FEATURE_NAMES),
+        "n_rows": n,
+        "n_oos": n_oos,
+        "n_folds": len(folds),
+        "l2_lambda": float(l2_lambda),
+        "oos_r2": oos_r2,
+        "oos_mae": oos_mae,
+        "oos_spearman": oos_sp,
+        "intercept": round(float(full_model.intercept), 6),
+        "means": [round(float(v), 6) for v in full_means],
+        "stds": [round(float(v), 6) for v in full_stds],
+        "coefs": [round(float(v), 6) for v in full_model.coef],
     }
 
 
@@ -1851,6 +1987,18 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             lines.append(f"| `{item['feature']}` | {dr2} |")
         lines.append("")
 
+    compact = report["volatility"].get("compact_8_feature_model")
+    if compact and compact.get("status") == "ok":
+        lines.extend(
+            [
+                "### Compact 8-Feature Production Volatility Model (Rust-Exportable)",
+                "",
+                f"- Rows: **{compact['n_rows']}** ({compact['n_oos']} OOS across **{compact['n_folds']}** folds, `lambda={compact['l2_lambda']}`)",
+                f"- OOS R²: **{compact['oos_r2']}**, MAE `{compact['oos_mae']}`, Spearman `{compact['oos_spearman']}`",
+                "",
+            ]
+        )
+
     cal = report.get("nlp_calibration")
     if cal:
         lines.extend(["## 3. NLP Probability Calibration", ""])
@@ -1978,6 +2126,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cooldown-bars", type=int, default=4, help="Per-symbol open-bar cooldown for meta-labeling comparisons (default: 4)")
     parser.add_argument("--report-out", type=Path, default=None, help="Write Markdown report to this path")
     parser.add_argument("--json-out", type=Path, default=None, help="Write full JSON report to this path")
+    parser.add_argument("--export-vol-weights", type=Path, default=None, help="Write compact 8-feature volatility model JSON for Rust api-service")
     return parser.parse_args(argv)
 
 
@@ -2037,6 +2186,26 @@ def main(argv: list[str] | None = None) -> int:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(f"Wrote JSON report to {args.json_out}", file=sys.stderr)
+
+    if args.export_vol_weights is not None:
+        compact = report["volatility"].get("compact_8_feature_model")
+        if not compact or compact.get("status") != "ok":
+            print("Skipping --export-vol-weights: insufficient data", file=sys.stderr)
+        else:
+            args.export_vol_weights.parent.mkdir(parents=True, exist_ok=True)
+            export_payload = {
+                "version": compact["version"],
+                "generated_at": report["generated_at"],
+                "feature_names": compact["feature_names"],
+                "oos_r2": compact["oos_r2"],
+                "oos_spearman": compact["oos_spearman"],
+                "intercept": compact["intercept"],
+                "means": compact["means"],
+                "stds": compact["stds"],
+                "coefs": compact["coefs"],
+            }
+            args.export_vol_weights.write_text(json.dumps(export_payload, indent=2), encoding="utf-8")
+            print(f"Wrote compact volatility weights to {args.export_vol_weights}", file=sys.stderr)
 
     return 0
 

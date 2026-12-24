@@ -370,6 +370,7 @@ services:
     - DISCORD_BOT_TOKEN=${DISCORD_BOT_TOKEN:-}
     - DISCORD_DM_USER_ID=${DISCORD_DM_USER_ID:-}
     - SITE_ADDRESS=${SITE_ADDRESS:-}
+    - VOLATILITY_MODEL_PATH=${VOLATILITY_MODEL_PATH:-}
     - RUST_LOG=${RUST_LOG:-info}
     depends_on:
       postgres:

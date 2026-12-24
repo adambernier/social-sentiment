@@ -20,3 +20,4 @@ pub mod scoring;
 pub mod symbols;
 pub mod timeseries;
 pub mod validation;
+pub mod volatility;
