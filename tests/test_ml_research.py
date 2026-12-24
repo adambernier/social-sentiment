@@ -307,9 +307,12 @@ def test_compact_vol_weights_export_schema(tmp_path: Path):
     rows = _make_synthetic_feature_rows(260)
     rng = np.random.default_rng(77)
     for r in rows:
-        hv = float(np.clip(0.010 + rng.normal(0.0, 0.004), 0.002, 0.030))
+        hv = float(np.clip(math.exp(-4.7 + rng.normal(0.0, 0.5)), 0.001, 0.050))
         r["hourly_volatility"] = f"{hv:.6f}"
-        range_pct = max(0.2, math.exp(1.1 + 65.0 * hv + float(rng.normal(0.0, 0.08))) - 1.0)
+        range_pct = max(
+            0.2,
+            math.exp(1.6 + 0.50 * (math.log(hv) + 4.7) + float(rng.normal(0.0, 0.08))) - 1.0,
+        )
         r["forward_realized_range_pct"] = f"{range_pct:.4f}"
     feat_csv = tmp_path / "features.csv"
     with feat_csv.open("w", encoding="utf-8", newline="") as handle:
@@ -338,6 +341,8 @@ def test_compact_vol_weights_export_schema(tmp_path: Path):
         check=True,
     )
     payload = json.loads(weights_out.read_text(encoding="utf-8"))
+    assert payload["version"] == 2
+    assert payload["feature_names"][0] == "log_hourly_volatility"
     assert len(payload["feature_names"]) == 8
     assert len(payload["means"]) == 8
     assert len(payload["stds"]) == 8

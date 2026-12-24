@@ -356,7 +356,8 @@ const CorrelationTooltip = ({
 };
 
 export default function CorrelationChart({ state, setters }: DashboardDataProps) {
-  const { symbol, hours, chartView, correlationData, showSR, selectedHour, hideExtended, hasHydrated } = state;
+  const { symbol, futureSymbol, hours, chartView, correlationData, showSR, selectedHour, hideExtended, hasHydrated } = state;
+  const futureLabel = futureSymbol ? `${futureSymbol} Futures` : "NQ=F Futures";
   const { setChartView, setSelectedHour, setHideExtended } = setters;
   const [showCiBand, setShowCiBand] = React.useState(false);
 
@@ -522,7 +523,7 @@ export default function CorrelationChart({ state, setters }: DashboardDataProps)
             </span>
           )}
         </div>
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs font-medium text-slate-400">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs font-medium text-slate-400">
           {chartView === "volume" ? (
             <>
               <div className="flex items-center gap-1"><div className="w-3 h-3 rounded-sm bg-emerald-500"></div> Positive</div>
@@ -542,7 +543,7 @@ export default function CorrelationChart({ state, setters }: DashboardDataProps)
           )}
           <div className="hidden sm:block h-4 w-px bg-slate-700 mx-1"></div>
           <div className="flex items-center gap-1"><div className="w-3 h-0.5 bg-[#fbbf24]"></div> {symbol} Price</div>
-          <div className="flex items-center gap-1"><div className="w-3 border-t-2 border-dashed border-[#8b5cf6]"></div> NQ Futures</div>
+          <div className="flex items-center gap-1"><div className="w-3 border-t-2 border-dashed border-[#8b5cf6]"></div> {futureLabel}</div>
           <div className="hidden sm:block h-4 w-px bg-slate-700 mx-1"></div>
           <div className="flex items-center gap-1" title="Buy signal hit — reached volatility-scaled profit barrier before stop-out within 6 trading hours">
             <svg width="13" height="13" viewBox="0 0 13 13" className="shrink-0">
@@ -608,8 +609,10 @@ export default function CorrelationChart({ state, setters }: DashboardDataProps)
           {showSR && (
             <>
               <div className="hidden sm:block h-4 w-px bg-slate-700 mx-1"></div>
-              <div className="flex items-center gap-1"><div className="w-3 border-t border-dashed border-[#10b981]"></div> Support</div>
-              <div className="flex items-center gap-1"><div className="w-3 border-t border-dashed border-[#f43f5e]"></div> Resistance</div>
+              <div className="flex items-center gap-3 whitespace-nowrap">
+                <div className="flex items-center gap-1"><div className="w-3 border-t border-dashed border-[#10b981]"></div> Support</div>
+                <div className="flex items-center gap-1"><div className="w-3 border-t border-dashed border-[#f43f5e]"></div> Resistance</div>
+              </div>
             </>
           )}
         </div>
@@ -708,7 +711,7 @@ export default function CorrelationChart({ state, setters }: DashboardDataProps)
               stroke="#fbbf24" strokeWidth={3} dot={<CustomizedOpportunityDot />} connectNulls={true} isAnimationActive={false}
             />
             <Line
-              yAxisId="right" type="monotone" dataKey="futurePct" name="NQ Futures"
+              yAxisId="right" type="monotone" dataKey="futurePct" name={futureLabel}
               stroke="#8b5cf6" strokeWidth={2} strokeDasharray="5 5" dot={false} connectNulls={true} isAnimationActive={false}
             />
             {showSR && correlationData.supportPrice > 0 && (

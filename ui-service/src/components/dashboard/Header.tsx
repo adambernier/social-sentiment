@@ -18,15 +18,15 @@ export default function Header({ state, setters, computed }: DashboardDataProps)
   };
 
   return (
-    <header className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-2">
-      <div className="flex items-center gap-3">
+    <header className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 pb-2">
+      <div className="flex items-center gap-3 shrink-0">
         <div className="flex items-end gap-1 p-2 bg-white/5 rounded-lg border border-white/10 backdrop-blur-sm shrink-0">
           <div className="w-1.5 h-4 bg-emerald-500 rounded-full"></div>
           <div className="w-1.5 h-3 bg-sky-500 rounded-full"></div>
           <div className="w-1.5 h-5 bg-rose-500 rounded-full"></div>
         </div>
         <div className="flex flex-col">
-          <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-transparent bg-clip-text bg-gradient-to-r from-white to-slate-400">
+          <h1 className="text-xl sm:text-2xl font-bold tracking-tight whitespace-nowrap text-transparent bg-clip-text bg-gradient-to-r from-white to-slate-400">
             Social Sentiment vs Market Price
           </h1>
           <span className="text-[10px] text-slate-500 font-medium tracking-wide">
@@ -34,7 +34,7 @@ export default function Header({ state, setters, computed }: DashboardDataProps)
           </span>
         </div>
       </div>
-      <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+      <div className="flex flex-wrap items-center gap-2">
         <div className="flex items-center gap-2">
           <span className="text-xs font-medium text-slate-400 uppercase tracking-wider hidden sm:inline">Status:</span>
           <span className={cn("text-xs font-bold px-2.5 py-1 rounded-md border", marketSession === 'regular' ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/25' : 'bg-slate-800/90 text-slate-300 border-white/5')}>
@@ -134,7 +134,7 @@ export default function Header({ state, setters, computed }: DashboardDataProps)
         </button>
         <Link 
           href="/admin" 
-          className="flex items-center justify-center p-2 rounded-lg bg-slate-900/90 border border-white/10 text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+          className="flex items-center justify-center p-2 shrink-0 rounded-lg bg-slate-900/90 border border-white/10 text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
           title="Admin Configuration"
           aria-label="Admin Configuration"
         >

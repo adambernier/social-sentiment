@@ -100,7 +100,7 @@ META_FEATURE_COLUMNS: list[str] = [
 ]
 
 COMPACT_VOL_FEATURE_NAMES: list[str] = [
-    "hourly_volatility",
+    "log_hourly_volatility",
     "earnings_proximity",
     "has_catalyst_topic",
     "resistance_distance_atr",
@@ -1067,7 +1067,12 @@ def _build_compact_vol_matrix(dataset: dict[str, Any], mask: np.ndarray) -> np.n
     n = X.shape[0]
     out = np.full((n, len(COMPACT_VOL_FEATURE_NAMES)), np.nan, dtype=np.float64)
 
-    out[:, 0] = X[:, idx["hourly_volatility"]]
+    hv = X[:, idx["hourly_volatility"]]
+    out[:, 0] = np.where(
+        np.isfinite(hv) & (hv > 0.0),
+        np.log(np.clip(hv, 1e-4, 1.0)),
+        np.nan,
+    )
 
     days = X[:, idx["days_to_earnings"]]
     prox = np.where(
@@ -1163,7 +1168,7 @@ def fit_compact_volatility_model(
 
     return {
         "status": "ok",
-        "version": 1,
+        "version": 2,
         "feature_names": list(COMPACT_VOL_FEATURE_NAMES),
         "n_rows": n,
         "n_oos": n_oos,

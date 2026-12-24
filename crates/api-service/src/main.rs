@@ -33,6 +33,7 @@ use social_sentiment_math::{
     scoring::refine_strategy_with_volatility,
     volatility::{
         predict_6h_volatility, VolatilityForecastInputs, VolatilityModelWeights, VOL_FEATURE_COUNT,
+        VOL_FEATURE_NAMES,
     },
 };
 
@@ -41,6 +42,8 @@ const DEFAULT_CONFORMAL_CACHE_TTL_SECONDS: u64 = 600;
 
 #[derive(Debug, Deserialize)]
 struct VolatilityModelFile {
+    #[serde(default)]
+    feature_names: Option<Vec<String>>,
     intercept: f64,
     means: Vec<f64>,
     stds: Vec<f64>,
@@ -49,6 +52,15 @@ struct VolatilityModelFile {
 
 fn load_volatility_model_from_json(raw: &str) -> Option<VolatilityModelWeights> {
     let parsed: VolatilityModelFile = serde_json::from_str(raw).ok()?;
+    let names = parsed.feature_names.as_ref()?;
+    if names.len() != VOL_FEATURE_COUNT
+        || !names
+            .iter()
+            .zip(VOL_FEATURE_NAMES.iter())
+            .all(|(a, b)| a == b)
+    {
+        return None;
+    }
     if parsed.means.len() != VOL_FEATURE_COUNT
         || parsed.stds.len() != VOL_FEATURE_COUNT
         || parsed.coefs.len() != VOL_FEATURE_COUNT
@@ -1870,8 +1882,12 @@ fn evaluate_signal_timeline(
         std::collections::VecDeque::with_capacity(BASELINE_Z_WINDOW_HOURS + 1);
     let mut prior_vol_by_et_hour: std::collections::HashMap<u32, std::collections::VecDeque<f64>> =
         std::collections::HashMap::new();
+    let mut last_open_idx: Option<usize> = None;
 
     for i in 0..n {
+        if is_open[i] {
+            last_open_idx = Some(i);
+        }
         let et_hour = accum[i].bucket_time.with_timezone(&New_York).hour();
         let news_sentiment = (accum[i].news_total_weighted > 0.0)
             .then_some(accum[i].news_weighted_signal / accum[i].news_total_weighted);
@@ -1937,22 +1953,27 @@ fn evaluate_signal_timeline(
         raw_buy[i] = opp.class.is_buy_signal();
 
         if i + 1 == n {
+            let vol_idx = if is_open[i] {
+                i
+            } else {
+                last_open_idx.unwrap_or(i)
+            };
             let vol_price = raw_prices[..=i]
                 .iter()
                 .rev()
                 .find_map(|p| p.filter(|v| v.is_finite() && *v > 0.0));
             let vol_fc = predict_6h_volatility(
                 &VolatilityForecastInputs {
-                    hourly_volatility: trailing_vol[i],
+                    hourly_volatility: trailing_vol[vol_idx],
                     days_to_earnings,
-                    has_catalyst_topic: accum[i].catalyst_posts > 0,
+                    has_catalyst_topic: accum[vol_idx].catalyst_posts > 0,
                     price: vol_price,
-                    resistance: bucket_res,
-                    hourly_atr: trailing_atr[i],
-                    effective_sample_size: eff_sizes[i],
-                    news_sentiment,
-                    social_sentiment,
-                    sentiment_z_score: sentiment_z,
+                    resistance: trailing_sr[vol_idx].map(|(_, r)| r),
+                    hourly_atr: trailing_atr[vol_idx],
+                    effective_sample_size: eff_sizes[vol_idx],
+                    news_sentiment: buckets[vol_idx].news_sentiment,
+                    social_sentiment: buckets[vol_idx].social_sentiment,
+                    sentiment_z_score: buckets[vol_idx].sentiment_z_score,
                 },
                 vol_model,
             );
@@ -3582,10 +3603,17 @@ mod tests {
         let start = DateTime::parse_from_rfc3339("2026-08-01T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let (mut buckets, accum) = sample_timeline(start, 200);
+        let (mut buckets, mut accum) = sample_timeline(start, 200);
         let last_idx = buckets.len() - 1;
         buckets[last_idx].raw_price = None;
         buckets[last_idx].is_market_open = false;
+        accum[last_idx].catalyst_posts = 0;
+
+        let last_open_idx = buckets[..last_idx]
+            .iter()
+            .rposition(|b| b.is_market_open)
+            .expect("expected prior regular-session open bar");
+        accum[last_open_idx].catalyst_posts = 3;
 
         let last_price = buckets[..last_idx]
             .iter()
@@ -3604,6 +3632,11 @@ mod tests {
             .expect("expected dollar move using last known price");
         let expected_dollars = last_price * fc.expected_6h_range_pct / 100.0;
         assert!((dollars - expected_dollars).abs() < 1e-9);
+        assert!(
+            fc.drivers.iter().any(|d| d == "Catalyst topic active"),
+            "expected closed-hour forecast to inherit catalyst driver from last open bar, got {:?}",
+            fc.drivers
+        );
     }
 
     #[tokio::test]
@@ -3650,24 +3683,70 @@ mod tests {
     #[test]
     fn loads_valid_volatility_model_json_and_rejects_invalid() {
         let valid_json = r#"{
+            "feature_names": [
+                "log_hourly_volatility",
+                "earnings_proximity",
+                "has_catalyst_topic",
+                "resistance_distance_atr",
+                "effective_sample_size",
+                "news_sentiment",
+                "abs_news_social_divergence",
+                "abs_sentiment_z"
+            ],
             "intercept": 1.5,
-            "means": [0.01, 0.1, 0.5, 2.0, 20.0, 0.0, 0.2, 0.5],
-            "stds": [0.005, 0.2, 0.5, 1.5, 10.0, 0.4, 0.2, 0.5],
+            "means": [-4.7, 0.1, 0.5, 2.0, 20.0, 0.0, 0.2, 0.5],
+            "stds": [0.5, 0.2, 0.5, 1.5, 10.0, 0.4, 0.2, 0.5],
             "coefs": [0.4, 0.1, 0.08, 0.03, 0.05, -0.04, 0.03, 0.02]
         }"#;
         let parsed = super::load_volatility_model_from_json(valid_json).unwrap();
         assert!((parsed.intercept - 1.5).abs() < 1e-12);
         assert_eq!(parsed.coefs[0], 0.4);
 
-        let bad_std = r#"{
+        let v1_json = r#"{
+            "feature_names": [
+                "hourly_volatility",
+                "earnings_proximity",
+                "has_catalyst_topic",
+                "resistance_distance_atr",
+                "effective_sample_size",
+                "news_sentiment",
+                "abs_news_social_divergence",
+                "abs_sentiment_z"
+            ],
             "intercept": 1.5,
             "means": [0.01, 0.1, 0.5, 2.0, 20.0, 0.0, 0.2, 0.5],
+            "stds": [0.005, 0.2, 0.5, 1.5, 10.0, 0.4, 0.2, 0.5],
+            "coefs": [0.4, 0.1, 0.08, 0.03, 0.05, -0.04, 0.03, 0.02]
+        }"#;
+        assert!(super::load_volatility_model_from_json(v1_json).is_none());
+
+        let bad_std = r#"{
+            "feature_names": [
+                "log_hourly_volatility",
+                "earnings_proximity",
+                "has_catalyst_topic",
+                "resistance_distance_atr",
+                "effective_sample_size",
+                "news_sentiment",
+                "abs_news_social_divergence",
+                "abs_sentiment_z"
+            ],
+            "intercept": 1.5,
+            "means": [-4.7, 0.1, 0.5, 2.0, 20.0, 0.0, 0.2, 0.5],
             "stds": [0.0, 0.2, 0.5, 1.5, 10.0, 0.4, 0.2, 0.5],
             "coefs": [0.4, 0.1, 0.08, 0.03, 0.05, -0.04, 0.03, 0.02]
         }"#;
         assert!(super::load_volatility_model_from_json(bad_std).is_none());
 
-        let wrong_len = r#"{"intercept": 1.5, "means": [0.0], "stds": [1.0], "coefs": [0.1]}"#;
+        let missing_names = r#"{
+            "intercept": 1.5,
+            "means": [-4.7, 0.1, 0.5, 2.0, 20.0, 0.0, 0.2, 0.5],
+            "stds": [0.5, 0.2, 0.5, 1.5, 10.0, 0.4, 0.2, 0.5],
+            "coefs": [0.4, 0.1, 0.08, 0.03, 0.05, -0.04, 0.03, 0.02]
+        }"#;
+        assert!(super::load_volatility_model_from_json(missing_names).is_none());
+
+        let wrong_len = r#"{"feature_names": ["log_hourly_volatility"], "intercept": 1.5, "means": [0.0], "stds": [1.0], "coefs": [0.1]}"#;
         assert!(super::load_volatility_model_from_json(wrong_len).is_none());
         assert!(HOT_POSTS_HOURLY_SQL.contains("signal_sq_sum"));
         assert!(HOT_POSTS_HOURLY_SQL.contains("total_weight_sq"));

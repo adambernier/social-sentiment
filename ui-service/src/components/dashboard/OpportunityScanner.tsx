@@ -145,9 +145,9 @@ export default function OpportunityScanner({ state }: DashboardDataProps) {
                   {conformal.falseAlarmCeilingPct != null && (
                     <span
                       className="text-slate-400"
-                      title={`Mondrian split-conformal false-alarm ceiling (alpha=${conformal.alpha}) across ${conformal.trailingBadSamples} resolved losing signals in last ${conformal.windowDays}d`}
+                      title={`Mondrian split-conformal false-alarm ceiling (q_bad, alpha=${conformal.alpha}) across ${conformal.trailingBadSamples} resolved losing signals in last ${conformal.windowDays}d`}
                     >
-                      q_bad:{" "}
+                      Alarm Cap:{" "}
                       <span className="font-semibold text-slate-200">
                         {Math.round(conformal.falseAlarmCeilingPct)}%
                       </span>
@@ -214,7 +214,7 @@ export default function OpportunityScanner({ state }: DashboardDataProps) {
                         )}
                         title={
                           vf.trailingExpected6hPct != null
-                            ? `vs ${vf.trailingExpected6hPct.toFixed(1)}% trailing 6h baseline`
+                            ? `vs ${vf.trailingExpected6hPct.toFixed(1)}% trailing 6h range baseline`
                             : undefined
                         }
                       >

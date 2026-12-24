@@ -358,10 +358,10 @@ export function useDashboardData() {
       return { label: "Quiet", color: "text-emerald-400" };
     }
     const val = vixQuote.price;
-    if (val < 15) {
-      return { label: `${val.toFixed(1)} Low`, color: "text-emerald-400" };
-    } else if (val <= 20) {
-      return { label: `${val.toFixed(1)} Norm`, color: "text-slate-300" };
+    if (val < 18) {
+      return { label: `${val.toFixed(1)} Low`, color: "text-sky-400" };
+    } else if (val <= 25) {
+      return { label: `${val.toFixed(1)} Norm`, color: "text-emerald-400" };
     } else if (val <= 30) {
       return { label: `${val.toFixed(1)} Elev`, color: "text-amber-400" };
     } else {

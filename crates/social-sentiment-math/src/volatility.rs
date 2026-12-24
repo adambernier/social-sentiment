@@ -10,7 +10,7 @@ pub const VOL_FEATURE_COUNT: usize = 8;
 
 /// Ordered feature contract shared between Rust inference and `ml-research/analyze.py`.
 pub const VOL_FEATURE_NAMES: [&str; VOL_FEATURE_COUNT] = [
-    "hourly_volatility",
+    "log_hourly_volatility",
     "earnings_proximity",
     "has_catalyst_topic",
     "resistance_distance_atr",
@@ -19,6 +19,15 @@ pub const VOL_FEATURE_NAMES: [&str; VOL_FEATURE_COUNT] = [
     "abs_news_social_divergence",
     "abs_sentiment_z",
 ];
+
+/// Lower clamp applied to `hourly_volatility` before taking `ln` (avoids log(0) / extreme outliers).
+pub const VOL_HV_MIN: f64 = 1e-4;
+
+/// Upper clamp applied to `hourly_volatility` before taking `ln`.
+pub const VOL_HV_MAX: f64 = 1.0;
+
+/// Expected Brownian high-low range multiplier relative to 1σ close-to-close return (`sqrt(8 / π)`).
+pub const BROWNIAN_RANGE_FACTOR: f64 = 1.595_769_121_605_730_8;
 
 /// Lower clamp on predicted `log1p(range_pct)` (`exp(0.10) - 1 ≈ 0.105%`).
 pub const VOL_LOG1P_MIN: f64 = 0.10;
@@ -121,20 +130,20 @@ pub struct VolatilityModelWeights {
 }
 
 impl Default for VolatilityModelWeights {
-    /// Calibrated weights from the 180-day empirical dataset (9,486 bars;
-    /// purged walk-forward OOS R² 0.4977, Spearman 0.7173).
-    /// Override at runtime via `VOLATILITY_MODEL_PATH` exported from `ml-research/analyze.py`.
+    /// v2 defaults using `log_hourly_volatility` for feature 0 and 180-day calibrated
+    /// values (9,486 bars) for features 1–7. Re-run `ml-research/analyze.py --export-vol-weights`
+    /// to override with exact empirical v2 weights via `VOLATILITY_MODEL_PATH`.
     fn default() -> Self {
         Self {
             intercept: 1.608832,
             means: [
-                0.009582, 0.019358, 0.66382, 3.191455, 32.621461, 0.100511, 0.497866, 0.566386,
+                -4.795, 0.019358, 0.66382, 3.191455, 32.621461, 0.100511, 0.497866, 0.566386,
             ],
             stds: [
-                0.005615, 0.099227, 0.472401, 3.845293, 56.846883, 0.589637, 0.3334, 0.460131,
+                0.543, 0.099227, 0.472401, 3.845293, 56.846883, 0.589637, 0.3334, 0.460131,
             ],
             coefs: [
-                0.385976, 0.025855, 0.056001, 0.027305, 0.057864, -0.019289, 0.011045, -0.012796,
+                0.44, 0.025855, 0.056001, 0.027305, 0.057864, -0.019289, 0.011045, -0.012796,
             ],
         }
     }
@@ -211,6 +220,12 @@ pub(crate) fn exp_bounded_vol(x: f64) -> f64 {
     x.exp()
 }
 
+/// Bounded natural log wrapper stubbed under Kani to avoid symbolic transcendental blowup.
+#[inline]
+pub(crate) fn ln_positive_vol(x: f64) -> f64 {
+    x.ln()
+}
+
 #[inline]
 fn clip_symmetric(val: f64, bound: f64) -> f64 {
     if !val.is_finite() {
@@ -281,8 +296,16 @@ pub fn predict_6h_volatility(
         .filter(|v| v.is_finite())
         .map(f64::abs);
 
+    let hv_clamped = if hv < VOL_HV_MIN {
+        VOL_HV_MIN
+    } else if hv > VOL_HV_MAX {
+        VOL_HV_MAX
+    } else {
+        hv
+    };
+    let log_hv = ln_positive_vol(hv_clamped);
     let z = [
-        standardize_opt(Some(hv), weights.means[0], weights.stds[0]),
+        standardize_opt(Some(log_hv), weights.means[0], weights.stds[0]),
         standardize_opt(Some(earnings_prox), weights.means[1], weights.stds[1]),
         standardize_opt(Some(catalyst_flag), weights.means[2], weights.stds[2]),
         standardize_opt(res_dist_atr, weights.means[3], weights.stds[3]),
@@ -327,7 +350,7 @@ pub fn predict_6h_volatility(
         .filter(|d| d.is_finite() && *d >= 0.0);
 
     let trailing_expected_6h_pct = {
-        let base = hv * sqrt_nonneg(VOL_FORECAST_HORIZON_HOURS) * 100.0;
+        let base = hv * sqrt_nonneg(VOL_FORECAST_HORIZON_HOURS) * BROWNIAN_RANGE_FACTOR * 100.0;
         (base.is_finite() && base > 0.0).then_some(base)
     };
     let vol_expansion_ratio = trailing_expected_6h_pct
@@ -455,7 +478,28 @@ mod tests {
         };
         let fc = predict_6h_volatility(&inp, &w).unwrap();
         assert!(fc.expected_6h_range_pct.is_finite());
+        assert!(fc.expected_6h_range_pct >= 0.05 && fc.expected_6h_range_pct <= 40.0);
         assert!(fc.expected_6h_move_dollars.is_none());
+    }
+
+    #[test]
+    fn calm_stock_scales_smoothly_without_false_expansion_ratio() {
+        let w = VolatilityModelWeights::default();
+        let fc = predict_6h_volatility(&base_inputs(0.0027), &w).unwrap();
+        assert_eq!(fc.regime, VolatilityRegime::Low);
+        assert!(
+            fc.expected_6h_range_pct < 2.0,
+            "expected calm ticker range < 2.0%, got {}",
+            fc.expected_6h_range_pct
+        );
+        let ratio = fc
+            .vol_expansion_ratio
+            .expect("expected like-for-like expansion ratio");
+        assert!(
+            ratio < 1.35,
+            "expected calm ticker ratio < 1.35x, got {}",
+            ratio
+        );
     }
 }
 
@@ -476,6 +520,14 @@ mod proofs {
         assert!(x.is_finite() && x >= 0.0);
         let y: f64 = kani::any();
         kani::assume(y.is_finite() && y > 0.0 && y <= 10.0);
+        y
+    }
+
+    #[allow(dead_code)]
+    fn stub_ln_positive_vol(x: f64) -> f64 {
+        assert!(x.is_finite() && x >= VOL_HV_MIN && x <= VOL_HV_MAX);
+        let y: f64 = kani::any();
+        kani::assume(y.is_finite() && y >= -10.0 && y <= 1.0);
         y
     }
 
@@ -515,6 +567,7 @@ mod proofs {
     #[kani::proof]
     #[kani::stub(exp_bounded_vol, stub_exp_bounded_vol)]
     #[kani::stub(sqrt_nonneg, stub_sqrt_nonneg_vol)]
+    #[kani::stub(ln_positive_vol, stub_ln_positive_vol)]
     fn verify_predict_6h_volatility_bounds_and_finiteness() {
         let hv_f32: f32 = kani::any();
         let price_f32: f32 = kani::any();
