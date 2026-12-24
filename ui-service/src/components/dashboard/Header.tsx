@@ -87,6 +87,9 @@ export default function Header({ state, setters, computed }: DashboardDataProps)
           <option value="reddit">Reddit</option>
           <option value="stocktwits">Stocktwits</option>
           <option value="finnhub">News Article</option>
+          <option value="alpaca">Alpaca News</option>
+          <option value="press_wire">Press Wire</option>
+          <option value="sec_edgar">SEC 8-K</option>
         </select>
         <select 
           aria-label="Filter by Topic"

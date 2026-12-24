@@ -16,6 +16,7 @@ use social_sentiment_core::{
     },
     repository::Repository,
     runtime::shutdown_signal,
+    schemas::RawPost,
     symbols::SymbolConfig,
 };
 use sqlx::postgres::PgPoolOptions;
@@ -130,6 +131,7 @@ pub async fn run(provider: Provider) -> Result<()> {
         backoff: PerSymbolBackoff::new(poll_interval, maximum_backoff),
     };
     let client = build_client(provider)?;
+    let (extra_tx, mut extra_rx) = tokio::sync::mpsc::channel::<Vec<RawPost>>(256);
     let earnings_task = if provider == Provider::Finnhub {
         Some(spawn_finnhub_earnings_sync(
             client.clone(),
@@ -140,10 +142,16 @@ pub async fn run(provider: Provider) -> Result<()> {
         None
     };
     let sec_edgar_task = if provider == Provider::Finnhub && sec_edgar_enabled() {
-        Some(spawn_sec_edgar_sync(sec_repo))
+        Some(spawn_sec_edgar_sync(sec_repo, extra_tx.clone()))
     } else {
         None
     };
+    let press_wire_task = if provider == Provider::Finnhub && press_wire_enabled() {
+        Some(spawn_press_wire_sync(registry.clone(), extra_tx.clone()))
+    } else {
+        None
+    };
+    drop(extra_tx);
     if provider == Provider::Reddit {
         reddit_startup_drain(&client, &mut state.cursor).await;
     }
@@ -168,7 +176,7 @@ pub async fn run(provider: Provider) -> Result<()> {
             }
         };
         let result = tokio::select! {
-            result = run_session(provider, &client, &registry, &publisher, &mut state, poll_interval, maximum_backoff) => Some(result),
+            result = run_session(provider, &client, &registry, &publisher, &mut state, &mut extra_rx, poll_interval, maximum_backoff) => Some(result),
             () = &mut shutdown => None,
         };
         match result {
@@ -188,6 +196,9 @@ pub async fn run(provider: Provider) -> Result<()> {
         task.abort();
     }
     if let Some(task) = sec_edgar_task {
+        task.abort();
+    }
+    if let Some(task) = press_wire_task {
         task.abort();
     }
     info!(provider = provider.name(), "producer stopped");
@@ -310,12 +321,157 @@ fn sec_edgar_user_agent() -> String {
     format!("SocialSentiment/1.0 ({email})")
 }
 
+fn sec_edgar_news_enabled() -> bool {
+    !matches!(
+        env::var("SEC_EDGAR_NEWS_ENABLED")
+            .unwrap_or_else(|_| "true".to_owned())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+fn press_wire_enabled() -> bool {
+    !matches!(
+        env::var("PRESS_WIRE_ENABLED")
+            .unwrap_or_else(|_| "true".to_owned())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+fn press_wire_rss_urls() -> Vec<String> {
+    let custom = env::var("PRESS_WIRE_RSS_URLS").unwrap_or_default();
+    let urls: Vec<String> = custom
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if urls.is_empty() {
+        adapters::press_wire::default_general_rss_urls()
+    } else {
+        urls
+    }
+}
+
+fn spawn_press_wire_sync(
+    registry: TrackedSymbolRegistry,
+    extra_tx: tokio::sync::mpsc::Sender<Vec<RawPost>>,
+) -> tokio::task::JoinHandle<()> {
+    let interval = Duration::from_secs(env_u64("PRESS_WIRE_POLL_INTERVAL", 900));
+    let general_urls = press_wire_rss_urls();
+    tokio::spawn(async move {
+        let client = match Client::builder()
+            .user_agent("Mozilla/5.0 (compatible; SocialSentiment/1.0)")
+            .timeout(Duration::from_secs(20))
+            .build()
+        {
+            Ok(c) => c,
+            Err(error) => {
+                warn!(%error, "failed to build press wire HTTP client");
+                return;
+            }
+        };
+        let limiter = Arc::new(RateLimiter::new(60.0, Duration::from_secs(60)));
+        let mut cursor: BoundedCursor<String, String> = BoundedCursor::new(4_000);
+        info!(
+            general_feeds = general_urls.len(),
+            poll_interval_seconds = interval.as_secs(),
+            "press wire RSS background sync started"
+        );
+        loop {
+            let symbols = registry.snapshot().await;
+            let mut batch: Vec<RawPost> = Vec::new();
+            let now = Utc::now();
+
+            for url in &general_urls {
+                limiter.acquire().await;
+                match client.get(url).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(xml) = resp.text().await {
+                            let parsed = adapters::press_wire::parse_rss_feed(
+                                &xml,
+                                url,
+                                &symbols,
+                                None,
+                                |id| cursor.contains_key(&id.to_owned()),
+                                now,
+                            );
+                            for post in parsed {
+                                cursor.commit(post.id.clone(), post.id.clone());
+                                batch.push(post);
+                            }
+                        }
+                    }
+                    Ok(resp) => {
+                        tracing::debug!(url, status = %resp.status(), "press wire RSS feed returned non-success");
+                    }
+                    Err(error) => {
+                        tracing::debug!(url, %error, "press wire RSS feed request failed");
+                    }
+                }
+            }
+
+            for sym in &symbols {
+                if sym.symbol.starts_with('^') || sym.symbol.ends_with("=F") {
+                    continue;
+                }
+                let url = adapters::press_wire::yahoo_symbol_rss_url(&sym.symbol);
+                limiter.acquire().await;
+                match client.get(&url).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(xml) = resp.text().await {
+                            let parsed = adapters::press_wire::parse_rss_feed(
+                                &xml,
+                                &url,
+                                &symbols,
+                                Some(sym),
+                                |id| cursor.contains_key(&id.to_owned()),
+                                now,
+                            );
+                            for post in parsed {
+                                cursor.commit(post.id.clone(), post.id.clone());
+                                batch.push(post);
+                            }
+                        }
+                    }
+                    Ok(resp) => {
+                        tracing::debug!(symbol = %sym.symbol, status = %resp.status(), "symbol RSS feed returned non-success");
+                    }
+                    Err(error) => {
+                        tracing::debug!(symbol = %sym.symbol, %error, "symbol RSS feed request failed");
+                    }
+                }
+            }
+
+            if !batch.is_empty() {
+                let count = batch.len();
+                if let Err(error) = extra_tx.send(batch).await {
+                    warn!(%error, "press wire channel closed; stopping RSS task");
+                    return;
+                }
+                info!(published = count, "queued press wire RSS news items");
+            }
+            tokio::time::sleep(interval).await;
+        }
+    })
+}
+
 /// Periodically sync SEC EDGAR filings (Form 4, 8-K, 6-K, 424B5, S-3) into `sec_filings`,
 /// automatically backfilling `SEC_EDGAR_LOOKBACK_DAYS` (default 180d) on startup while
 /// staying well below SEC's 10 req/sec fair-access ceiling.
-fn spawn_sec_edgar_sync(repo: Repository) -> tokio::task::JoinHandle<()> {
+fn spawn_sec_edgar_sync(
+    repo: Repository,
+    extra_tx: tokio::sync::mpsc::Sender<Vec<RawPost>>,
+) -> tokio::task::JoinHandle<()> {
     let interval = Duration::from_secs(env_u64("SEC_EDGAR_POLL_INTERVAL", 1_800));
     let lookback_days = env_u64("SEC_EDGAR_LOOKBACK_DAYS", 180) as i64;
+    let news_lookback_days = env_u64("SEC_EDGAR_NEWS_LOOKBACK_DAYS", 7) as i64;
+    let news_enabled = sec_edgar_news_enabled();
     let max_form4_xml = env_u64("SEC_EDGAR_MAX_FORM4_XML_PER_SYMBOL", 60) as usize;
     let user_agent = sec_edgar_user_agent();
     tokio::spawn(async move {
@@ -335,22 +491,38 @@ fn spawn_sec_edgar_sync(repo: Repository) -> tokio::task::JoinHandle<()> {
         info!(
             user_agent = %user_agent,
             lookback_days,
+            news_enabled,
+            news_lookback_days,
             poll_interval_seconds = interval.as_secs(),
             "SEC EDGAR background sync started"
         );
         loop {
-            sync_sec_edgar_once(&client, &repo, &limiter, lookback_days, max_form4_xml).await;
+            sync_sec_edgar_once(
+                &client,
+                &repo,
+                &limiter,
+                lookback_days,
+                max_form4_xml,
+                news_enabled,
+                news_lookback_days,
+                &extra_tx,
+            )
+            .await;
             tokio::time::sleep(interval).await;
         }
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn sync_sec_edgar_once(
     client: &Client,
     repo: &Repository,
     limiter: &Arc<RateLimiter>,
     lookback_days: i64,
     max_form4_xml_per_symbol: usize,
+    news_enabled: bool,
+    news_lookback_days: i64,
+    extra_tx: &tokio::sync::mpsc::Sender<Vec<RawPost>>,
 ) {
     let symbols = match repo.active_symbols().await {
         Ok(rows) => rows,
@@ -457,7 +629,60 @@ async fn sync_sec_edgar_once(
         }
 
         let mut form4_fetched = 0usize;
+        let news_cutoff = Utc::now() - chrono::Duration::days(news_lookback_days);
+        let mut news_posts: Vec<RawPost> = Vec::new();
         for filing in &mut filings {
+            if news_enabled
+                && filing.accepted_at >= news_cutoff
+                && adapters::sec_edgar::is_material_8k_for_news(filing)
+            {
+                let mut doc_name = filing.primary_doc.clone();
+                limiter.acquire().await;
+                let idx_url =
+                    adapters::sec_edgar::filing_index_json_url(cik10, &filing.accession_number);
+                if let Ok(resp) = client.get(&idx_url).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(bytes) = resp.bytes().await {
+                            if let Some(ex99) = adapters::sec_edgar::select_exhibit_99_1_doc(&bytes)
+                            {
+                                doc_name = Some(ex99);
+                            }
+                        }
+                    }
+                }
+                if let Some(ref target_doc) = doc_name {
+                    let doc_url = adapters::sec_edgar::archive_document_url(
+                        cik10,
+                        &filing.accession_number,
+                        target_doc,
+                    );
+                    limiter.acquire().await;
+                    if let Ok(resp) = client.get(&doc_url).send().await {
+                        if resp.status().is_success() {
+                            if let Ok(body) = resp.bytes().await {
+                                let slice = &body[..body.len().min(131_072)];
+                                let text = String::from_utf8_lossy(slice);
+                                if let Some((headline, summary)) =
+                                    adapters::sec_edgar::extract_sec_exhibit_summary(
+                                        &text,
+                                        &filing.symbol,
+                                        &filing.form_type,
+                                        &filing.items,
+                                    )
+                                {
+                                    news_posts.push(adapters::sec_edgar::build_sec_8k_raw_post(
+                                        filing,
+                                        &doc_url,
+                                        headline,
+                                        summary,
+                                        Utc::now(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if !adapters::sec_edgar::is_form4(&filing.form_type)
                 || form4_fetched >= max_form4_xml_per_symbol
             {
@@ -512,6 +737,9 @@ async fn sync_sec_edgar_once(
             }
         }
 
+        if !news_posts.is_empty() {
+            let _ = extra_tx.send(news_posts).await;
+        }
         match repo.upsert_sec_filings(&filings).await {
             Ok(n) => total_upserted += n,
             Err(error) => warn!(
@@ -531,12 +759,14 @@ async fn sync_sec_edgar_once(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_session(
     provider: Provider,
     client: &Client,
     registry: &TrackedSymbolRegistry,
     publisher: &dyn RawPostPublisher,
     state: &mut State,
+    extra_rx: &mut tokio::sync::mpsc::Receiver<Vec<RawPost>>,
     poll_interval: Duration,
     maximum_backoff: Duration,
 ) -> Result<()> {
@@ -583,6 +813,9 @@ async fn run_session(
                 }
             }
         }
+        while let Ok(extra_batch) = extra_rx.try_recv() {
+            publish_extra_batch(publisher, &symbols, extra_batch).await?;
+        }
         let delay = match worst {
             ProviderStatus::RateLimited | ProviderStatus::Blocked => {
                 cycle_backoff = (cycle_backoff * 2).min(maximum_backoff);
@@ -602,8 +835,45 @@ async fn run_session(
             delay_seconds = delay.as_secs(),
             "poll complete"
         );
-        tokio::time::sleep(delay).await;
+        let sleep = tokio::time::sleep(delay);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                () = &mut sleep => break,
+                maybe_batch = extra_rx.recv() => {
+                    match maybe_batch {
+                        Some(batch) => {
+                            let syms = registry.snapshot().await;
+                            publish_extra_batch(publisher, &syms, batch).await?;
+                        }
+                        None => {
+                            (&mut sleep).await;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
+}
+
+async fn publish_extra_batch(
+    publisher: &dyn RawPostPublisher,
+    symbols: &[SymbolConfig],
+    mut batch: Vec<RawPost>,
+) -> Result<()> {
+    for post in &mut batch {
+        let tracked_matches = symbols
+            .iter()
+            .filter(|s| s.matcher().matches(&post.text))
+            .count();
+        post.matched_symbol_count = tracked_matches
+            .max(usize::from(post.matched_symbol_count))
+            .clamp(1, 255) as u8;
+        publisher.publish(post).await?;
+        increment_ingested(&post.platform, &post.symbol, 1);
+    }
+    Ok(())
 }
 
 async fn poll(

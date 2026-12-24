@@ -12,7 +12,8 @@ use lapin::{
 use service_preprocessing::{quality_gate::QualityGate, topic_model::TopicModel};
 use social_sentiment_core::{
     cleaner::{
-        classify_news_source_tier, clean_text, compute_simhash, extract_targeted_text, is_valid,
+        classify_news_source_tier, clean_text, compute_simhash, extract_targeted_text,
+        is_news_platform, is_valid,
     },
     config::Config,
     messaging::{
@@ -373,7 +374,7 @@ async fn run_consumer_session(config: &Config, topic_model: Arc<TopicModel>) -> 
                     continue;
                 }
 
-                let is_news = matches!(raw.platform.as_str(), "finnhub" | "alpaca");
+                let is_news = is_news_platform(&raw.platform);
                 let source_tier = is_news
                     .then(|| classify_news_source_tier(raw.source_publisher.as_deref()));
                 let scoring_text =

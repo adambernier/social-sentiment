@@ -22,6 +22,7 @@ def test_global_context_migration_is_registered_after_baseline():
         "0011_earnings_calendar",
         "0012_sec_filings",
         "0013_signal_ledger",
+        "0014_options_implied_vol",
     ]
 
 

@@ -54,6 +54,7 @@ def retention_database():
             "0011_earnings_calendar.sql",
             "0012_sec_filings.sql",
             "0013_signal_ledger.sql",
+            "0014_options_implied_vol.sql",
         ):
             conn.execute((migrations_dir / migration_name).read_text())
 
@@ -626,6 +627,7 @@ def test_api_sql_cold_hot_tier_unions_and_hot_hourly_aggregation(retention_datab
             news_ws,
             social_w,
             social_ws,
+            catalyst_posts,
         ) = hot_rows[0]
         assert b_hour == hot_hour
         assert (pos_cnt, neu_cnt, neg_cnt) == (1, 0, 1)
@@ -640,6 +642,7 @@ def test_api_sql_cold_hot_tier_unions_and_hot_hourly_aggregation(retention_datab
         assert news_ws == pytest.approx(w2 * s2)
         assert social_w == pytest.approx(w1)
         assert social_ws == pytest.approx(w1 * s1)
+        assert catalyst_posts == 1
 
 
 def test_storage_bulk_unnest_insert_handles_duplicates_and_null_topics(

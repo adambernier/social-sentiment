@@ -449,8 +449,8 @@ impl ConformalSentimentCache {
                 SUM(weighted_signal_sum)::DOUBLE PRECISION AS weighted_signal,
                 SUM(signal_sum)::DOUBLE PRECISION AS unweighted_signal_sum,
                 SUM(signal_sq_sum)::DOUBLE PRECISION AS unweighted_signal_sq_sum,
-                COALESCE(SUM(weight_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca')), 0.0)::DOUBLE PRECISION AS news_total_weighted,
-                COALESCE(SUM(weighted_signal_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca')), 0.0)::DOUBLE PRECISION AS news_weighted_signal,
+                COALESCE(SUM(weight_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar')), 0.0)::DOUBLE PRECISION AS news_total_weighted,
+                COALESCE(SUM(weighted_signal_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar')), 0.0)::DOUBLE PRECISION AS news_weighted_signal,
                 COALESCE(SUM(weight_sum) FILTER (WHERE platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_total_weighted,
                 COALESCE(SUM(weighted_signal_sum) FILTER (WHERE platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_weighted_signal
             FROM hourly_sentiment_facts
@@ -476,15 +476,15 @@ impl ConformalSentimentCache {
                 COALESCE(SUM(derived.weight * derived.signal), 0.0)::DOUBLE PRECISION AS weighted_signal,
                 COALESCE(SUM(derived.signal), 0.0)::DOUBLE PRECISION AS unweighted_signal_sum,
                 COALESCE(SUM(derived.signal * derived.signal), 0.0)::DOUBLE PRECISION AS unweighted_signal_sq_sum,
-                COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('finnhub', 'alpaca')), 0.0)::DOUBLE PRECISION AS news_total_weighted,
-                COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('finnhub', 'alpaca')), 0.0)::DOUBLE PRECISION AS news_weighted_signal,
+                COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar')), 0.0)::DOUBLE PRECISION AS news_total_weighted,
+                COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar')), 0.0)::DOUBLE PRECISION AS news_weighted_signal,
                 COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_total_weighted,
                 COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_weighted_signal
             FROM posts AS p
             CROSS JOIN LATERAL (
                 SELECT
                     CASE
-                        WHEN p.platform IN ('finnhub', 'alpaca') THEN
+                        WHEN p.platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar') THEN
                             CASE p.source_tier
                                 WHEN 1 THEN 3.0
                                 WHEN 2 THEN 1.8

@@ -123,6 +123,14 @@ export interface VolatilityForecast {
   color: "sky" | "slate" | "amber" | "rose";
   drivers: string[];
   modelSource: string;
+  implied6hRangePct?: number | null;
+  atmIvPct?: number | null;
+  volEdgeRatio?: number | null;
+  volPricingEdge?: "cheap_iv" | "fair_iv" | "rich_iv" | null;
+  volPricingEdgeLabel?: string | null;
+  putCallVolumeRatio?: number | null;
+  optionsExpiration?: string | null;
+  optionsDteDays?: number | null;
 }
 
 export interface CorrelationData {

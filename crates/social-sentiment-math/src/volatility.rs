@@ -41,6 +41,84 @@ pub const VOL_Z_CLIP: f64 = 4.0;
 /// Forecast horizon in regular-session hours.
 pub const VOL_FORECAST_HORIZON_HOURS: f64 = 6.0;
 
+/// Approximate regular-session trading hours per year (`252 * 6.5`).
+pub const TRADING_HOURS_PER_YEAR: f64 = 1_638.0;
+
+/// Comparison of predicted 6-hour realized range vs. options-implied 6-hour range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolPricingEdge {
+    /// Predicted realized range meaningfully exceeds options-implied move (options look cheap).
+    CheapIv,
+    /// Predicted realized range is broadly in line with options-implied move.
+    FairIv,
+    /// Options-implied move meaningfully exceeds predicted realized range (options look rich).
+    RichIv,
+}
+
+impl VolPricingEdge {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CheapIv => "cheap_iv",
+            Self::FairIv => "fair_iv",
+            Self::RichIv => "rich_iv",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CheapIv => "IV CHEAP",
+            Self::FairIv => "IV FAIR",
+            Self::RichIv => "IV RICH",
+        }
+    }
+
+    pub const fn color(self) -> &'static str {
+        match self {
+            Self::CheapIv => "emerald",
+            Self::FairIv => "slate",
+            Self::RichIv => "amber",
+        }
+    }
+}
+
+/// Convert annualized ATM implied volatility (decimal, e.g. `0.25` for 25% IV) into the
+/// expected Brownian 6-hour high-low percentage range (`iv * sqrt(6 / 1638) * sqrt(8 / π) * 100`).
+pub fn implied_6h_range_pct_from_iv(atm_iv: f64) -> Option<f64> {
+    if !atm_iv.is_finite() || atm_iv <= 0.0 || atm_iv > 10.0 {
+        return None;
+    }
+    let frac_year = VOL_FORECAST_HORIZON_HOURS / TRADING_HOURS_PER_YEAR;
+    let pct = atm_iv * sqrt_nonneg(frac_year) * BROWNIAN_RANGE_FACTOR * 100.0;
+    (pct.is_finite() && pct > 0.0).then_some(pct)
+}
+
+/// Classify whether options-implied volatility looks cheap, fair, or rich relative to
+/// the model's predicted 6-hour high-low range percentage.
+pub fn classify_vol_pricing_edge(
+    predicted_6h_range_pct: f64,
+    implied_6h_range_pct: f64,
+) -> Option<(f64, VolPricingEdge)> {
+    if !predicted_6h_range_pct.is_finite()
+        || !implied_6h_range_pct.is_finite()
+        || predicted_6h_range_pct <= 0.0
+        || implied_6h_range_pct <= 0.0
+    {
+        return None;
+    }
+    let ratio = predicted_6h_range_pct / implied_6h_range_pct;
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return None;
+    }
+    let edge = if ratio >= 1.15 {
+        VolPricingEdge::CheapIv
+    } else if ratio <= 0.85 {
+        VolPricingEdge::RichIv
+    } else {
+        VolPricingEdge::FairIv
+    };
+    Some((ratio, edge))
+}
+
 /// Discrete single-stock 6-hour volatility regime bucket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VolatilityRegime {
@@ -501,6 +579,32 @@ mod tests {
             ratio
         );
     }
+
+    #[test]
+    fn implied_6h_range_and_pricing_edge_behave_as_expected() {
+        let low = implied_6h_range_pct_from_iv(0.25).unwrap();
+        let high = implied_6h_range_pct_from_iv(0.90).unwrap();
+        assert!((low - 2.41).abs() < 0.05, "got {low}");
+        assert!((high - 8.69).abs() < 0.08, "got {high}");
+        assert!(implied_6h_range_pct_from_iv(0.0).is_none());
+        assert!(implied_6h_range_pct_from_iv(-0.3).is_none());
+        assert!(implied_6h_range_pct_from_iv(f64::NAN).is_none());
+        assert!(implied_6h_range_pct_from_iv(12.0).is_none());
+
+        let (r_cheap, e_cheap) = classify_vol_pricing_edge(3.0, 2.4).unwrap();
+        assert_eq!(e_cheap, VolPricingEdge::CheapIv);
+        assert!(r_cheap >= 1.15);
+
+        let (_, e_fair) = classify_vol_pricing_edge(2.4, 2.4).unwrap();
+        assert_eq!(e_fair, VolPricingEdge::FairIv);
+
+        let (r_rich, e_rich) = classify_vol_pricing_edge(1.8, 2.4).unwrap();
+        assert_eq!(e_rich, VolPricingEdge::RichIv);
+        assert!(r_rich <= 0.85);
+
+        assert!(classify_vol_pricing_edge(0.0, 2.4).is_none());
+        assert!(classify_vol_pricing_edge(2.4, f64::INFINITY).is_none());
+    }
 }
 
 #[cfg(kani)]
@@ -613,6 +717,28 @@ mod proofs {
             }
             if let Some(r) = fc.vol_expansion_ratio {
                 assert!(r.is_finite() && r > 0.0);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::stub(sqrt_nonneg, stub_sqrt_nonneg_vol)]
+    fn verify_implied_6h_range_and_pricing_edge() {
+        let iv_f32: f32 = kani::any();
+        let pred_f32: f32 = kani::any();
+        let iv = f64::from(iv_f32);
+        let pred = f64::from(pred_f32);
+        if let Some(implied) = implied_6h_range_pct_from_iv(iv) {
+            assert!(implied.is_finite() && implied > 0.0);
+            if let Some((ratio, edge)) = classify_vol_pricing_edge(pred, implied) {
+                assert!(ratio.is_finite() && ratio > 0.0);
+                if ratio >= 1.15 {
+                    assert_eq!(edge, VolPricingEdge::CheapIv);
+                } else if ratio <= 0.85 {
+                    assert_eq!(edge, VolPricingEdge::RichIv);
+                } else {
+                    assert_eq!(edge, VolPricingEdge::FairIv);
+                }
             }
         }
     }

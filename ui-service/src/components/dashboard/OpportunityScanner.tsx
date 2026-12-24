@@ -222,6 +222,45 @@ export default function OpportunityScanner({ state }: DashboardDataProps) {
                       </span>
                     )}
                   </div>
+                  {vf.implied6hRangePct != null && (
+                    <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/5 text-[10px] tabular-nums">
+                      <div className="flex items-center gap-2 text-slate-400">
+                        <span>
+                          Implied 6h:{" "}
+                          <span className="font-semibold text-slate-200">
+                            {vf.implied6hRangePct.toFixed(1)}%
+                          </span>
+                          {vf.atmIvPct != null && ` (IV ${Math.round(vf.atmIvPct)}%)`}
+                        </span>
+                        {vf.putCallVolumeRatio != null && (
+                          <span className="text-slate-500">
+                            · P/C {vf.putCallVolumeRatio.toFixed(2)}
+                          </span>
+                        )}
+                      </div>
+                      {vf.volPricingEdgeLabel && (
+                        <span
+                          className={cn(
+                            "text-[9px] font-bold px-1.5 py-0.5 rounded border uppercase tracking-wider shrink-0",
+                            vf.volPricingEdge === "cheap_iv"
+                              ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                              : vf.volPricingEdge === "rich_iv"
+                                ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                                : "bg-slate-700/40 text-slate-300 border-white/10"
+                          )}
+                          title={`Predicted / Implied ratio${
+                            vf.volEdgeRatio != null ? `: ${vf.volEdgeRatio.toFixed(2)}×` : ""
+                          }${
+                            vf.optionsExpiration != null
+                              ? ` (${vf.optionsExpiration}, ${vf.optionsDteDays ?? "?"} DTE)`
+                              : ""
+                          }`}
+                        >
+                          {vf.volPricingEdgeLabel}
+                        </span>
+                      )}
+                    </div>
+                  )}
                   {vf.drivers.length > 0 && (
                     <div className="flex flex-wrap gap-1.5">
                       {vf.drivers.slice(0, 3).map((driver) => (

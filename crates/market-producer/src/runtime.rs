@@ -74,6 +74,10 @@ pub async fn run() -> Result<()> {
     );
     let mut last_daily_session = HashMap::new();
     let mut last_metrics = DateTime::<Utc>::MIN_UTC;
+    let mut last_options = DateTime::<Utc>::MIN_UTC;
+    let mut has_initial_options_poll = false;
+    let options_enabled = env_bool("OPTIONS_IV_ENABLED", true);
+    let options_interval_seconds = env_u64("OPTIONS_IV_POLL_INTERVAL", 1_800);
     let mut last_global = DateTime::<Utc>::MIN_UTC;
     let mut last_nav = DateTime::<Utc>::MIN_UTC;
     let shutdown = shutdown_signal();
@@ -100,6 +104,26 @@ pub async fn run() -> Result<()> {
                 error!(%error, "fundamentals polling failed");
             }
             last_metrics = now;
+        }
+        if options_enabled
+            && (!has_initial_options_poll
+                || now - last_options
+                    >= TimeDelta::seconds(i64::try_from(options_interval_seconds).unwrap_or(1_800)))
+        {
+            if let Err(error) = poll_options_snapshots(
+                &repository,
+                &yahoo,
+                &UsMarketCalendar,
+                &symbols,
+                &limiter,
+                now,
+                &mut has_initial_options_poll,
+            )
+            .await
+            {
+                error!(%error, "options IV polling failed");
+            }
+            last_options = now;
         }
         if now - last_nav
             >= TimeDelta::seconds(
@@ -628,9 +652,65 @@ fn status_name(status: ProviderStatus) -> &'static str {
     }
 }
 
+async fn poll_options_snapshots(
+    repository: &Repository,
+    yahoo: &YahooProvider,
+    calendar: &dyn SessionCalendar,
+    symbols: &[social_sentiment_core::symbols::SymbolConfig],
+    limiter: &RateLimiter,
+    now: DateTime<Utc>,
+    has_initial_poll: &mut bool,
+) -> Result<()> {
+    let session = calendar.equity_session(now);
+    if session != "regular" && *has_initial_poll {
+        return Ok(());
+    }
+    *has_initial_poll = true;
+    let mut saved = 0usize;
+    for symbol in symbols {
+        if symbol.symbol.ends_with("=F")
+            || symbol.symbol.starts_with('^')
+            || symbol.symbol == NAV_SYMBOL
+        {
+            continue;
+        }
+        limiter.acquire().await;
+        match yahoo.fetch_options_snapshot(&symbol.symbol, now).await {
+            Ok(outcome) => {
+                record_provider_status("market", "yahoo-options", outcome.status);
+                for snap in outcome.items {
+                    if let Err(error) = repository.upsert_options_snapshot(&snap).await {
+                        warn!(symbol = %symbol.symbol, %error, "failed to upsert options snapshot");
+                    } else {
+                        saved += 1;
+                    }
+                }
+            }
+            Err(error) => {
+                warn!(symbol = %symbol.symbol, %error, "options snapshot fetch failed");
+            }
+        }
+    }
+    if saved > 0 {
+        info!(saved, session = %session, "polled options IV snapshots");
+    }
+    Ok(())
+}
+
 fn env_u64(key: &str, default: u64) -> u64 {
     env::var(key)
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(default)
+}
+
+fn env_bool(key: &str, default: bool) -> bool {
+    match env::var(key) {
+        Ok(val) => match val.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
+        Err(_) => default,
+    }
 }

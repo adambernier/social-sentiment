@@ -365,6 +365,89 @@ impl Repository {
         }
         Ok(upserted)
     }
+
+    pub async fn upsert_options_snapshot(&self, snap: &OptionsSnapshot) -> anyhow::Result<()> {
+        let underlying_price = snap.underlying_price;
+        if !underlying_price.is_finite() || underlying_price <= 0.0 {
+            return Ok(());
+        }
+        let atm_strike = snap.atm_strike.filter(|v| v.is_finite() && *v > 0.0);
+        let atm_iv = snap.atm_iv.filter(|v| v.is_finite() && *v > 0.0);
+        let implied_6h_range_pct = snap
+            .implied_6h_range_pct
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let put_call_volume_ratio = snap
+            .put_call_volume_ratio
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let dte_days = snap.dte_days.max(0);
+
+        sqlx::query(
+            r#"
+            INSERT INTO symbol_options_snapshots (
+                symbol, observed_at, expiration_date, dte_days,
+                underlying_price, atm_strike, atm_iv, implied_6h_range_pct,
+                call_volume, put_volume, call_open_interest, put_open_interest,
+                put_call_volume_ratio, source, updated_at
+            )
+            VALUES (
+                $1, $2, $3, $4,
+                $5, $6, $7, $8,
+                $9, $10, $11, $12,
+                $13, $14, NOW()
+            )
+            ON CONFLICT (symbol, observed_at) DO UPDATE SET
+                expiration_date = EXCLUDED.expiration_date,
+                dte_days = EXCLUDED.dte_days,
+                underlying_price = EXCLUDED.underlying_price,
+                atm_strike = COALESCE(EXCLUDED.atm_strike, symbol_options_snapshots.atm_strike),
+                atm_iv = COALESCE(EXCLUDED.atm_iv, symbol_options_snapshots.atm_iv),
+                implied_6h_range_pct = COALESCE(EXCLUDED.implied_6h_range_pct, symbol_options_snapshots.implied_6h_range_pct),
+                call_volume = COALESCE(EXCLUDED.call_volume, symbol_options_snapshots.call_volume),
+                put_volume = COALESCE(EXCLUDED.put_volume, symbol_options_snapshots.put_volume),
+                call_open_interest = COALESCE(EXCLUDED.call_open_interest, symbol_options_snapshots.call_open_interest),
+                put_open_interest = COALESCE(EXCLUDED.put_open_interest, symbol_options_snapshots.put_open_interest),
+                put_call_volume_ratio = COALESCE(EXCLUDED.put_call_volume_ratio, symbol_options_snapshots.put_call_volume_ratio),
+                source = EXCLUDED.source,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(&snap.symbol)
+        .bind(snap.observed_at)
+        .bind(snap.expiration_date)
+        .bind(dte_days)
+        .bind(underlying_price)
+        .bind(atm_strike)
+        .bind(atm_iv)
+        .bind(implied_6h_range_pct)
+        .bind(snap.call_volume)
+        .bind(snap.put_volume)
+        .bind(snap.call_open_interest)
+        .bind(snap.put_open_interest)
+        .bind(put_call_volume_ratio)
+        .bind(&snap.source)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+/// Normalized options chain implied volatility snapshot stored in `symbol_options_snapshots`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OptionsSnapshot {
+    pub symbol: String,
+    pub observed_at: DateTime<Utc>,
+    pub expiration_date: chrono::NaiveDate,
+    pub dte_days: i32,
+    pub underlying_price: f64,
+    pub atm_strike: Option<f64>,
+    pub atm_iv: Option<f64>,
+    pub implied_6h_range_pct: Option<f64>,
+    pub call_volume: Option<i64>,
+    pub put_volume: Option<i64>,
+    pub call_open_interest: Option<i64>,
+    pub put_open_interest: Option<i64>,
+    pub put_call_volume_ratio: Option<f64>,
+    pub source: String,
 }
 
 /// Normalized per-symbol earnings calendar entry stored in `symbol_earnings_calendar`.

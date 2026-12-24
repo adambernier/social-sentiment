@@ -2,7 +2,7 @@
 
 use crate::market::SectorRelativeScore;
 use crate::timeseries::sqrt_nonneg;
-use crate::volatility::VolatilityRegime;
+use crate::volatility::{VolPricingEdge, VolatilityRegime};
 
 /// Support proximity band around the support price (`±2.5%`).
 pub const SUPPORT_NEAR_BAND: f64 = 0.025;
@@ -945,6 +945,17 @@ pub fn refine_strategy_with_volatility(
     vix_price: Option<f64>,
     vol_regime: Option<VolatilityRegime>,
 ) -> OpportunityStrategy {
+    refine_strategy_with_volatility_and_iv(class, vix_price, vol_regime, None)
+}
+
+/// Select an options/equity strategy using directional signal class, macro VIX,
+/// predicted single-stock 6h volatility regime, and optional options IV pricing edge.
+pub fn refine_strategy_with_volatility_and_iv(
+    class: OpportunityClass,
+    vix_price: Option<f64>,
+    vol_regime: Option<VolatilityRegime>,
+    iv_edge: Option<VolPricingEdge>,
+) -> OpportunityStrategy {
     let vix = vix_price.filter(|v| v.is_finite()).unwrap_or(15.0);
     let high_single_stock = matches!(
         vol_regime,
@@ -953,24 +964,38 @@ pub fn refine_strategy_with_volatility(
     let low_single_stock = matches!(vol_regime, Some(VolatilityRegime::Low));
 
     match class {
-        OpportunityClass::StrongBuy | OpportunityClass::Accumulate => {
-            if high_single_stock || vix > 22.0 {
-                OpportunityStrategy::SellPutCreditSpreads
-            } else if (low_single_stock && vix < 18.0) || (vol_regime.is_none() && vix < 15.0) {
-                OpportunityStrategy::LongCallOption
-            } else {
-                OpportunityStrategy::LongSharesOrBullCallSpread
+        OpportunityClass::StrongBuy | OpportunityClass::Accumulate => match iv_edge {
+            Some(VolPricingEdge::RichIv) => OpportunityStrategy::SellPutCreditSpreads,
+            Some(VolPricingEdge::CheapIv) => {
+                if high_single_stock {
+                    OpportunityStrategy::LongSharesOrBullCallSpread
+                } else {
+                    OpportunityStrategy::LongCallOption
+                }
             }
-        }
+            None | Some(VolPricingEdge::FairIv) => {
+                if high_single_stock || vix > 22.0 {
+                    OpportunityStrategy::SellPutCreditSpreads
+                } else if (low_single_stock && vix < 18.0) || (vol_regime.is_none() && vix < 15.0) {
+                    OpportunityStrategy::LongCallOption
+                } else {
+                    OpportunityStrategy::LongSharesOrBullCallSpread
+                }
+            }
+        },
         OpportunityClass::HoldNeutral => OpportunityStrategy::HoldOrSellCoveredCalls,
         OpportunityClass::NoSetup => OpportunityStrategy::StandAside,
-        OpportunityClass::CautionOverbought => {
-            if high_single_stock || vix > 22.0 {
-                OpportunityStrategy::SellCallCreditSpreads
-            } else {
-                OpportunityStrategy::ProtectLongsOrBuyPuts
+        OpportunityClass::CautionOverbought => match iv_edge {
+            Some(VolPricingEdge::RichIv) => OpportunityStrategy::SellCallCreditSpreads,
+            Some(VolPricingEdge::CheapIv) => OpportunityStrategy::ProtectLongsOrBuyPuts,
+            None | Some(VolPricingEdge::FairIv) => {
+                if high_single_stock || vix > 22.0 {
+                    OpportunityStrategy::SellCallCreditSpreads
+                } else {
+                    OpportunityStrategy::ProtectLongsOrBuyPuts
+                }
             }
-        }
+        },
     }
 }
 
@@ -2481,7 +2506,13 @@ mod kani_proofs {
             3 => Some(VolatilityRegime::Extreme),
             _ => None,
         };
-        let strat = refine_strategy_with_volatility(class, vix, regime);
+        let iv_edge = match kani::any::<u8>() % 4 {
+            0 => Some(VolPricingEdge::CheapIv),
+            1 => Some(VolPricingEdge::FairIv),
+            2 => Some(VolPricingEdge::RichIv),
+            _ => None,
+        };
+        let strat = refine_strategy_with_volatility_and_iv(class, vix, regime, iv_edge);
         match class {
             OpportunityClass::StrongBuy | OpportunityClass::Accumulate => {
                 assert!(strat.is_bullish());
@@ -2496,5 +2527,59 @@ mod kani_proofs {
                 assert_eq!(strat, OpportunityStrategy::StandAside);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod iv_strategy_tests {
+    use super::*;
+
+    #[test]
+    fn iv_pricing_edge_refines_bullish_and_bearish_strategies() {
+        assert_eq!(
+            refine_strategy_with_volatility_and_iv(
+                OpportunityClass::StrongBuy,
+                Some(15.0),
+                Some(VolatilityRegime::Normal),
+                Some(VolPricingEdge::RichIv),
+            ),
+            OpportunityStrategy::SellPutCreditSpreads
+        );
+        assert_eq!(
+            refine_strategy_with_volatility_and_iv(
+                OpportunityClass::Accumulate,
+                Some(20.0),
+                Some(VolatilityRegime::Normal),
+                Some(VolPricingEdge::CheapIv),
+            ),
+            OpportunityStrategy::LongCallOption
+        );
+        assert_eq!(
+            refine_strategy_with_volatility_and_iv(
+                OpportunityClass::StrongBuy,
+                Some(20.0),
+                Some(VolatilityRegime::Elevated),
+                Some(VolPricingEdge::CheapIv),
+            ),
+            OpportunityStrategy::LongSharesOrBullCallSpread
+        );
+        assert_eq!(
+            refine_strategy_with_volatility_and_iv(
+                OpportunityClass::CautionOverbought,
+                Some(16.0),
+                Some(VolatilityRegime::Normal),
+                Some(VolPricingEdge::RichIv),
+            ),
+            OpportunityStrategy::SellCallCreditSpreads
+        );
+        assert_eq!(
+            refine_strategy_with_volatility_and_iv(
+                OpportunityClass::CautionOverbought,
+                Some(28.0),
+                Some(VolatilityRegime::Elevated),
+                Some(VolPricingEdge::CheapIv),
+            ),
+            OpportunityStrategy::ProtectLongsOrBuyPuts
+        );
     }
 }

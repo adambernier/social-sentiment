@@ -12,7 +12,7 @@ use reqwest::{
 use serde_json::Value;
 use social_sentiment_core::{
     producer::{AdapterOutcome, ProviderStatus},
-    repository::GlobalMarketBar,
+    repository::{GlobalMarketBar, OptionsSnapshot},
     schemas::{StockMetrics, StockQuote},
 };
 use tokio::sync::Mutex;
@@ -29,6 +29,7 @@ const YAHOO_BROWSER_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const YAHOO_COOKIE_URL: &str = "https://fc.yahoo.com";
 const YAHOO_CRUMB_URL: &str = "https://query1.finance.yahoo.com/v1/test/getcrumb";
+const YAHOO_OPTIONS_BASE: &str = "https://query1.finance.yahoo.com/v7/finance/options";
 const FINNHUB_METRIC_URL: &str = "https://finnhub.io/api/v1/stock/metric";
 const YAHOO_AUTH_TTL: Duration = Duration::from_secs(3600);
 
@@ -54,6 +55,7 @@ pub struct YahooProvider {
     client: Client,
     chart_base: String,
     summary_base: String,
+    options_base: String,
     cookie_url: String,
     crumb_url: String,
     finnhub_metric_url: String,
@@ -71,6 +73,7 @@ impl YahooProvider {
             client,
             chart_base: "https://query1.finance.yahoo.com/v8/finance/chart".into(),
             summary_base: "https://query1.finance.yahoo.com/v10/finance/quoteSummary".into(),
+            options_base: YAHOO_OPTIONS_BASE.into(),
             cookie_url: YAHOO_COOKIE_URL.into(),
             crumb_url: YAHOO_CRUMB_URL.into(),
             finnhub_metric_url: FINNHUB_METRIC_URL.into(),
@@ -84,6 +87,7 @@ impl YahooProvider {
             client,
             chart_base,
             summary_base,
+            options_base: YAHOO_OPTIONS_BASE.into(),
             cookie_url: YAHOO_COOKIE_URL.into(),
             crumb_url: YAHOO_CRUMB_URL.into(),
             finnhub_metric_url: FINNHUB_METRIC_URL.into(),
@@ -255,6 +259,106 @@ impl YahooProvider {
             }
         }
         Ok(None)
+    }
+
+    async fn fetch_options_json(
+        &self,
+        symbol: &str,
+        auth: &YahooAuth,
+        expiration_ts: Option<i64>,
+    ) -> Result<(StatusCode, Option<Value>)> {
+        let mut url = Url::parse(&self.options_base)?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("invalid Yahoo options base"))?
+            .push(symbol);
+        let mut req = self
+            .client
+            .get(url)
+            .header(USER_AGENT, YAHOO_BROWSER_USER_AGENT)
+            .header(COOKIE, &auth.cookie)
+            .query(&[("crumb", auth.crumb.as_str())]);
+        if let Some(exp) = expiration_ts {
+            req = req.query(&[("date", exp)]);
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Ok((status, None));
+        }
+        let value: Value = resp.json().await?;
+        Ok((status, Some(value)))
+    }
+
+    pub async fn fetch_options_snapshot(
+        &self,
+        symbol: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AdapterOutcome<OptionsSnapshot>> {
+        let Some(mut auth) = self.get_or_refresh_auth(false).await? else {
+            return Ok(AdapterOutcome::failure(
+                ProviderStatus::TransientError,
+                None,
+            ));
+        };
+        let (mut status, mut body) = self.fetch_options_json(symbol, &auth, None).await?;
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            let Some(fresh_auth) = self.get_or_refresh_auth(true).await? else {
+                return Ok(AdapterOutcome::failure(ProviderStatus::Blocked, None));
+            };
+            auth = fresh_auth;
+            (status, body) = self.fetch_options_json(symbol, &auth, None).await?;
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return Ok(AdapterOutcome::failure(ProviderStatus::RateLimited, None));
+        }
+        if !status.is_success() {
+            warn!(symbol, %status, "Yahoo options endpoint returned non-success");
+            return Ok(AdapterOutcome::failure(
+                ProviderStatus::TransientError,
+                None,
+            ));
+        }
+        let Some(root) = body else {
+            return Ok(AdapterOutcome::success(Vec::new()));
+        };
+        let Some((mut snapshot, exp_dates)) = parse_yahoo_options_chain(&root, symbol, now)? else {
+            return Ok(AdapterOutcome::success(Vec::new()));
+        };
+
+        // Avoid 0-DTE / 1-DTE IV distortion by jumping to the first expiration with >= 2 DTE.
+        if snapshot.dte_days < 2 {
+            let today = now.date_naive();
+            let candidate = exp_dates
+                .iter()
+                .copied()
+                .filter_map(|ts| {
+                    let d = Utc.timestamp_opt(ts, 0).single()?.date_naive();
+                    let dte = (d - today).num_days();
+                    (2..=45).contains(&dte).then_some((dte, ts))
+                })
+                .min_by_key(|(dte, _)| *dte)
+                .map(|(_, ts)| ts)
+                .or_else(|| {
+                    exp_dates.iter().copied().find(|&ts| {
+                        Utc.timestamp_opt(ts, 0)
+                            .single()
+                            .is_some_and(|dt| (dt.date_naive() - today).num_days() >= 2)
+                    })
+                });
+            if let Some(next_exp) = candidate {
+                if let Ok((st2, Some(root2))) =
+                    self.fetch_options_json(symbol, &auth, Some(next_exp)).await
+                {
+                    if st2.is_success() {
+                        if let Ok(Some((snap2, _))) = parse_yahoo_options_chain(&root2, symbol, now)
+                        {
+                            snapshot = snap2;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(AdapterOutcome::success(vec![snapshot]))
     }
 
     async fn daily_history(&self, symbol: &str) -> Result<AdapterOutcome<DailyClose>> {
@@ -643,6 +747,161 @@ pub(crate) fn parse_finnhub_pe(value: &Value) -> Option<f64> {
     })
 }
 
+/// Extract ATM implied volatility, Brownian-scaled implied 6h range %, and put/call flow
+/// from a Yahoo Finance `/v7/finance/options/{symbol}` response payload.
+pub fn parse_yahoo_options_chain(
+    root: &Value,
+    symbol: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<(OptionsSnapshot, Vec<i64>)>> {
+    let Some(result) = root.pointer("/optionChain/result/0") else {
+        return Ok(None);
+    };
+    let underlying_price = [
+        "/quote/regularMarketPrice",
+        "/quote/postMarketPrice",
+        "/quote/preMarketPrice",
+    ]
+    .into_iter()
+    .find_map(|ptr| {
+        result
+            .pointer(ptr)
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+    });
+    let Some(underlying_price) = underlying_price else {
+        return Ok(None);
+    };
+
+    let exp_dates: Vec<i64> = result
+        .get("expirationDates")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_default();
+
+    let Some(chain) = result.pointer("/options/0") else {
+        return Ok(None);
+    };
+    let Some(exp_ts) = chain.get("expirationDate").and_then(Value::as_i64) else {
+        return Ok(None);
+    };
+    let Some(exp_dt) = Utc.timestamp_opt(exp_ts, 0).single() else {
+        return Ok(None);
+    };
+    let expiration_date = exp_dt.date_naive();
+    let dte_days = (expiration_date - now.date_naive()).num_days().max(0) as i32;
+
+    let calls = chain
+        .get("calls")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let puts = chain
+        .get("puts")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let (call_vol, call_oi) = sum_option_activity(calls);
+    let (put_vol, put_oi) = sum_option_activity(puts);
+    let put_call_volume_ratio = (call_vol > 0).then_some(put_vol as f64 / call_vol as f64);
+
+    let best_call = nearest_atm_contract(calls, underlying_price);
+    let best_put = nearest_atm_contract(puts, underlying_price);
+
+    let (atm_strike, atm_iv) = match (best_call, best_put) {
+        (Some((cs, civ)), Some((ps, piv))) => {
+            let strike = if (cs - underlying_price).abs() <= (ps - underlying_price).abs() {
+                cs
+            } else {
+                ps
+            };
+            (Some(strike), Some((civ + piv) * 0.5))
+        }
+        (Some((cs, civ)), None) => (Some(cs), Some(civ)),
+        (None, Some((ps, piv))) => (Some(ps), Some(piv)),
+        (None, None) => (None, None),
+    };
+
+    let implied_6h_range_pct =
+        atm_iv.and_then(social_sentiment_math::volatility::implied_6h_range_pct_from_iv);
+
+    Ok(Some((
+        OptionsSnapshot {
+            symbol: symbol.trim().to_ascii_uppercase(),
+            observed_at: now,
+            expiration_date,
+            dte_days,
+            underlying_price,
+            atm_strike,
+            atm_iv,
+            implied_6h_range_pct,
+            call_volume: (call_vol > 0).then_some(call_vol),
+            put_volume: (put_vol > 0).then_some(put_vol),
+            call_open_interest: (call_oi > 0).then_some(call_oi),
+            put_open_interest: (put_oi > 0).then_some(put_oi),
+            put_call_volume_ratio,
+            source: "yahoo-options".to_owned(),
+        },
+        exp_dates,
+    )))
+}
+
+fn sum_option_activity(contracts: &[Value]) -> (i64, i64) {
+    let mut vol = 0_i64;
+    let mut oi = 0_i64;
+    for c in contracts {
+        if let Some(v) = c.get("volume").and_then(Value::as_i64).filter(|v| *v > 0) {
+            vol = vol.saturating_add(v);
+        }
+        if let Some(o) = c
+            .get("openInterest")
+            .and_then(Value::as_i64)
+            .filter(|v| *v > 0)
+        {
+            oi = oi.saturating_add(o);
+        }
+    }
+    (vol, oi)
+}
+
+fn nearest_atm_contract(contracts: &[Value], spot: f64) -> Option<(f64, f64)> {
+    let mut best_active: Option<(f64, f64, f64)> = None;
+    let mut best_any: Option<(f64, f64, f64)> = None;
+    for c in contracts {
+        let Some(strike) = c
+            .get("strike")
+            .and_then(Value::as_f64)
+            .filter(|s| s.is_finite() && *s > 0.0)
+        else {
+            continue;
+        };
+        let dist_frac = (strike - spot).abs() / spot;
+        if dist_frac > 0.15 {
+            continue;
+        }
+        let Some(iv) = c
+            .get("impliedVolatility")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.01 && *v < 5.0)
+        else {
+            continue;
+        };
+        let active = c.get("bid").and_then(Value::as_f64).unwrap_or(0.0) > 0.0
+            || c.get("ask").and_then(Value::as_f64).unwrap_or(0.0) > 0.0
+            || c.get("volume").and_then(Value::as_i64).unwrap_or(0) > 0
+            || c.get("openInterest").and_then(Value::as_i64).unwrap_or(0) > 0;
+        let dist = (strike - spot).abs();
+        if best_any.is_none_or(|(d, _, _)| dist < d) {
+            best_any = Some((dist, strike, iv));
+        }
+        if active && best_active.is_none_or(|(d, _, _)| dist < d) {
+            best_active = Some((dist, strike, iv));
+        }
+    }
+    best_active.or(best_any).map(|(_, s, iv)| (s, iv))
+}
+
 fn session_time(
     metadata: &serde_json::Map<String, Value>,
     key: &str,
@@ -788,5 +1047,87 @@ mod tests {
 
         let neg: Value = serde_json::from_str(r#"{"metric":{"peTTM":-12.3}}"#).unwrap();
         assert_eq!(parse_finnhub_pe(&neg), None);
+    }
+
+    #[test]
+    fn parse_yahoo_options_chain_computes_atm_iv_range_and_pc_ratio() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 24, 15, 0, 0).unwrap();
+        let exp_ts = Utc
+            .with_ymd_and_hms(2027, 1, 15, 0, 0, 0)
+            .unwrap()
+            .timestamp();
+        let root: Value = serde_json::from_value(serde_json::json!({
+            "optionChain": {
+                "result": [{
+                    "quote": { "regularMarketPrice": 100.0 },
+                    "expirationDates": [exp_ts],
+                    "options": [{
+                        "expirationDate": exp_ts,
+                        "calls": [
+                            { "strike": 95.0, "impliedVolatility": 0.40, "bid": 6.0, "ask": 6.2, "volume": 200, "openInterest": 500 },
+                            { "strike": 100.0, "impliedVolatility": 0.30, "bid": 3.0, "ask": 3.2, "volume": 300, "openInterest": 800 },
+                            { "strike": 140.0, "impliedVolatility": 0.90, "bid": 0.1, "ask": 0.2, "volume": 100, "openInterest": 200 }
+                        ],
+                        "puts": [
+                            { "strike": 101.0, "impliedVolatility": 0.34, "bid": 3.1, "ask": 3.3, "volume": 400, "openInterest": 900 },
+                            { "strike": 90.0, "impliedVolatility": 0.50, "bid": 1.0, "ask": 1.2, "volume": 200, "openInterest": 600 }
+                        ]
+                    }]
+                }]
+            }
+        }))
+        .unwrap();
+
+        let (snap, exps) = parse_yahoo_options_chain(&root, "nvda", now)
+            .unwrap()
+            .expect("expected snapshot");
+        assert_eq!(exps, vec![exp_ts]);
+        assert_eq!(snap.symbol, "NVDA");
+        assert_eq!(snap.dte_days, 22);
+        assert_eq!(snap.atm_strike, Some(100.0));
+        let iv = snap.atm_iv.unwrap();
+        assert!(
+            (iv - 0.32).abs() < 1e-9,
+            "expected avg(0.30, 0.34), got {iv}"
+        );
+        assert!(snap.implied_6h_range_pct.unwrap() > 2.5);
+        assert_eq!(snap.call_volume, Some(600));
+        assert_eq!(snap.put_volume, Some(600));
+        assert!((snap.put_call_volume_ratio.unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parse_yahoo_options_chain_falls_back_when_off_hours_quotes_zero_and_handles_empty() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 24, 2, 0, 0).unwrap();
+        let exp_ts = Utc
+            .with_ymd_and_hms(2027, 1, 2, 0, 0, 0)
+            .unwrap()
+            .timestamp();
+        let off_hours: Value = serde_json::from_value(serde_json::json!({
+            "optionChain": {
+                "result": [{
+                    "quote": { "postMarketPrice": 50.0 },
+                    "expirationDates": [exp_ts],
+                    "options": [{
+                        "expirationDate": exp_ts,
+                        "calls": [
+                            { "strike": 50.0, "impliedVolatility": 0.45, "bid": 0.0, "ask": 0.0, "volume": 0, "openInterest": 0 }
+                        ],
+                        "puts": []
+                    }]
+                }]
+            }
+        }))
+        .unwrap();
+        let (snap, _) = parse_yahoo_options_chain(&off_hours, "ASTS", now)
+            .unwrap()
+            .expect("expected off-hours fallback snapshot");
+        assert_eq!(snap.atm_iv, Some(0.45));
+        assert_eq!(snap.put_call_volume_ratio, None);
+
+        let empty: Value = serde_json::from_str(r#"{"optionChain":{"result":[]}}"#).unwrap();
+        assert!(parse_yahoo_options_chain(&empty, "ASTS", now)
+            .unwrap()
+            .is_none());
     }
 }

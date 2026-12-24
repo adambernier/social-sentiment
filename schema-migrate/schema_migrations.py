@@ -86,6 +86,10 @@ MIGRATIONS = (
         "0013_signal_ledger",
         Path(__file__).parent / "0013_signal_ledger.sql",
     ),
+    Migration(
+        "0014_options_implied_vol",
+        Path(__file__).parent / "0014_options_implied_vol.sql",
+    ),
 )
 
 

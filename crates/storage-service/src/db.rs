@@ -64,7 +64,7 @@ pub const ROLLUP_AND_PRUNE_POSTS_SQL: &str = r#"
             probabilities.positive_probability
                 - probabilities.negative_probability AS signal,
             CASE
-                WHEN p.platform IN ('finnhub', 'alpaca') THEN
+                WHEN p.platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar') THEN
                     CASE p.source_tier
                         WHEN 1 THEN 3.0
                         WHEN 2 THEN 1.8

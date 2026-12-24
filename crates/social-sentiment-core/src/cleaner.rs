@@ -194,6 +194,15 @@ pub fn simhash_distance(a: i64, b: i64) -> u32 {
     ((a as u64) ^ (b as u64)).count_ones()
 }
 
+/// Dedicated news platforms scored by FinBERT and weighted by publisher tier.
+pub const NEWS_PLATFORMS: &[&str] = &["finnhub", "alpaca", "press_wire", "sec_edgar"];
+
+/// Returns `true` when `platform` is a news or primary-filing feed scored by FinBERT.
+#[inline]
+pub fn is_news_platform(platform: &str) -> bool {
+    NEWS_PLATFORMS.contains(&platform)
+}
+
 /// Classify a news publisher string into a credibility tier:
 /// - `1`: Primary financial wires & regulatory filings (Reuters, Bloomberg, WSJ, Dow Jones, FT, AP, SEC, Nikkei)
 /// - `2`: Major financial press & official release wires (CNBC, MarketWatch, Barron's, Seeking Alpha, Business Wire, etc.)
@@ -441,10 +450,21 @@ mod tests {
     fn source_tier_classifies_wires_vs_aggregators() {
         assert_eq!(classify_news_source_tier(Some("Reuters")), 1);
         assert_eq!(classify_news_source_tier(Some("Bloomberg News")), 1);
+        assert_eq!(classify_news_source_tier(Some("SEC EDGAR")), 1);
         assert_eq!(classify_news_source_tier(Some("CNBC")), 2);
         assert_eq!(classify_news_source_tier(Some("Seeking Alpha")), 2);
+        assert_eq!(classify_news_source_tier(Some("Business Wire")), 2);
+        assert_eq!(classify_news_source_tier(Some("GlobeNewswire")), 2);
+        assert_eq!(classify_news_source_tier(Some("PR Newswire")), 2);
         assert_eq!(classify_news_source_tier(Some("Benzinga")), 3);
         assert_eq!(classify_news_source_tier(None), 3);
+
+        for p in ["finnhub", "alpaca", "press_wire", "sec_edgar"] {
+            assert!(is_news_platform(p), "expected {p} to be a news platform");
+        }
+        for p in ["bluesky", "stocktwits", "reddit"] {
+            assert!(!is_news_platform(p), "expected {p} to be social");
+        }
     }
 
     #[test]

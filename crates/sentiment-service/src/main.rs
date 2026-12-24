@@ -36,7 +36,7 @@ struct SentimentModels {
 
 impl SentimentModels {
     fn model_for(&self, platform: &str) -> &Arc<SentimentModel> {
-        if matches!(platform, "finnhub" | "alpaca") {
+        if social_sentiment_core::cleaner::is_news_platform(platform) {
             self.news.as_ref().unwrap_or(&self.social)
         } else {
             &self.social
@@ -167,7 +167,7 @@ async fn score_group(model: Arc<SentimentModel>, posts: &[CleanPost]) -> Result<
         let body_idx = texts.len();
         texts.push(body.to_owned());
 
-        let is_news = matches!(post.platform.as_str(), "finnhub" | "alpaca");
+        let is_news = social_sentiment_core::cleaner::is_news_platform(&post.platform);
         let head_idx = if is_news {
             post.headline
                 .as_deref()
@@ -221,7 +221,8 @@ async fn process_batch(
     let mut social_indices = Vec::new();
     let mut news_indices = Vec::new();
     for (idx, post) in posts.iter().enumerate() {
-        if models.news.is_some() && matches!(post.platform.as_str(), "finnhub" | "alpaca") {
+        if models.news.is_some() && social_sentiment_core::cleaner::is_news_platform(&post.platform)
+        {
             news_indices.push(idx);
         } else {
             social_indices.push(idx);

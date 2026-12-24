@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use serde_json::Value;
-use social_sentiment_core::repository::SecFiling;
+use social_sentiment_core::{cleaner::hash_canonical_url, repository::SecFiling, schemas::RawPost};
 
 pub const SEC_COMPANY_TICKERS_URL: &str = "https://www.sec.gov/files/company_tickers.json";
 
@@ -26,6 +26,223 @@ pub fn is_tracked_form(form: &str) -> bool {
 /// Returns true when the form is a Form 4 / Form 4 amendment whose XML should be parsed.
 pub fn is_form4(form: &str) -> bool {
     matches!(form.trim().to_ascii_uppercase().as_str(), "4" | "4/A")
+}
+
+/// Returns true for material 8-K/6-K filings worth fetching Exhibit 99.1 / primary text for FinBERT.
+pub fn is_material_8k_for_news(filing: &SecFiling) -> bool {
+    let form = filing.form_type.trim().to_ascii_uppercase();
+    if matches!(form.as_str(), "6-K" | "6-K/A") {
+        return true;
+    }
+    if !matches!(form.as_str(), "8-K" | "8-K/A") {
+        return false;
+    }
+    filing
+        .items
+        .iter()
+        .any(|item| matches!(item.trim(), "1.01" | "2.01" | "2.02" | "7.01" | "8.01"))
+}
+
+/// Build the SEC Archives `index.json` directory URL for a filing.
+pub fn filing_index_json_url(cik10: &str, accession_number: &str) -> String {
+    archive_document_url(cik10, accession_number, "index.json")
+}
+
+/// Select the best Exhibit 99.1 press release document name from an SEC `index.json` payload.
+pub fn select_exhibit_99_1_doc(index_json: &[u8]) -> Option<String> {
+    let root: Value = serde_json::from_slice(index_json).ok()?;
+    let items = root.pointer("/directory/item")?.as_array()?;
+    let mut best: Option<(u8, String)> = None;
+    for entry in items {
+        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let lower = name.trim().to_ascii_lowercase();
+        if !(lower.ends_with(".htm") || lower.ends_with(".html") || lower.ends_with(".txt")) {
+            continue;
+        }
+        if lower.contains("-index") || lower.contains("cal.xml") || lower.contains("xsl") {
+            continue;
+        }
+        let score = if lower.contains("ex99-1")
+            || lower.contains("ex99_1")
+            || lower.contains("ex-99-1")
+            || lower.contains("ex-99_1")
+            || lower.contains("ex991")
+            || lower.contains("99.1")
+        {
+            3
+        } else if lower.contains("ex99")
+            || lower.contains("ex-99")
+            || lower.contains("99-1")
+            || lower.contains("99_1")
+            || lower.contains("press")
+            || lower.contains("release")
+            || lower.contains("earnings")
+        {
+            2
+        } else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(s, _)| score > *s) {
+            best = Some((score, name.trim().to_owned()));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+/// Extract a concise `(headline, summary)` from an SEC 8-K / Exhibit 99.1 HTML or text document.
+pub fn extract_sec_exhibit_summary(
+    raw_doc: &str,
+    symbol: &str,
+    form_type: &str,
+    items: &[String],
+) -> Option<(String, String)> {
+    let stripped = strip_script_style_and_tags(raw_doc);
+    let decoded = decode_xml_entities(&stripped);
+    let mut paragraphs: Vec<String> = Vec::new();
+    for line in decoded.lines() {
+        let normalized = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if normalized.len() < 18 {
+            continue;
+        }
+        let upper = normalized.to_ascii_uppercase();
+        if upper.starts_with("UNITED STATES SECURITIES")
+            || upper.starts_with("SECURITIES AND EXCHANGE COMMISSION")
+            || upper.starts_with("WASHINGTON, D.C.")
+            || upper.starts_with("TABLE OF CONTENTS")
+            || upper == "EXHIBIT 99.1"
+            || upper.starts_with("EXHIBIT 99.1 ") && normalized.len() < 32
+            || upper.starts_with("FORM 8-K")
+            || upper.starts_with("SIGNATURES")
+            || upper.starts_with("PURSUANT TO THE REQUIREMENTS")
+            || upper.starts_with("FORWARD-LOOKING STATEMENTS")
+        {
+            continue;
+        }
+        paragraphs.push(normalized);
+        if paragraphs.len() >= 6 {
+            break;
+        }
+    }
+    if paragraphs.is_empty() {
+        return None;
+    }
+    let item_tag = if items.is_empty() {
+        form_type.to_owned()
+    } else {
+        format!("{form_type} Item {}", items.join("/"))
+    };
+    let raw_headline = format!("{symbol} {item_tag}: {}", paragraphs[0]);
+    let headline = raw_headline.chars().take(180).collect::<String>();
+    let summary_joined = paragraphs.join(" ");
+    let summary = summary_joined.chars().take(550).collect::<String>();
+    Some((headline, summary))
+}
+
+/// Build a Tier-1 `sec_edgar` `RawPost` for FinBERT news sentiment scoring.
+pub fn build_sec_8k_raw_post(
+    filing: &SecFiling,
+    doc_url: &str,
+    headline: String,
+    summary: String,
+    now: DateTime<Utc>,
+) -> RawPost {
+    let text = if summary.trim().is_empty() {
+        headline.clone()
+    } else {
+        format!("{headline}. {summary}")
+    };
+    let mut rp = crate::raw_post(
+        format!("sec_edgar_{}_{}", filing.symbol, filing.accession_number),
+        &filing.symbol,
+        "sec_edgar",
+        text,
+        filing.accepted_at,
+        1,
+        now,
+    );
+    rp.source_publisher = Some("SEC EDGAR".to_owned());
+    rp.canonical_url_hash = hash_canonical_url(doc_url);
+    rp.headline = Some(headline);
+    rp.matched_symbol_count = 1;
+    rp
+}
+
+fn strip_script_style_and_tags(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut cleaned = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    while pos < input.len() {
+        if let Some(script_rel) = lower[pos..].find("<script") {
+            let abs = pos + script_rel;
+            cleaned.push_str(&input[pos..abs]);
+            if let Some(end_rel) = lower[abs..].find("</script>") {
+                pos = abs + end_rel + 9;
+                continue;
+            }
+            break;
+        }
+        cleaned.push_str(&input[pos..]);
+        break;
+    }
+
+    let lower2 = cleaned.to_ascii_lowercase();
+    let mut cleaned2 = String::with_capacity(cleaned.len());
+    let mut pos2 = 0usize;
+    while pos2 < cleaned.len() {
+        if let Some(style_rel) = lower2[pos2..].find("<style") {
+            let abs = pos2 + style_rel;
+            cleaned2.push_str(&cleaned[pos2..abs]);
+            if let Some(end_rel) = lower2[abs..].find("</style>") {
+                pos2 = abs + end_rel + 8;
+                continue;
+            }
+            break;
+        }
+        cleaned2.push_str(&cleaned[pos2..]);
+        break;
+    }
+
+    let mut out = String::with_capacity(cleaned2.len());
+    let mut in_tag = false;
+    let mut tag_buf = String::new();
+    for ch in cleaned2.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                tag_buf.clear();
+            }
+            '>' => {
+                in_tag = false;
+                let t = tag_buf.trim().to_ascii_lowercase();
+                if t.starts_with('p')
+                    || t.starts_with("/p")
+                    || t.starts_with("br")
+                    || t.starts_with("div")
+                    || t.starts_with("/div")
+                    || t.starts_with("tr")
+                    || t.starts_with("/tr")
+                    || t.starts_with("h1")
+                    || t.starts_with("h2")
+                    || t.starts_with("/h1")
+                    || t.starts_with("/h2")
+                    || t.starts_with("li")
+                {
+                    out.push('\n');
+                } else {
+                    out.push(' ');
+                }
+            }
+            _ if in_tag => {
+                if tag_buf.len() < 16 {
+                    tag_buf.push(ch);
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Parse SEC `company_tickers.json` into an uppercase `SYMBOL -> 10-digit CIK` map.
@@ -566,5 +783,70 @@ mod tests {
         assert_eq!(details.is_10b5_1, Some(true));
         assert_eq!(details.shares, Some(5000.0));
         assert_eq!(details.dollar_value, Some(700_000.0));
+    }
+
+    #[test]
+    fn selects_exhibit_99_1_and_extracts_summary_for_sec_news_post() {
+        let index_json = serde_json::json!({
+            "directory": {
+                "item": [
+                    { "name": "0001045810-26-000123-index.htm" },
+                    { "name": "nvda-20261224.htm" },
+                    { "name": "ex99-1_earnings.htm" },
+                    { "name": "logo.jpg" }
+                ]
+            }
+        });
+        let doc = select_exhibit_99_1_doc(index_json.to_string().as_bytes()).unwrap();
+        assert_eq!(doc, "ex99-1_earnings.htm");
+
+        let html = r#"
+        <html><head><style>body { color: black; }</style></head><body>
+          <p>EXHIBIT 99.1</p>
+          <p>UNITED STATES SECURITIES AND EXCHANGE COMMISSION</p>
+          <h1>NVIDIA Reports Record Quarterly Revenue of $42.5 Billion</h1>
+          <p>Data center revenue rose 68% year-over-year driven by Blackwell demand and raised Q4 outlook.</p>
+        </body></html>
+        "#;
+        let (headline, summary) =
+            extract_sec_exhibit_summary(html, "NVDA", "8-K", &["2.02".to_owned()]).unwrap();
+        assert!(headline.contains("NVDA 8-K Item 2.02"));
+        assert!(headline.contains("Record Quarterly Revenue"));
+        assert!(summary.contains("Blackwell demand"));
+        assert!(!summary.contains("color: black"));
+
+        let filing = SecFiling {
+            symbol: "NVDA".to_owned(),
+            accession_number: "0001045810-26-000123".to_owned(),
+            cik: "0001045810".to_owned(),
+            form_type: "8-K".to_owned(),
+            filing_date: NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+            accepted_at: Utc::now(),
+            items: vec!["2.02".to_owned()],
+            primary_doc: Some("nvda-20261224.htm".to_owned()),
+            primary_doc_description: Some("8-K".to_owned()),
+            filing_url: "https://www.sec.gov/Archives/edgar/data/1045810/000104581026000123/nvda-20261224.htm".to_owned(),
+            insider_name: None,
+            insider_title: None,
+            is_officer: None,
+            is_director: None,
+            is_ten_percent_owner: None,
+            transaction_code: None,
+            is_10b5_1: None,
+            shares: None,
+            price_per_share: None,
+            dollar_value: None,
+            source: "sec-edgar".to_owned(),
+        };
+        assert!(is_material_8k_for_news(&filing));
+        let post = build_sec_8k_raw_post(
+            &filing,
+            "https://www.sec.gov/Archives/edgar/data/1045810/000104581026000123/ex99-1_earnings.htm",
+            headline,
+            summary,
+            Utc::now(),
+        );
+        assert_eq!(post.platform, "sec_edgar");
+        assert_eq!(post.source_publisher.as_deref(), Some("SEC EDGAR"));
     }
 }

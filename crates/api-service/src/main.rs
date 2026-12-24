@@ -30,10 +30,10 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing::{error, info, warn};
 
 use social_sentiment_math::{
-    scoring::refine_strategy_with_volatility,
+    scoring::refine_strategy_with_volatility_and_iv,
     volatility::{
-        predict_6h_volatility, VolatilityForecastInputs, VolatilityModelWeights, VOL_FEATURE_COUNT,
-        VOL_FEATURE_NAMES,
+        classify_vol_pricing_edge, predict_6h_volatility, VolatilityForecastInputs,
+        VolatilityModelWeights, VOL_FEATURE_COUNT, VOL_FEATURE_NAMES,
     },
 };
 
@@ -441,6 +441,34 @@ struct VolatilityForecastResponse {
     drivers: Vec<String>,
     #[serde(rename = "modelSource")]
     model_source: String,
+    #[serde(rename = "implied6hRangePct", skip_serializing_if = "Option::is_none")]
+    implied_6h_range_pct: Option<f64>,
+    #[serde(rename = "atmIvPct", skip_serializing_if = "Option::is_none")]
+    atm_iv_pct: Option<f64>,
+    #[serde(rename = "volEdgeRatio", skip_serializing_if = "Option::is_none")]
+    vol_edge_ratio: Option<f64>,
+    #[serde(rename = "volPricingEdge", skip_serializing_if = "Option::is_none")]
+    vol_pricing_edge: Option<String>,
+    #[serde(
+        rename = "volPricingEdgeLabel",
+        skip_serializing_if = "Option::is_none"
+    )]
+    vol_pricing_edge_label: Option<String>,
+    #[serde(rename = "putCallVolumeRatio", skip_serializing_if = "Option::is_none")]
+    put_call_volume_ratio: Option<f64>,
+    #[serde(rename = "optionsExpiration", skip_serializing_if = "Option::is_none")]
+    options_expiration: Option<String>,
+    #[serde(rename = "optionsDteDays", skip_serializing_if = "Option::is_none")]
+    options_dte_days: Option<i32>,
+}
+
+#[derive(Debug, Clone)]
+struct LatestOptionsImplied {
+    expiration_date: chrono::NaiveDate,
+    dte_days: i32,
+    atm_iv: Option<f64>,
+    implied_6h_range_pct: Option<f64>,
+    put_call_volume_ratio: Option<f64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1257,7 +1285,14 @@ async fn sources_handler(
         return Ok(Json(cached));
     }
 
-    let platforms = vec!["bluesky", "stocktwits", "finnhub", "alpaca"];
+    let platforms = vec![
+        "bluesky",
+        "stocktwits",
+        "finnhub",
+        "alpaca",
+        "press_wire",
+        "sec_edgar",
+    ];
     let posts_fut = async {
         sqlx::query(
             r#"
@@ -1755,6 +1790,7 @@ fn evaluate_signal_timeline(
     earnings_calendar: &[(chrono::NaiveDate, Option<String>)],
     vol_model: &VolatilityModelWeights,
     vol_model_source: &str,
+    options_iv: Option<&LatestOptionsImplied>,
 ) -> TimelineEvaluation {
     let n = buckets.len();
     if n == 0 {
@@ -1977,10 +2013,17 @@ fn evaluate_signal_timeline(
                 },
                 vol_model,
             );
-            let refined_strategy = refine_strategy_with_volatility(
+            let edge_info = vol_fc
+                .as_ref()
+                .zip(options_iv.and_then(|o| o.implied_6h_range_pct))
+                .and_then(|(fc, implied)| {
+                    classify_vol_pricing_edge(fc.expected_6h_range_pct, implied)
+                });
+            let refined_strategy = refine_strategy_with_volatility_and_iv(
                 opp.class,
                 pit_vix,
                 vol_fc.as_ref().map(|fc| fc.regime),
+                edge_info.map(|(_, edge)| edge),
             );
             last_opp = Some(OpportunityResponse {
                 score: opp.score,
@@ -2004,6 +2047,15 @@ fn evaluate_signal_timeline(
                     .map(|d| d.as_str().to_string())
                     .collect(),
                 model_source: vol_model_source.to_string(),
+                implied_6h_range_pct: options_iv.and_then(|o| o.implied_6h_range_pct),
+                atm_iv_pct: options_iv.and_then(|o| o.atm_iv.map(|v| v * 100.0)),
+                vol_edge_ratio: edge_info.map(|(ratio, _)| ratio),
+                vol_pricing_edge: edge_info.map(|(_, edge)| edge.as_str().to_string()),
+                vol_pricing_edge_label: edge_info.map(|(_, edge)| edge.label().to_string()),
+                put_call_volume_ratio: options_iv.and_then(|o| o.put_call_volume_ratio),
+                options_expiration: options_iv
+                    .map(|o| o.expiration_date.format("%Y-%m-%d").to_string()),
+                options_dte_days: options_iv.map(|o| o.dte_days),
             });
         }
 
@@ -2118,9 +2170,9 @@ const HOT_POSTS_HOURLY_SQL: &str = r#"
             AS weighted_signal_sum,
         COALESCE(SUM(derived.signal), 0.0)::DOUBLE PRECISION AS signal_sum,
         COALESCE(SUM(derived.signal * derived.signal), 0.0)::DOUBLE PRECISION AS signal_sq_sum,
-        COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('finnhub', 'alpaca')), 0.0)::DOUBLE PRECISION
+        COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar')), 0.0)::DOUBLE PRECISION
             AS news_total_weighted,
-        COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('finnhub', 'alpaca')), 0.0)::DOUBLE PRECISION
+        COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar')), 0.0)::DOUBLE PRECISION
             AS news_weighted_signal,
         COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION
             AS social_total_weighted,
@@ -2132,7 +2184,7 @@ const HOT_POSTS_HOURLY_SQL: &str = r#"
     CROSS JOIN LATERAL (
         SELECT
             CASE
-                WHEN p.platform IN ('finnhub', 'alpaca') THEN
+                WHEN p.platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar') THEN
                     CASE p.source_tier
                         WHEN 1 THEN 3.0
                         WHEN 2 THEN 1.8
@@ -2182,7 +2234,7 @@ const SENTIMENT_BASELINE_28D_SQL: &str = r#"
         CROSS JOIN LATERAL (
             SELECT
                 CASE
-                    WHEN p.platform IN ('finnhub', 'alpaca') THEN
+                    WHEN p.platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar') THEN
                         CASE p.source_tier
                             WHEN 1 THEN 3.0
                             WHEN 2 THEN 1.8
@@ -2448,9 +2500,9 @@ async fn correlation_handler(
                     COALESCE(SUM(weighted_signal_sum), 0.0)::double precision AS weighted_signal_sum,
                     COALESCE(SUM(signal_sum), 0.0)::double precision AS signal_sum,
                     COALESCE(SUM(signal_sq_sum), 0.0)::double precision AS signal_sq_sum,
-                    COALESCE(SUM(weight_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca')), 0.0)::double precision
+                    COALESCE(SUM(weight_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar')), 0.0)::double precision
                         AS news_total_weighted,
-                    COALESCE(SUM(weighted_signal_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca')), 0.0)::double precision
+                    COALESCE(SUM(weighted_signal_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar')), 0.0)::double precision
                         AS news_weighted_signal,
                     COALESCE(SUM(weight_sum) FILTER (WHERE platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::double precision
                         AS social_total_weighted,
@@ -2749,6 +2801,36 @@ async fn correlation_handler(
         Ok::<_, (StatusCode, String)>(rows)
     };
 
+    let options_iv_fut = async {
+        let row = sqlx::query(
+            r#"
+            SELECT expiration_date, dte_days, atm_iv, implied_6h_range_pct, put_call_volume_ratio
+            FROM symbol_options_snapshots
+            WHERE symbol = $1
+              AND observed_at >= NOW() - INTERVAL '7 days'
+            ORDER BY observed_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(&symbol)
+        .fetch_optional(&state.pool)
+        .await;
+        match row {
+            Ok(Some(r)) => Some(LatestOptionsImplied {
+                expiration_date: r.get("expiration_date"),
+                dte_days: r.get("dte_days"),
+                atm_iv: r.get("atm_iv"),
+                implied_6h_range_pct: r.get("implied_6h_range_pct"),
+                put_call_volume_ratio: r.get("put_call_volume_ratio"),
+            }),
+            Ok(None) => None,
+            Err(error) => {
+                tracing::debug!(symbol = %symbol, %error, "options snapshot lookup skipped");
+                None
+            }
+        }
+    };
+
     let (
         (primary_future_symbol, hourly_market_rows),
         agg_rows,
@@ -2772,6 +2854,7 @@ async fn correlation_handler(
         earnings_fut,
         sec_filings_fut,
     )?;
+    let latest_options_iv = options_iv_fut.await;
 
     let recent_sec_filings: Vec<SecFilingSummary> = sec_filing_rows
         .into_iter()
@@ -3031,6 +3114,7 @@ async fn correlation_handler(
         &earnings_calendar,
         &state.vol_model,
         state.vol_model_source,
+        latest_options_iv.as_ref(),
     );
     let current_opp = timeline_eval.opportunity;
     let volatility_forecast = timeline_eval.volatility_forecast;
@@ -3540,6 +3624,7 @@ mod tests {
             &[],
             &default_vol,
             "default",
+            None,
         );
         let display_168 = b_168.split_off(b_168.len() - 169);
 
@@ -3555,6 +3640,7 @@ mod tests {
             &[],
             &default_vol,
             "default",
+            None,
         );
         let display_24 = b_24.split_off(b_24.len() - 25);
 
@@ -3622,8 +3708,16 @@ mod tests {
             .expect("expected prior valid price in sample timeline");
 
         let default_vol = super::VolatilityModelWeights::default();
-        let res =
-            evaluate_signal_timeline(&mut buckets, &accum, &[], &[], &[], &default_vol, "default");
+        let res = evaluate_signal_timeline(
+            &mut buckets,
+            &accum,
+            &[],
+            &[],
+            &[],
+            &default_vol,
+            "default",
+            None,
+        );
         let fc = res
             .volatility_forecast
             .expect("expected volatility forecast");
@@ -3637,6 +3731,43 @@ mod tests {
             "expected closed-hour forecast to inherit catalyst driver from last open bar, got {:?}",
             fc.drivers
         );
+    }
+
+    #[test]
+    fn volatility_forecast_populates_options_iv_edge_fields() {
+        let start = DateTime::parse_from_rfc3339("2026-08-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let (mut buckets, accum) = sample_timeline(start, 200);
+        let default_vol = super::VolatilityModelWeights::default();
+        let exp = chrono::NaiveDate::from_ymd_opt(2026, 8, 28).unwrap();
+        let opts = super::LatestOptionsImplied {
+            expiration_date: exp,
+            dte_days: 19,
+            atm_iv: Some(0.95),
+            implied_6h_range_pct: Some(15.0),
+            put_call_volume_ratio: Some(1.32),
+        };
+        let res = evaluate_signal_timeline(
+            &mut buckets,
+            &accum,
+            &[],
+            &[],
+            &[],
+            &default_vol,
+            "default",
+            Some(&opts),
+        );
+        let fc = res
+            .volatility_forecast
+            .expect("expected volatility forecast");
+        assert_eq!(fc.implied_6h_range_pct, Some(15.0));
+        assert!((fc.atm_iv_pct.unwrap() - 95.0).abs() < 1e-9);
+        assert_eq!(fc.vol_pricing_edge.as_deref(), Some("rich_iv"));
+        assert_eq!(fc.vol_pricing_edge_label.as_deref(), Some("IV RICH"));
+        assert_eq!(fc.put_call_volume_ratio, Some(1.32));
+        assert_eq!(fc.options_expiration.as_deref(), Some("2026-08-28"));
+        assert_eq!(fc.options_dte_days, Some(19));
     }
 
     #[tokio::test]
