@@ -55,6 +55,7 @@ def retention_database():
             "0012_sec_filings.sql",
             "0013_signal_ledger.sql",
             "0014_options_implied_vol.sql",
+            "0015_signal_ledger_meta_prob.sql",
         ):
             conn.execute((migrations_dir / migration_name).read_text())
 

@@ -597,6 +597,7 @@ pub struct ClosedHourCandidate {
     pub sentiment_index: f64,
     pub sentiment_sma: f64,
     pub sentiment_z_score: Option<f64>,
+    pub buzz_z: Option<f64>,
     pub news_sentiment: Option<f64>,
     pub social_sentiment: Option<f64>,
     pub rvol: Option<f64>,
@@ -995,12 +996,14 @@ fn replay_symbol_v3_events(
     let mut lead_rs: Vec<Option<f64>> = vec![None; n];
     let mut sma_series = vec![0.0_f64; n];
     let mut z_series: Vec<Option<f64>> = vec![None; n];
+    let mut buzz_z_series: Vec<Option<f64>> = vec![None; n];
     let mut rvol_series: Vec<Option<f64>> = vec![None; n];
     let mut vix_series: Vec<Option<f64>> = vec![None; n];
     let mut earn_series: Vec<Option<i32>> = vec![None; n];
     let mut opp_snapshots: Vec<Option<social_sentiment_math::scoring::OpportunityResult>> =
         vec![None; n];
     let mut prior_active_sent: VecDeque<f64> = VecDeque::with_capacity(BASELINE_Z_WINDOW_HOURS + 1);
+    let mut prior_post_counts: VecDeque<f64> = VecDeque::with_capacity(BASELINE_Z_WINDOW_HOURS + 1);
     let mut prior_vol_by_et_hour: HashMap<u32, VecDeque<f64>> = HashMap::new();
     let mut last_open_idx: Option<usize> = None;
     let mut latest_class: &'static str = "NO SETUP / WAIT";
@@ -1019,6 +1022,11 @@ fn replay_symbol_v3_events(
         let sentiment_z_score = raw_sentiment[i]
             .and_then(|s| causal_z_score(s, &prior_active_sent, MIN_BASELINE_Z_SAMPLES));
         z_series[i] = sentiment_z_score;
+        buzz_z_series[i] = causal_z_score(
+            sample_counts[i] as f64,
+            &prior_post_counts,
+            MIN_BASELINE_Z_SAMPLES,
+        );
         let rvol = if is_open[i] {
             volumes[i].and_then(|v| {
                 let hist = prior_vol_by_et_hour.get(&et_hour)?;
@@ -1083,6 +1091,10 @@ fn replay_symbol_v3_events(
             }
             prior_active_sent.push_back(s);
         }
+        if prior_post_counts.len() == BASELINE_Z_WINDOW_HOURS {
+            prior_post_counts.pop_front();
+        }
+        prior_post_counts.push_back(sample_counts[i] as f64);
         if is_open[i] {
             if let Some(v) = volumes[i] {
                 let hist = prior_vol_by_et_hour.entry(et_hour).or_default();
@@ -1122,6 +1134,7 @@ fn replay_symbol_v3_events(
                     sentiment_index: decayed[i],
                     sentiment_sma: sma_series[i],
                     sentiment_z_score: z_series[i],
+                    buzz_z: buzz_z_series[i],
                     news_sentiment: news_sent[i],
                     social_sentiment: social_sent[i],
                     rvol: rvol_series[i],

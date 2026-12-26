@@ -30,6 +30,7 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing::{error, info, warn};
 
 use social_sentiment_math::{
+    meta_model::{MetaModelWeights, META_FEATURE_COUNT, META_FEATURE_NAMES},
     scoring::refine_strategy_with_volatility_and_iv,
     volatility::{
         classify_vol_pricing_edge, classify_vol_pricing_edge_conformal, predict_6h_volatility,
@@ -111,6 +112,74 @@ fn load_volatility_model_from_env() -> (VolatilityModelWeights, &'static str) {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct MetaModelFile {
+    #[serde(default)]
+    feature_names: Option<Vec<String>>,
+    intercept: f64,
+    means: Vec<f64>,
+    stds: Vec<f64>,
+    coefs: Vec<f64>,
+}
+
+fn load_meta_model_from_json(raw: &str) -> Option<MetaModelWeights> {
+    let parsed: MetaModelFile = serde_json::from_str(raw).ok()?;
+    let names = parsed.feature_names.as_ref()?;
+    if names.len() != META_FEATURE_COUNT
+        || !names
+            .iter()
+            .zip(META_FEATURE_NAMES.iter())
+            .all(|(a, b)| a == b)
+    {
+        return None;
+    }
+    if parsed.means.len() != META_FEATURE_COUNT
+        || parsed.stds.len() != META_FEATURE_COUNT
+        || parsed.coefs.len() != META_FEATURE_COUNT
+    {
+        return None;
+    }
+    let weights = MetaModelWeights {
+        intercept: parsed.intercept,
+        means: parsed.means.try_into().ok()?,
+        stds: parsed.stds.try_into().ok()?,
+        coefs: parsed.coefs.try_into().ok()?,
+    };
+    weights.is_valid().then_some(weights)
+}
+
+fn load_meta_model_from_env() -> (Option<MetaModelWeights>, &'static str) {
+    let Some(path) = std::env::var("META_MODEL_PATH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return (Some(MetaModelWeights::default()), "default");
+    };
+    if matches!(
+        path.to_ascii_lowercase().as_str(),
+        "none" | "off" | "disabled"
+    ) {
+        return (None, "disabled");
+    }
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => match load_meta_model_from_json(&raw) {
+            Some(weights) => {
+                info!(path = %path, "loaded shadow-mode meta-labeling model weights");
+                (Some(weights), "calibrated_file")
+            }
+            None => {
+                warn!(path = %path, "invalid meta-model file; falling back to default weights");
+                (Some(MetaModelWeights::default()), "default")
+            }
+        },
+        Err(error) => {
+            warn!(path = %path, %error, "failed to read meta-model file; falling back to default weights");
+            (Some(MetaModelWeights::default()), "default")
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct TtlCache<T> {
     ttl: Duration,
@@ -188,6 +257,7 @@ pub(crate) struct AppState {
     pub(crate) ledger_config: signal_ledger::SignalLedgerConfig,
     pub(crate) vol_model: VolatilityModelWeights,
     pub(crate) vol_model_source: &'static str,
+    pub(crate) meta_model: Option<MetaModelWeights>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -3624,6 +3694,8 @@ async fn main() -> Result<()> {
     let conformal_ttl = conformal_cache_ttl_from_env();
     let ledger_config = signal_ledger::SignalLedgerConfig::from_env();
     let (vol_model, vol_model_source) = load_volatility_model_from_env();
+    let (meta_model, meta_model_source) = load_meta_model_from_env();
+    info!(source = meta_model_source, "shadow-mode meta-model configured");
     let state = AppState {
         pool,
         post_events,
@@ -3637,6 +3709,7 @@ async fn main() -> Result<()> {
         ledger_config: ledger_config.clone(),
         vol_model,
         vol_model_source,
+        meta_model,
     };
     if ledger_config.ledger_enabled {
         signal_ledger::spawn_signal_ledger_loop(state.clone());
@@ -4128,6 +4201,45 @@ mod tests {
         assert!(HOT_POSTS_HOURLY_SQL.contains("p.source_tier"));
         assert!(SENTIMENT_BASELINE_28D_SQL.contains("STDDEV_SAMP"));
         assert!(CALIBRATION_AGREEMENT_SQL.contains("native_sentiment"));
+    }
+
+    #[test]
+    fn loads_valid_meta_model_json_and_rejects_invalid() {
+        let valid_json = r#"{
+            "feature_names": [
+                "prod_v3_score",
+                "vix_price",
+                "hourly_volatility",
+                "support_distance_atr",
+                "resistance_distance_atr",
+                "sentiment_z_score",
+                "sentiment_sma",
+                "buzz_z",
+                "rvol",
+                "news_social_divergence",
+                "trailing_lead_r",
+                "et_hour"
+            ],
+            "intercept": 0.08,
+            "means": [44.6, 21.2, 0.011, 2.1, 4.1, 0.5, 0.0, 1.5, 1.4, 0.3, 0.15, 12.4],
+            "stds": [10.9, 4.6, 0.006, 3.1, 3.6, 0.75, 0.2, 2.5, 1.1, 0.4, 0.07, 1.9],
+            "coefs": [0.22, 0.22, 0.16, 0.04, 0.05, 0.13, -0.12, 0.17, 0.09, 0.01, -0.06, 0.08]
+        }"#;
+        let parsed = super::load_meta_model_from_json(valid_json).unwrap();
+        assert!((parsed.intercept - 0.08).abs() < 1e-12);
+        assert_eq!(parsed.coefs[6], -0.12);
+
+        let wrong_names = r#"{
+            "feature_names": ["prod_v3_score"],
+            "intercept": 0.0,
+            "means": [44.6],
+            "stds": [10.9],
+            "coefs": [0.2]
+        }"#;
+        assert!(super::load_meta_model_from_json(wrong_names).is_none());
+
+        let zero_std = valid_json.replace("10.9", "0.0");
+        assert!(super::load_meta_model_from_json(&zero_std).is_none());
     }
 
     #[test]

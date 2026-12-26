@@ -602,3 +602,79 @@ def test_nlp_calibration_export_schema(tmp_path: Path):
     assert math.isfinite(st["platt_b"])
     assert st["temperature"] > 0.0
     assert st["calibrated_ece"] < st["raw_ece"]
+
+
+def test_compact_meta_model_export_schema(tmp_path: Path):
+    rng = np.random.default_rng(777)
+    start = datetime(2026, 7, 1, 15, 0, tzinfo=timezone.utc)
+    rows: list[dict[str, str]] = []
+    for i in range(220):
+        ts = start + timedelta(hours=i * 8)
+        v3 = float(rng.uniform(35.0, 75.0))
+        vix = float(rng.normal(20.0, 4.0))
+        is_good = float(rng.random()) < (1.0 / (1.0 + math.exp(-(0.35 * (vix - 20.0) + 0.05 * (v3 - 50.0)))))
+        row: dict[str, str] = {
+            "timestamp": ts.isoformat(),
+            "symbol": "NVDA" if i % 2 == 0 else "AMD",
+            "et_hour": str(9 + (i % 7)),
+            "price": "100.0",
+            "forward_barrier_quality": "good" if is_good else "bad",
+            "forward_realized_return_pct": f"{2.0 if is_good else -2.0:.4f}",
+            "forward_excess_return_pct": f"{1.5 if is_good else -1.5:.4f}",
+            "forward_barrier_pct": "2.0",
+            "forward_resolved_at": (ts + timedelta(hours=6)).isoformat(),
+            "forward_realized_range_pct": "3.0",
+            "forward_range_vol_ratio": "1.0",
+            "prod_v2_score": f"{v3:.2f}",
+            "prod_v3_score": f"{v3:.2f}",
+            "prod_v3_emitted": "1" if v3 >= 50.0 else "0",
+        }
+        analyze = _load_analyze()
+        for col in analyze.FEATURE_COLUMNS:
+            if col == "et_hour":
+                row[col] = str(9 + (i % 7))
+            elif col == "vix_price":
+                row[col] = f"{vix:.4f}"
+            elif col in analyze.BINARY_FEATURES:
+                row[col] = "0"
+            else:
+                row[col] = f"{float(rng.normal(0.0, 1.0)):.4f}"
+        rows.append(row)
+
+    feat_csv = tmp_path / "features.csv"
+    with feat_csv.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    out_json = tmp_path / "meta_model.json"
+    subprocess.run(
+        [
+            sys.executable,
+            str(ANALYZE_PATH),
+            "--features",
+            str(feat_csv),
+            "--train-days",
+            "20",
+            "--test-days",
+            "10",
+            "--repeats",
+            "1",
+            "--meta-threshold",
+            "35",
+            "--export-meta-model",
+            str(out_json),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["version"] == 1
+    assert len(payload["feature_names"]) == 12
+    assert len(payload["means"]) == 12
+    assert len(payload["stds"]) == 12
+    assert len(payload["coefs"]) == 12
+    assert all(s > 0.0 for s in payload["stds"])
+    assert math.isfinite(payload["intercept"])
+    assert payload["oos_auc"] is not None and payload["oos_auc"] > 0.55

@@ -14,10 +14,12 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Duration, Timelike, Utc};
+use chrono_tz::America::New_York;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use social_sentiment_math::{
     conformal::wilson_hit_probability,
+    meta_model::{predict_meta_probability, MetaModelInputs},
     portfolio::{
         simulate_paper_portfolio, PaperPortfolioConfig, PaperPortfolioSummary, PaperTrade,
     },
@@ -951,12 +953,37 @@ async fn run_ledger_cycle(
             )
             .barrier_pct;
 
+            let meta_prob = state.meta_model.as_ref().and_then(|weights| {
+                let et_hour = cand.bucket_hour.with_timezone(&New_York).hour();
+                predict_meta_probability(
+                    &MetaModelInputs {
+                        prod_v3_score: cand.score,
+                        vix_price: cand.vix_price,
+                        hourly_volatility: cand.hourly_volatility,
+                        price: Some(cand.entry_price),
+                        support: cand.support_price,
+                        resistance: cand.resistance_price,
+                        hourly_atr: cand.hourly_atr,
+                        sentiment_z_score: cand.sentiment_z_score,
+                        sentiment_sma: Some(cand.sentiment_sma),
+                        buzz_z: cand.buzz_z,
+                        rvol: cand.rvol,
+                        news_sentiment: cand.news_sentiment,
+                        social_sentiment: cand.social_sentiment,
+                        trailing_lead_r: cand.trailing_lead_r,
+                        et_hour: Some(et_hour),
+                    },
+                    weights,
+                )
+            });
+
             if insert_emission(
                 &state.pool,
                 cand,
                 tier,
                 cal.false_alarm_ceiling_pct,
                 cal.calibrated_hit_prob,
+                meta_prob,
                 barrier_pct,
             )
             .await?
@@ -991,6 +1018,7 @@ async fn insert_emission(
     conformal_tier: &str,
     conformal_threshold_pct: Option<f64>,
     calibrated_hit_prob: Option<f64>,
+    meta_prob: Option<f64>,
     barrier_pct: Option<f64>,
 ) -> Result<bool, sqlx::Error> {
     let checklist_json = serde_json::to_value(&cand.checklist).unwrap_or_else(|_| json!([]));
@@ -1001,7 +1029,7 @@ async fn insert_emission(
             entry_price, support_price, resistance_price,
             hourly_atr, hourly_volatility, future_symbol, future_entry_price,
             score, classification, strategy, checklist,
-            conformal_tier, conformal_threshold_pct, calibrated_hit_prob,
+            conformal_tier, conformal_threshold_pct, calibrated_hit_prob, meta_prob,
             sentiment_index, sentiment_sma, sentiment_z_score,
             news_sentiment, social_sentiment, rvol, vix_price,
             trailing_lead_r, days_to_earnings,
@@ -1012,11 +1040,11 @@ async fn insert_emission(
             $4, $5, $6,
             $7, $8, $9, $10,
             $11, $12, $13, $14,
-            $15, $16, $17,
-            $18, $19, $20,
-            $21, $22, $23, $24,
-            $25, $26,
-            $27, $28
+            $15, $16, $17, $18,
+            $19, $20, $21,
+            $22, $23, $24, $25,
+            $26, $27,
+            $28, $29
         )
         ON CONFLICT (symbol, bucket_hour, model_version) DO NOTHING
         RETURNING id
@@ -1039,6 +1067,7 @@ async fn insert_emission(
     .bind(conformal_tier)
     .bind(conformal_threshold_pct)
     .bind(calibrated_hit_prob)
+    .bind(meta_prob)
     .bind(cand.sentiment_index)
     .bind(cand.sentiment_sma)
     .bind(cand.sentiment_z_score)
@@ -1492,6 +1521,8 @@ pub struct SignalLedgerEntry {
     pub conformal_threshold_pct: Option<f64>,
     #[serde(rename = "calibratedHitProb")]
     pub calibrated_hit_prob: Option<f64>,
+    #[serde(rename = "metaProb", skip_serializing_if = "Option::is_none")]
+    pub meta_prob: Option<f64>,
     #[serde(rename = "sentimentZScore")]
     pub sentiment_z_score: Option<f64>,
     pub rvol: Option<f64>,
@@ -1807,7 +1838,7 @@ pub(crate) async fn signal_ledger_handler(
             id, symbol, bucket_hour, model_version, emitted_at,
             entry_price, support_price, resistance_price, hourly_atr,
             score, classification, strategy, checklist,
-            conformal_tier, conformal_threshold_pct, calibrated_hit_prob,
+            conformal_tier, conformal_threshold_pct, calibrated_hit_prob, meta_prob,
             sentiment_z_score, rvol, vix_price, trailing_lead_r, days_to_earnings,
             alert_sent_at, alert_channel,
             status, resolved_at, exit_price, realized_return_pct, barrier_pct,
@@ -1853,6 +1884,7 @@ pub(crate) async fn signal_ledger_handler(
             conformal_tier: r.get("conformal_tier"),
             conformal_threshold_pct: r.get("conformal_threshold_pct"),
             calibrated_hit_prob: r.get("calibrated_hit_prob"),
+            meta_prob: r.get("meta_prob"),
             sentiment_z_score: r.get("sentiment_z_score"),
             rvol: r.get("rvol"),
             vix_price: r.get("vix_price"),

@@ -381,6 +381,7 @@ services:
     - DISCORD_DM_USER_ID=${DISCORD_DM_USER_ID:-}
     - SITE_ADDRESS=${SITE_ADDRESS:-}
     - VOLATILITY_MODEL_PATH=${VOLATILITY_MODEL_PATH:-}
+    - META_MODEL_PATH=${META_MODEL_PATH:-}
     - RUST_LOG=${RUST_LOG:-info}
     volumes:
     - ./ml-research/reports:/app/models:ro

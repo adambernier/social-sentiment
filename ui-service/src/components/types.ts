@@ -259,6 +259,7 @@ export interface SignalLedgerEntry {
   conformalTier: "high_conviction" | "standard_buy" | "abstain";
   conformalThresholdPct: number | null;
   calibratedHitProb: number | null;
+  metaProb?: number | null;
   sentimentZScore: number | null;
   rvol: number | null;
   vixPrice: number | null;

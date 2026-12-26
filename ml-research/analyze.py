@@ -123,6 +123,21 @@ COMPACT_VOL_FEATURE_NAMES: list[str] = [
     "log_vol_5d",
 ]
 
+COMPACT_META_FEATURE_NAMES: list[str] = [
+    "prod_v3_score",
+    "vix_price",
+    "hourly_volatility",
+    "support_distance_atr",
+    "resistance_distance_atr",
+    "sentiment_z_score",
+    "sentiment_sma",
+    "buzz_z",
+    "rvol",
+    "news_social_divergence",
+    "trailing_lead_r",
+    "et_hour",
+]
+
 
 def _parse_iso_ts(raw: str) -> float:
     text = raw.strip()
@@ -3061,6 +3076,130 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def fit_compact_meta_model(
+    dataset: dict[str, Any],
+    candidate_threshold: float = 35.0,
+    train_days: int = 42,
+    test_days: int = 14,
+    embargo_hours: int = 6,
+    l2_lambda: float = 50.0,
+) -> dict[str, Any]:
+    """Fit & evaluate the compact 12-feature live-parity L2 logistic meta-model."""
+    q = dataset["quality"]
+    v3_score_full = dataset["prod_v3_score"]
+    mask = ((q == "good") | (q == "bad")) & np.isfinite(v3_score_full) & (
+        v3_score_full >= float(candidate_threshold)
+    )
+    n = int(np.sum(mask))
+    if n < 30:
+        return {"status": "insufficient_data", "n_rows": n}
+
+    full_feat_idx = {name: j for j, name in enumerate(dataset["feature_names"])}
+    cols: list[np.ndarray] = []
+    for name in COMPACT_META_FEATURE_NAMES:
+        if name == "prod_v3_score":
+            cols.append(v3_score_full[mask])
+        else:
+            cols.append(dataset["X"][mask, full_feat_idx[name]])
+    X_m = np.column_stack(cols)
+    y_m = (q[mask] == "good").astype(np.float64)
+    ts_m = dataset["timestamps_s"][mask]
+    res_m = dataset["resolved_s"][mask]
+    if len(np.unique(y_m)) < 2:
+        return {"status": "insufficient_data", "n_rows": n}
+
+    def _fit_std(X_in: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        means = np.zeros(X_in.shape[1], dtype=np.float64)
+        stds = np.ones(X_in.shape[1], dtype=np.float64)
+        for j in range(X_in.shape[1]):
+            col = X_in[:, j]
+            fin = col[np.isfinite(col)]
+            if fin.size > 0:
+                means[j] = float(np.mean(fin))
+                s = float(np.std(fin))
+                stds[j] = s if s > 1e-8 else 1.0
+        return means, stds
+
+    def _transform_std(X_in: np.ndarray, means: np.ndarray, stds: np.ndarray) -> np.ndarray:
+        imp = np.where(np.isfinite(X_in), X_in, means)
+        return np.clip((imp - means) / stds, -4.0, 4.0)
+
+    folds = build_purged_folds(
+        ts_m,
+        res_m,
+        train_days=train_days,
+        test_days=test_days,
+        embargo_hours=embargo_hours,
+        min_train=15,
+        min_test=3,
+    )
+    if not folds:
+        split_idx = int(n * 0.7)
+        val_start = ts_m[split_idx]
+        lbl_end = np.where(np.isfinite(res_m), res_m, ts_m + float(embargo_hours) * 3600.0)
+        tr_idx = np.flatnonzero((np.arange(n) < split_idx) & (lbl_end < val_start))
+        te_idx = np.flatnonzero(np.arange(n) >= split_idx)
+        if tr_idx.size >= 15 and te_idx.size >= 3 and len(np.unique(y_m[tr_idx])) == 2:
+            folds = [(tr_idx, te_idx)]
+
+    oos_y_parts: list[np.ndarray] = []
+    oos_p_parts: list[np.ndarray] = []
+    for tr_idx, te_idx in folds:
+        if len(np.unique(y_m[tr_idx])) < 2:
+            continue
+        m, s = _fit_std(X_m[tr_idx])
+        model = fit_l2_logistic(
+            _transform_std(X_m[tr_idx], m, s), y_m[tr_idx], l2_lambda=l2_lambda
+        )
+        oos_y_parts.append(y_m[te_idx])
+        oos_p_parts.append(predict_logistic_proba(model, _transform_std(X_m[te_idx], m, s)))
+
+    oos_auc = None
+    oos_brier = None
+    oos_brier_skill = None
+    oos_log_loss = None
+    oos_ece = None
+    n_oos = 0
+    if oos_y_parts:
+        y_oos = np.concatenate(oos_y_parts)
+        p_oos = np.concatenate(oos_p_parts)
+        n_oos = int(len(y_oos))
+        base_rate = float(np.mean(y_oos))
+        base_brier = brier_score(y_oos, np.full_like(y_oos, base_rate))
+        br = brier_score(y_oos, p_oos)
+        auc_v = roc_auc_score(y_oos, p_oos)
+        ece_v, _ = expected_calibration_error(y_oos, p_oos)
+        oos_auc = round(auc_v, 4) if auc_v is not None else None
+        oos_brier = round(br, 5)
+        oos_brier_skill = round(1.0 - br / base_brier, 4) if base_brier > 0.0 else None
+        oos_log_loss = round(log_loss(y_oos, p_oos), 5)
+        oos_ece = round(ece_v, 4)
+
+    full_means, full_stds = _fit_std(X_m)
+    full_model = fit_l2_logistic(
+        _transform_std(X_m, full_means, full_stds), y_m, l2_lambda=l2_lambda
+    )
+    return {
+        "status": "ok",
+        "version": 1,
+        "feature_names": list(COMPACT_META_FEATURE_NAMES),
+        "candidate_threshold": float(candidate_threshold),
+        "l2_lambda": float(l2_lambda),
+        "n_rows": n,
+        "n_oos": n_oos,
+        "n_folds": len(folds),
+        "oos_auc": oos_auc,
+        "oos_brier": oos_brier,
+        "oos_brier_skill": oos_brier_skill,
+        "oos_log_loss": oos_log_loss,
+        "oos_ece": oos_ece,
+        "intercept": round(float(full_model.intercept), 6),
+        "means": [round(float(v), 6) for v in full_means],
+        "stds": [round(float(v), 6) for v in full_stds],
+        "coefs": [round(float(v), 6) for v in full_model.coef],
+    }
+
+
 def build_nlp_calibration_export(
     cal_report: dict[str, Any], generated_at: str
 ) -> dict[str, Any]:
@@ -3114,6 +3253,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--json-out", type=Path, default=None, help="Write full JSON report to this path")
     parser.add_argument("--export-vol-weights", type=Path, default=None, help="Write compact 11-feature HAR-v3 volatility model JSON for Rust api-service")
     parser.add_argument("--export-nlp-calibration", type=Path, default=None, help="Write versioned per-platform Platt/temperature calibration JSON for sentiment-service")
+    parser.add_argument("--export-meta-model", type=Path, default=None, help="Write compact 12-feature L2 logistic meta-model JSON for api-service shadow logging")
     return parser.parse_args(argv)
 
 
@@ -3242,6 +3382,39 @@ def main(argv: list[str] | None = None) -> int:
                 f"to {args.export_nlp_calibration}",
                 file=sys.stderr,
             )
+
+    if args.export_meta_model is not None:
+        meta_compact = fit_compact_meta_model(
+            dataset,
+            candidate_threshold=args.meta_threshold,
+            train_days=args.train_days,
+            test_days=args.test_days,
+            embargo_hours=args.embargo_hours,
+        )
+        if meta_compact.get("status") != "ok":
+            print("Skipping --export-meta-model: insufficient data", file=sys.stderr)
+        else:
+            args.export_meta_model.parent.mkdir(parents=True, exist_ok=True)
+            export_payload = {
+                "version": meta_compact["version"],
+                "generated_at": report["generated_at"],
+                "feature_names": meta_compact["feature_names"],
+                "candidate_threshold": meta_compact["candidate_threshold"],
+                "l2_lambda": meta_compact["l2_lambda"],
+                "n_rows": meta_compact["n_rows"],
+                "n_oos": meta_compact["n_oos"],
+                "oos_auc": meta_compact["oos_auc"],
+                "oos_brier": meta_compact["oos_brier"],
+                "oos_brier_skill": meta_compact["oos_brier_skill"],
+                "oos_log_loss": meta_compact["oos_log_loss"],
+                "oos_ece": meta_compact["oos_ece"],
+                "intercept": meta_compact["intercept"],
+                "means": meta_compact["means"],
+                "stds": meta_compact["stds"],
+                "coefs": meta_compact["coefs"],
+            }
+            args.export_meta_model.write_text(json.dumps(export_payload, indent=2), encoding="utf-8")
+            print(f"Wrote compact meta-model weights to {args.export_meta_model}", file=sys.stderr)
 
     return 0
 

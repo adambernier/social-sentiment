@@ -12,6 +12,7 @@
 pub mod bounds;
 pub mod conformal;
 pub mod market;
+pub mod meta_model;
 pub mod ops;
 pub mod portfolio;
 pub mod postprocess;
