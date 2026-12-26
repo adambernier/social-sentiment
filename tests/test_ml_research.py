@@ -348,14 +348,17 @@ def test_compact_vol_weights_export_schema(tmp_path: Path):
         check=True,
     )
     payload = json.loads(weights_out.read_text(encoding="utf-8"))
-    assert payload["version"] == 2
+    assert payload["version"] == 3
     assert payload["feature_names"][0] == "log_hourly_volatility"
-    assert len(payload["feature_names"]) == 8
-    assert len(payload["means"]) == 8
-    assert len(payload["stds"]) == 8
-    assert len(payload["coefs"]) == 8
+    assert payload["feature_names"][8:] == ["et_hour_sq_offset", "log_vol_6h", "log_vol_5d"]
+    assert len(payload["feature_names"]) == 11
+    assert len(payload["means"]) == 11
+    assert len(payload["stds"]) == 11
+    assert len(payload["coefs"]) == 11
     assert all(s > 0.0 for s in payload["stds"])
     assert math.isfinite(payload["intercept"])
+    assert payload["conformal_alpha"] == 0.2
+    assert payload["conformal_q_log1p"] > 0.0
     assert payload["oos_r2"] is not None and payload["oos_r2"] > 0.5
 
 

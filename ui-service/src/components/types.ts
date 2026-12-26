@@ -31,6 +31,8 @@ export interface LeaderboardEntry {
   setup_classification?: string | null;
   trailing_lead_r?: number | null;
   expected_6h_range_pct?: number | null;
+  expected_6h_range_low_pct?: number | null;
+  expected_6h_range_high_pct?: number | null;
   vol_regime?: "low" | "normal" | "elevated" | "extreme" | null;
   implied_6h_range_pct?: number | null;
   atm_iv_pct?: number | null;
@@ -129,6 +131,9 @@ export interface ClosedRegion { start: string; end: string; }
 export interface LagSweepValue { lag: number; r: number; }
 export interface VolatilityForecast {
   expected6hRangePct: number;
+  expected6hRangeLowPct?: number | null;
+  expected6hRangeHighPct?: number | null;
+  conformalAlpha?: number | null;
   expected6hMoveDollars: number | null;
   trailingExpected6hPct: number | null;
   volExpansionRatio: number | null;

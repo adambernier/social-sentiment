@@ -66,6 +66,12 @@ function formatTooltip(item: LeaderboardEntry): string {
   }
   if (typeof item.expected_6h_range_pct === "number") {
     let volStr = `Pred 6h: ${item.expected_6h_range_pct.toFixed(1)}%`;
+    if (
+      typeof item.expected_6h_range_low_pct === "number" &&
+      typeof item.expected_6h_range_high_pct === "number"
+    ) {
+      volStr += ` [${item.expected_6h_range_low_pct.toFixed(1)}–${item.expected_6h_range_high_pct.toFixed(1)}%]`;
+    }
     if (typeof item.implied_6h_range_pct === "number") {
       volStr += ` vs Implied ${item.implied_6h_range_pct.toFixed(1)}%`;
       if (typeof item.atm_iv_pct === "number") {

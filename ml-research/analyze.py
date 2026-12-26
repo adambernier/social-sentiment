@@ -110,6 +110,9 @@ COMPACT_VOL_FEATURE_NAMES: list[str] = [
     "news_sentiment",
     "abs_news_social_divergence",
     "abs_sentiment_z",
+    "et_hour_sq_offset",
+    "log_vol_6h",
+    "log_vol_5d",
 ]
 
 
@@ -158,6 +161,7 @@ def parse_features_dataset(rows: list[dict[str, str]]) -> dict[str, Any]:
             "prod_v3_emitted": np.empty(0, dtype=bool),
             "symbols": np.empty(0, dtype=object),
             "symbol_bar_index": np.empty(0, dtype=np.int64),
+            "price": np.empty(0, dtype=np.float64),
         }
 
     order = sorted(
@@ -177,6 +181,7 @@ def parse_features_dataset(rows: list[dict[str, str]]) -> dict[str, Any]:
     prod_v3_emitted = np.zeros(n, dtype=bool)
     symbols = np.empty(n, dtype=object)
     symbol_bar_index = np.zeros(n, dtype=np.int64)
+    price = np.full(n, np.nan, dtype=np.float64)
     seen_counts: dict[str, int] = {}
 
     for out_i, src_i in enumerate(order):
@@ -192,6 +197,7 @@ def parse_features_dataset(rows: list[dict[str, str]]) -> dict[str, Any]:
         range_vol_ratio[out_i] = _parse_float(r.get("forward_range_vol_ratio", ""))
         prod_v3_score[out_i] = _parse_float(r.get("prod_v3_score", ""))
         prod_v3_emitted[out_i] = (r.get("prod_v3_emitted") or "").strip() in ("1", "true", "True")
+        price[out_i] = _parse_float(r.get("price", ""))
         sym = (r.get("symbol") or "").strip().upper()
         symbols[out_i] = sym
         idx_for_sym = seen_counts.get(sym, 0)
@@ -212,6 +218,7 @@ def parse_features_dataset(rows: list[dict[str, str]]) -> dict[str, Any]:
         "prod_v3_emitted": prod_v3_emitted,
         "symbols": symbols,
         "symbol_bar_index": symbol_bar_index,
+        "price": price,
     }
 
 
@@ -1117,19 +1124,59 @@ def run_volatility_analysis(
     }
 
 
+def _compute_har_rolling_vol(
+    prices: np.ndarray,
+    symbols: np.ndarray,
+    timestamps_s: np.ndarray,
+    window_open_bars: int,
+    min_returns: int,
+) -> np.ndarray:
+    """Mirror Rust `rolling_hourly_volatility` over consecutive regular-session open bars."""
+    n = len(prices)
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n == 0 or window_open_bars < 2:
+        return out
+    req = max(2, int(min_returns))
+    by_sym: dict[str, list[int]] = {}
+    for i in range(n):
+        by_sym.setdefault(str(symbols[i]), []).append(i)
+    for idxs in by_sym.values():
+        idxs.sort(key=lambda idx: timestamps_s[idx])
+        returns: list[float] = []
+        for pos, i in enumerate(idxs):
+            if pos > 0:
+                prev_i = idxs[pos - 1]
+                p0 = float(prices[prev_i])
+                p1 = float(prices[i])
+                dt_h = (float(timestamps_s[i]) - float(timestamps_s[prev_i])) / 3600.0
+                if (
+                    math.isfinite(p0)
+                    and math.isfinite(p1)
+                    and p0 > 0.0
+                    and p1 > 0.0
+                    and 0.0 < dt_h <= 1.5
+                ):
+                    returns.append((p1 - p0) / p0)
+            if len(returns) >= req:
+                sl = returns[-window_open_bars:]
+                out[i] = float(np.std(sl, ddof=1))
+    return out
+
+
 def _build_compact_vol_matrix(dataset: dict[str, Any], mask: np.ndarray) -> np.ndarray:
-    """Build the exact 8-feature matrix matching `social_sentiment_math::volatility::VOL_FEATURE_NAMES`."""
+    """Build the exact 11-feature matrix matching `social_sentiment_math::volatility::VOL_FEATURE_NAMES`."""
     idx = {name: j for j, name in enumerate(dataset["feature_names"])}
     X = dataset["X"][mask]
     n = X.shape[0]
     out = np.full((n, len(COMPACT_VOL_FEATURE_NAMES)), np.nan, dtype=np.float64)
 
     hv = X[:, idx["hourly_volatility"]]
-    out[:, 0] = np.where(
+    log_hv = np.where(
         np.isfinite(hv) & (hv > 0.0),
         np.log(np.clip(hv, 1e-4, 1.0)),
         np.nan,
     )
+    out[:, 0] = log_hv
 
     days = X[:, idx["days_to_earnings"]]
     prox = np.where(
@@ -1148,6 +1195,29 @@ def _build_compact_vol_matrix(dataset: dict[str, Any], mask: np.ndarray) -> np.n
     out[:, 6] = np.where(np.isfinite(div), np.abs(div), np.nan)
     sz = X[:, idx["sentiment_z_score"]]
     out[:, 7] = np.where(np.isfinite(sz), np.abs(sz), np.nan)
+
+    et_h = X[:, idx["et_hour"]]
+    out[:, 8] = np.where(np.isfinite(et_h), (et_h - 12.5) ** 2, np.nan)
+
+    prices = dataset.get("price")
+    if prices is not None and len(prices) == len(mask):
+        vol_6h_full = _compute_har_rolling_vol(
+            prices, dataset["symbols"], dataset["timestamps_s"], window_open_bars=6, min_returns=4
+        )
+        vol_5d_full = _compute_har_rolling_vol(
+            prices, dataset["symbols"], dataset["timestamps_s"], window_open_bars=35, min_returns=8
+        )
+        v6 = vol_6h_full[mask]
+        v5 = vol_5d_full[mask]
+        out[:, 9] = np.where(
+            np.isfinite(v6) & (v6 > 0.0), np.log(np.clip(v6, 1e-4, 1.0)), log_hv
+        )
+        out[:, 10] = np.where(
+            np.isfinite(v5) & (v5 > 0.0), np.log(np.clip(v5, 1e-4, 1.0)), log_hv
+        )
+    else:
+        out[:, 9] = log_hv
+        out[:, 10] = log_hv
     return out
 
 
@@ -1157,8 +1227,9 @@ def fit_compact_volatility_model(
     test_days: int = 14,
     embargo_hours: int = 6,
     l2_lambda: float = 25.0,
+    conformal_alpha: float = 0.20,
 ) -> dict[str, Any]:
-    """Fit & evaluate the compact 8-feature Ridge volatility model exportable to Rust."""
+    """Fit & evaluate the compact 11-feature HAR-v3 Ridge volatility model exportable to Rust."""
     idx = {name: j for j, name in enumerate(dataset["feature_names"])}
     range_raw = dataset["realized_range_pct"]
     hv_raw = dataset["X"][:, idx["hourly_volatility"]] if len(range_raw) > 0 else np.empty(0)
@@ -1201,16 +1272,42 @@ def fit_compact_volatility_model(
 
     oos_idx_parts: list[np.ndarray] = []
     oos_pred_parts: list[np.ndarray] = []
+    fold_cov_hits: list[bool] = []
     for tr_idx, te_idx in folds:
         m, s = _fit_std(X_c[tr_idx])
         model = fit_ridge(_transform_std(X_c[tr_idx], m, s), y_c[tr_idx], l2_lambda=l2_lambda)
         oos_idx_parts.append(te_idx)
         oos_pred_parts.append(predict_ridge(model, _transform_std(X_c[te_idx], m, s)))
 
+        # Purged inner 70/30 split-conformal coverage evaluation
+        if tr_idx.size >= 30:
+            sp_i = int(tr_idx.size * 0.70)
+            val_start = ts_c[tr_idx[sp_i]]
+            lbl_end = np.where(
+                np.isfinite(res_c[tr_idx]),
+                res_c[tr_idx],
+                ts_c[tr_idx] + float(embargo_hours) * 3600.0,
+            )
+            tr_fit = tr_idx[(np.arange(tr_idx.size) < sp_i) & (lbl_end < val_start)]
+            tr_cal = tr_idx[sp_i:]
+            if tr_fit.size >= 15 and tr_cal.size >= 5:
+                mf, sf = _fit_std(X_c[tr_fit])
+                m_fit = fit_ridge(
+                    _transform_std(X_c[tr_fit], mf, sf), y_c[tr_fit], l2_lambda=l2_lambda
+                )
+                cal_preds = predict_ridge(m_fit, _transform_std(X_c[tr_cal], mf, sf))
+                cal_abs = np.abs(y_c[tr_cal] - cal_preds)
+                q_lvl = min(1.0, math.ceil((cal_abs.size + 1) * (1.0 - conformal_alpha)) / cal_abs.size)
+                q_fold = float(np.quantile(cal_abs, q_lvl))
+                te_preds = predict_ridge(m_fit, _transform_std(X_c[te_idx], mf, sf))
+                fold_cov_hits.extend((np.abs(y_c[te_idx] - te_preds) <= q_fold).tolist())
+
     oos_r2 = None
     oos_mae = None
     oos_sp = None
     n_oos = 0
+    conformal_q_log1p = 0.48
+    conformal_oos_coverage = None
     if oos_idx_parts:
         oos_idx = np.concatenate(oos_idx_parts)
         oos_pred = np.concatenate(oos_pred_parts)
@@ -1219,13 +1316,18 @@ def fit_compact_volatility_model(
         oos_r2 = round(r2_score(y_oos, oos_pred), 4) if r2_score(y_oos, oos_pred) is not None else None
         oos_mae = round(float(np.mean(np.abs(y_oos - oos_pred))), 5)
         oos_sp = round(sp, 4) if (sp := spearman_corr(y_oos, oos_pred)) is not None else None
+        abs_res = np.abs(y_oos - oos_pred)
+        q_level = min(1.0, math.ceil((n_oos + 1) * (1.0 - conformal_alpha)) / n_oos)
+        conformal_q_log1p = round(float(np.quantile(abs_res, q_level)), 6)
+    if fold_cov_hits:
+        conformal_oos_coverage = round(float(np.mean(fold_cov_hits)), 4)
 
     full_means, full_stds = _fit_std(X_c)
     full_model = fit_ridge(_transform_std(X_c, full_means, full_stds), y_c, l2_lambda=l2_lambda)
 
     return {
         "status": "ok",
-        "version": 2,
+        "version": 3,
         "feature_names": list(COMPACT_VOL_FEATURE_NAMES),
         "n_rows": n,
         "n_oos": n_oos,
@@ -1234,6 +1336,9 @@ def fit_compact_volatility_model(
         "oos_r2": oos_r2,
         "oos_mae": oos_mae,
         "oos_spearman": oos_sp,
+        "conformal_alpha": float(conformal_alpha),
+        "conformal_q_log1p": conformal_q_log1p,
+        "conformal_oos_coverage": conformal_oos_coverage,
         "intercept": round(float(full_model.intercept), 6),
         "means": [round(float(v), 6) for v in full_means],
         "stds": [round(float(v), 6) for v in full_stds],
@@ -2658,12 +2763,19 @@ def render_markdown_report(report: dict[str, Any]) -> str:
 
     compact = report["volatility"].get("compact_8_feature_model")
     if compact and compact.get("status") == "ok":
+        cov_str = (
+            f"{compact['conformal_oos_coverage']:.1%}"
+            if compact.get("conformal_oos_coverage") is not None
+            else "—"
+        )
+        target_cov = 1.0 - float(compact.get("conformal_alpha", 0.20))
         lines.extend(
             [
-                "### Compact 8-Feature Production Volatility Model (Rust-Exportable)",
+                "### Compact 11-Feature Production Volatility Model (v3, Rust-Exportable)",
                 "",
                 f"- Rows: **{compact['n_rows']}** ({compact['n_oos']} OOS across **{compact['n_folds']}** folds, `lambda={compact['l2_lambda']}`)",
                 f"- OOS R²: **{compact['oos_r2']}**, MAE `{compact['oos_mae']}`, Spearman `{compact['oos_spearman']}`",
+                f"- Split-conformal ({target_cov:.0%} target): `q_log1p = ±{compact.get('conformal_q_log1p')}` (empirical fold coverage `{cov_str}`)",
                 "",
             ]
         )
@@ -3049,6 +3161,9 @@ def main(argv: list[str] | None = None) -> int:
                 "feature_names": compact["feature_names"],
                 "oos_r2": compact["oos_r2"],
                 "oos_spearman": compact["oos_spearman"],
+                "conformal_alpha": compact["conformal_alpha"],
+                "conformal_q_log1p": compact["conformal_q_log1p"],
+                "conformal_oos_coverage": compact["conformal_oos_coverage"],
                 "intercept": compact["intercept"],
                 "means": compact["means"],
                 "stds": compact["stds"],

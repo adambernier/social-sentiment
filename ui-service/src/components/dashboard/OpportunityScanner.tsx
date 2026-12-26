@@ -186,7 +186,7 @@ export default function OpportunityScanner({ state }: DashboardDataProps) {
                         "text-[9px] font-bold px-1.5 py-0.5 rounded border uppercase tracking-wider",
                         volBadge
                       )}
-                      title={`8-feature Ridge volatility model (${vf.modelSource})`}
+                      title={`11-feature HAR-v3 Ridge volatility model (${vf.modelSource})`}
                     >
                       {vf.regimeLabel}
                     </span>
@@ -222,6 +222,17 @@ export default function OpportunityScanner({ state }: DashboardDataProps) {
                       </span>
                     )}
                   </div>
+                  {vf.expected6hRangeLowPct != null && vf.expected6hRangeHighPct != null && (
+                    <div className="text-[10px] text-slate-400 tabular-nums">
+                      {vf.conformalAlpha != null
+                        ? `${Math.round((1 - vf.conformalAlpha) * 100)}% conformal band`
+                        : "Conformal band"}
+                      :{" "}
+                      <span className="font-semibold text-slate-300">
+                        {vf.expected6hRangeLowPct.toFixed(1)}–{vf.expected6hRangeHighPct.toFixed(1)}%
+                      </span>
+                    </div>
+                  )}
                   {vf.implied6hRangePct != null && (
                     <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/5 text-[10px] tabular-nums">
                       <div className="flex items-center gap-2 text-slate-400">
@@ -248,8 +259,8 @@ export default function OpportunityScanner({ state }: DashboardDataProps) {
                                 ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
                                 : "bg-slate-700/40 text-slate-300 border-white/10"
                           )}
-                          title={`Predicted / Implied ratio${
-                            vf.volEdgeRatio != null ? `: ${vf.volEdgeRatio.toFixed(2)}×` : ""
+                          title={`Conformal interval edge vs implied${
+                            vf.volEdgeRatio != null ? ` (ratio ${vf.volEdgeRatio.toFixed(2)}×)` : ""
                           }${
                             vf.optionsExpiration != null
                               ? ` (${vf.optionsExpiration}, ${vf.optionsDteDays ?? "?"} DTE)`

@@ -32,8 +32,8 @@ use tracing::{error, info, warn};
 use social_sentiment_math::{
     scoring::refine_strategy_with_volatility_and_iv,
     volatility::{
-        classify_vol_pricing_edge, predict_6h_volatility, VolatilityForecastInputs,
-        VolatilityModelWeights, VOL_FEATURE_COUNT, VOL_FEATURE_NAMES,
+        classify_vol_pricing_edge, classify_vol_pricing_edge_conformal, predict_6h_volatility,
+        VolatilityForecastInputs, VolatilityModelWeights, VOL_FEATURE_COUNT, VOL_FEATURE_NAMES,
     },
 };
 
@@ -48,6 +48,10 @@ struct VolatilityModelFile {
     means: Vec<f64>,
     stds: Vec<f64>,
     coefs: Vec<f64>,
+    #[serde(default)]
+    conformal_alpha: Option<f64>,
+    #[serde(default)]
+    conformal_q_log1p: Option<f64>,
 }
 
 fn load_volatility_model_from_json(raw: &str) -> Option<VolatilityModelWeights> {
@@ -67,11 +71,16 @@ fn load_volatility_model_from_json(raw: &str) -> Option<VolatilityModelWeights> 
     {
         return None;
     }
+    let defaults = VolatilityModelWeights::default();
     let weights = VolatilityModelWeights {
         intercept: parsed.intercept,
         means: parsed.means.try_into().ok()?,
         stds: parsed.stds.try_into().ok()?,
         coefs: parsed.coefs.try_into().ok()?,
+        conformal_alpha: parsed.conformal_alpha.unwrap_or(defaults.conformal_alpha),
+        conformal_q_log1p: parsed
+            .conformal_q_log1p
+            .unwrap_or(defaults.conformal_q_log1p),
     };
     weights.is_valid().then_some(weights)
 }
@@ -229,6 +238,10 @@ pub(crate) struct LeaderboardEntry {
     trailing_lead_r: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expected_6h_range_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_6h_range_low_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_6h_range_high_pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     vol_regime: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -456,6 +469,18 @@ struct LagSweepValue {
 struct VolatilityForecastResponse {
     #[serde(rename = "expected6hRangePct")]
     expected_6h_range_pct: f64,
+    #[serde(
+        rename = "expected6hRangeLowPct",
+        skip_serializing_if = "Option::is_none"
+    )]
+    expected_6h_range_low_pct: Option<f64>,
+    #[serde(
+        rename = "expected6hRangeHighPct",
+        skip_serializing_if = "Option::is_none"
+    )]
+    expected_6h_range_high_pct: Option<f64>,
+    #[serde(rename = "conformalAlpha", skip_serializing_if = "Option::is_none")]
+    conformal_alpha: Option<f64>,
     #[serde(rename = "expected6hMoveDollars")]
     expected_6h_move_dollars: Option<f64>,
     #[serde(rename = "trailingExpected6hPct")]
@@ -1351,7 +1376,16 @@ async fn leaderboard_handler(
             let edge_info = radar
                 .and_then(|r| r.expected_6h_range_pct)
                 .zip(implied_6h)
-                .and_then(|(pred, imp)| classify_vol_pricing_edge(pred, imp));
+                .and_then(|(pred, imp)| {
+                    if let (Some(lo), Some(hi)) = (
+                        radar.and_then(|r| r.expected_6h_range_low_pct),
+                        radar.and_then(|r| r.expected_6h_range_high_pct),
+                    ) {
+                        classify_vol_pricing_edge_conformal(pred, lo, hi, imp)
+                    } else {
+                        classify_vol_pricing_edge(pred, imp)
+                    }
+                });
             let (has_8k, has_insider_buy) = sec_flags_map
                 .get(&symbol)
                 .copied()
@@ -1373,6 +1407,8 @@ async fn leaderboard_handler(
                 setup_classification: radar.map(|r| r.classification.clone()),
                 trailing_lead_r: radar.and_then(|r| r.trailing_lead_r),
                 expected_6h_range_pct: radar.and_then(|r| r.expected_6h_range_pct),
+                expected_6h_range_low_pct: radar.and_then(|r| r.expected_6h_range_low_pct),
+                expected_6h_range_high_pct: radar.and_then(|r| r.expected_6h_range_high_pct),
                 vol_regime: radar.and_then(|r| r.vol_regime.clone()),
                 implied_6h_range_pct: implied_6h,
                 atm_iv_pct: atm_iv.map(|v| v * 100.0),
@@ -1788,6 +1824,10 @@ const SIGNAL_SR_OPEN_BARS: usize = 24;
 const SIGNAL_SR_MIN_OPEN_BARS: usize = 4;
 const SIGNAL_VOL_OPEN_BARS: usize = 24;
 const SIGNAL_VOL_MIN_RETURNS: usize = 4;
+const SIGNAL_VOL_SHORT_OPEN_BARS: usize = 6;
+const SIGNAL_VOL_SHORT_MIN_RETURNS: usize = 4;
+const SIGNAL_VOL_WEEKLY_OPEN_BARS: usize = 35;
+const SIGNAL_VOL_WEEKLY_MIN_RETURNS: usize = 8;
 const BASELINE_Z_WINDOW_HOURS: usize = 28 * 24;
 const MIN_BASELINE_Z_SAMPLES: usize = 24;
 const RVOL_LOOKBACK_DAYS: usize = 20;
@@ -2010,6 +2050,18 @@ fn evaluate_signal_timeline(
         SIGNAL_VOL_OPEN_BARS,
         SIGNAL_VOL_MIN_RETURNS,
     );
+    let trailing_vol_6h = rolling_hourly_volatility(
+        &raw_prices,
+        &is_open,
+        SIGNAL_VOL_SHORT_OPEN_BARS,
+        SIGNAL_VOL_SHORT_MIN_RETURNS,
+    );
+    let trailing_vol_5d = rolling_hourly_volatility(
+        &raw_prices,
+        &is_open,
+        SIGNAL_VOL_WEEKLY_OPEN_BARS,
+        SIGNAL_VOL_WEEKLY_MIN_RETURNS,
+    );
 
     // Adjacent regular-session intraday 1h returns (strictly backward-looking at index `k`).
     let mut open_returns: Vec<Option<f64>> = vec![None; n];
@@ -2124,6 +2176,7 @@ fn evaluate_signal_timeline(
                 .iter()
                 .rev()
                 .find_map(|p| p.filter(|v| v.is_finite() && *v > 0.0));
+            let vol_et_hour = accum[vol_idx].bucket_time.with_timezone(&New_York).hour();
             let vol_fc = predict_6h_volatility(
                 &VolatilityForecastInputs {
                     hourly_volatility: trailing_vol[vol_idx],
@@ -2136,6 +2189,9 @@ fn evaluate_signal_timeline(
                     news_sentiment: buckets[vol_idx].news_sentiment,
                     social_sentiment: buckets[vol_idx].social_sentiment,
                     sentiment_z_score: buckets[vol_idx].sentiment_z_score,
+                    et_hour: Some(vol_et_hour),
+                    hourly_volatility_6h: trailing_vol_6h[vol_idx],
+                    hourly_volatility_5d: trailing_vol_5d[vol_idx],
                 },
                 vol_model,
             );
@@ -2143,7 +2199,12 @@ fn evaluate_signal_timeline(
                 .as_ref()
                 .zip(options_iv.and_then(|o| o.implied_6h_range_pct))
                 .and_then(|(fc, implied)| {
-                    classify_vol_pricing_edge(fc.expected_6h_range_pct, implied)
+                    classify_vol_pricing_edge_conformal(
+                        fc.expected_6h_range_pct,
+                        fc.expected_6h_range_low_pct,
+                        fc.expected_6h_range_high_pct,
+                        implied,
+                    )
                 });
             let refined_strategy = refine_strategy_with_volatility_and_iv(
                 opp.class,
@@ -2161,6 +2222,9 @@ fn evaluate_signal_timeline(
             });
             last_vol_forecast = vol_fc.map(|fc| VolatilityForecastResponse {
                 expected_6h_range_pct: fc.expected_6h_range_pct,
+                expected_6h_range_low_pct: Some(fc.expected_6h_range_low_pct),
+                expected_6h_range_high_pct: Some(fc.expected_6h_range_high_pct),
+                conformal_alpha: Some(fc.conformal_alpha),
                 expected_6h_move_dollars: fc.expected_6h_move_dollars,
                 trailing_expected_6h_pct: fc.trailing_expected_6h_pct,
                 vol_expansion_ratio: fc.vol_expansion_ratio,
@@ -3949,6 +4013,33 @@ mod tests {
                 "effective_sample_size",
                 "news_sentiment",
                 "abs_news_social_divergence",
+                "abs_sentiment_z",
+                "et_hour_sq_offset",
+                "log_vol_6h",
+                "log_vol_5d"
+            ],
+            "conformal_alpha": 0.2,
+            "conformal_q_log1p": 0.45,
+            "intercept": 1.5,
+            "means": [-4.7, 0.1, 0.5, 2.0, 20.0, 0.0, 0.2, 0.5, 4.2, -4.8, -4.7],
+            "stds": [0.5, 0.2, 0.5, 1.5, 10.0, 0.4, 0.2, 0.5, 4.0, 0.6, 0.5],
+            "coefs": [0.15, 0.1, 0.08, 0.03, 0.05, -0.04, 0.03, 0.02, -0.1, 0.07, 0.2]
+        }"#;
+        let parsed = super::load_volatility_model_from_json(valid_json).unwrap();
+        assert!((parsed.intercept - 1.5).abs() < 1e-12);
+        assert_eq!(parsed.coefs[0], 0.15);
+        assert_eq!(parsed.conformal_alpha, 0.2);
+        assert_eq!(parsed.conformal_q_log1p, 0.45);
+
+        let v2_json = r#"{
+            "feature_names": [
+                "log_hourly_volatility",
+                "earnings_proximity",
+                "has_catalyst_topic",
+                "resistance_distance_atr",
+                "effective_sample_size",
+                "news_sentiment",
+                "abs_news_social_divergence",
                 "abs_sentiment_z"
             ],
             "intercept": 1.5,
@@ -3956,9 +4047,7 @@ mod tests {
             "stds": [0.5, 0.2, 0.5, 1.5, 10.0, 0.4, 0.2, 0.5],
             "coefs": [0.4, 0.1, 0.08, 0.03, 0.05, -0.04, 0.03, 0.02]
         }"#;
-        let parsed = super::load_volatility_model_from_json(valid_json).unwrap();
-        assert!((parsed.intercept - 1.5).abs() < 1e-12);
-        assert_eq!(parsed.coefs[0], 0.4);
+        assert!(super::load_volatility_model_from_json(v2_json).is_none());
 
         let v1_json = r#"{
             "feature_names": [
@@ -3987,14 +4076,42 @@ mod tests {
                 "effective_sample_size",
                 "news_sentiment",
                 "abs_news_social_divergence",
-                "abs_sentiment_z"
+                "abs_sentiment_z",
+                "et_hour_sq_offset",
+                "log_vol_6h",
+                "log_vol_5d"
             ],
             "intercept": 1.5,
-            "means": [-4.7, 0.1, 0.5, 2.0, 20.0, 0.0, 0.2, 0.5],
-            "stds": [0.0, 0.2, 0.5, 1.5, 10.0, 0.4, 0.2, 0.5],
-            "coefs": [0.4, 0.1, 0.08, 0.03, 0.05, -0.04, 0.03, 0.02]
+            "means": [-4.7, 0.1, 0.5, 2.0, 20.0, 0.0, 0.2, 0.5, 4.2, -4.8, -4.7],
+            "stds": [0.0, 0.2, 0.5, 1.5, 10.0, 0.4, 0.2, 0.5, 4.0, 0.6, 0.5],
+            "coefs": [0.15, 0.1, 0.08, 0.03, 0.05, -0.04, 0.03, 0.02, -0.1, 0.07, 0.2]
         }"#;
         assert!(super::load_volatility_model_from_json(bad_std).is_none());
+
+        let no_conformal = r#"{
+            "feature_names": [
+                "log_hourly_volatility",
+                "earnings_proximity",
+                "has_catalyst_topic",
+                "resistance_distance_atr",
+                "effective_sample_size",
+                "news_sentiment",
+                "abs_news_social_divergence",
+                "abs_sentiment_z",
+                "et_hour_sq_offset",
+                "log_vol_6h",
+                "log_vol_5d"
+            ],
+            "intercept": 1.5,
+            "means": [-4.7, 0.1, 0.5, 2.0, 20.0, 0.0, 0.2, 0.5, 4.2, -4.8, -4.7],
+            "stds": [0.5, 0.2, 0.5, 1.5, 10.0, 0.4, 0.2, 0.5, 4.0, 0.6, 0.5],
+            "coefs": [0.15, 0.1, 0.08, 0.03, 0.05, -0.04, 0.03, 0.02, -0.1, 0.07, 0.2]
+        }"#;
+        let parsed_default_conf = super::load_volatility_model_from_json(no_conformal).unwrap();
+        assert_eq!(
+            parsed_default_conf.conformal_q_log1p,
+            super::VolatilityModelWeights::default().conformal_q_log1p
+        );
 
         let missing_names = r#"{
             "intercept": 1.5,

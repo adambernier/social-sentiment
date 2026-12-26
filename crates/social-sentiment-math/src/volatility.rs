@@ -1,12 +1,14 @@
 //! Pure, zero-dependency 6-hour realized volatility forecasting model.
 //!
-//! Predicts `log1p(expected_6h_range_pct)` from 8 standardized causal features
-//! calibrated offline via purged walk-forward Ridge regression (`ml-research/analyze.py`).
+//! Predicts `log1p(expected_6h_range_pct)` and split-conformal prediction bounds from
+//! 11 standardized causal features (including session-phase `et_hour_sq_offset` and HAR
+//! multi-horizon realized vol) calibrated offline via purged walk-forward Ridge regression
+//! (`ml-research/analyze.py`).
 
 use crate::timeseries::sqrt_nonneg;
 
 /// Number of features consumed by [`VolatilityModelWeights`].
-pub const VOL_FEATURE_COUNT: usize = 8;
+pub const VOL_FEATURE_COUNT: usize = 11;
 
 /// Ordered feature contract shared between Rust inference and `ml-research/analyze.py`.
 pub const VOL_FEATURE_NAMES: [&str; VOL_FEATURE_COUNT] = [
@@ -18,7 +20,16 @@ pub const VOL_FEATURE_NAMES: [&str; VOL_FEATURE_COUNT] = [
     "news_sentiment",
     "abs_news_social_divergence",
     "abs_sentiment_z",
+    "et_hour_sq_offset",
+    "log_vol_6h",
+    "log_vol_5d",
 ];
+
+/// Default split-conformal miscoverage level (`0.20` => 80% prediction interval).
+pub const VOL_CONFORMAL_ALPHA_DEFAULT: f64 = 0.20;
+
+/// Upper bound on the conformal half-width in `log1p(range_pct)` space.
+pub const VOL_CONFORMAL_Q_MAX: f64 = 2.0;
 
 /// Lower clamp applied to `hourly_volatility` before taking `ln` (avoids log(0) / extreme outliers).
 pub const VOL_HV_MIN: f64 = 1e-4;
@@ -119,6 +130,41 @@ pub fn classify_vol_pricing_edge(
     Some((ratio, edge))
 }
 
+/// Classify whether options-implied volatility looks cheap, fair, or rich relative to
+/// the model's split-conformal 6-hour high-low range prediction interval `[low, high]`.
+pub fn classify_vol_pricing_edge_conformal(
+    predicted_6h_range_pct: f64,
+    range_low_pct: f64,
+    range_high_pct: f64,
+    implied_6h_range_pct: f64,
+) -> Option<(f64, VolPricingEdge)> {
+    if !predicted_6h_range_pct.is_finite()
+        || !range_low_pct.is_finite()
+        || !range_high_pct.is_finite()
+        || !implied_6h_range_pct.is_finite()
+        || predicted_6h_range_pct <= 0.0
+        || range_low_pct <= 0.0
+        || range_high_pct <= 0.0
+        || implied_6h_range_pct <= 0.0
+        || range_low_pct > predicted_6h_range_pct
+        || predicted_6h_range_pct > range_high_pct
+    {
+        return None;
+    }
+    let ratio = predicted_6h_range_pct / implied_6h_range_pct;
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return None;
+    }
+    let edge = if implied_6h_range_pct < range_low_pct {
+        VolPricingEdge::CheapIv
+    } else if implied_6h_range_pct > range_high_pct {
+        VolPricingEdge::RichIv
+    } else {
+        VolPricingEdge::FairIv
+    };
+    Some((ratio, edge))
+}
+
 /// Discrete single-stock 6-hour volatility regime bucket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VolatilityRegime {
@@ -198,39 +244,55 @@ impl VolatilityDriver {
     }
 }
 
-/// Standardized Ridge weights predicting `log1p(expected_6h_range_pct)`.
+/// Standardized Ridge weights predicting `log1p(expected_6h_range_pct)` and
+/// split-conformal residual half-width (`±conformal_q_log1p`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VolatilityModelWeights {
     pub intercept: f64,
     pub means: [f64; VOL_FEATURE_COUNT],
     pub stds: [f64; VOL_FEATURE_COUNT],
     pub coefs: [f64; VOL_FEATURE_COUNT],
+    pub conformal_alpha: f64,
+    pub conformal_q_log1p: f64,
 }
 
 impl Default for VolatilityModelWeights {
-    /// v2 defaults using `log_hourly_volatility` for feature 0 and 180-day calibrated
-    /// values (9,486 bars) for features 1–7. Re-run `ml-research/analyze.py --export-vol-weights`
-    /// to override with exact empirical v2 weights via `VOLATILITY_MODEL_PATH`.
+    /// Exact 180-day calibrated HAR-v3 defaults (9,486 bars, OOS R² `0.5614`,
+    /// Spearman `0.7572`, 80% conformal empirical coverage `0.7987`).
+    /// Re-run `ml-research/analyze.py --export-vol-weights` to override via `VOLATILITY_MODEL_PATH`.
     fn default() -> Self {
         Self {
-            intercept: 1.608832,
+            intercept: 1.607547,
             means: [
-                -4.795, 0.019358, 0.66382, 3.191455, 32.621461, 0.100511, 0.497866, 0.566386,
+                -4.831934, 0.019358, 0.66382, 3.191455, 32.621461, 0.100511, 0.497866, 0.566386,
+                4.279728, -4.977875, -4.813572,
             ],
             stds: [
-                0.543, 0.099227, 0.472401, 3.845293, 56.846883, 0.589637, 0.3334, 0.460131,
+                0.636508, 0.099227, 0.472401, 3.845293, 56.846883, 0.589637, 0.3334, 0.460131,
+                4.025268, 0.753529, 0.626701,
             ],
             coefs: [
-                0.44, 0.025855, 0.056001, 0.027305, 0.057864, -0.019289, 0.011045, -0.012796,
+                0.136485, 0.013298, 0.04075, 0.02297, 0.032559, -0.021619, 0.006847, -0.012121,
+                -0.10669, 0.070088, 0.220463,
             ],
+            conformal_alpha: VOL_CONFORMAL_ALPHA_DEFAULT,
+            conformal_q_log1p: 0.479168,
         }
     }
 }
 
 impl VolatilityModelWeights {
-    /// Verify all weights are finite and every standard deviation is strictly positive.
+    /// Verify all weights are finite, every standard deviation is strictly positive,
+    /// and split-conformal parameters are well-formed.
     pub fn is_valid(&self) -> bool {
-        if !self.intercept.is_finite() {
+        if !self.intercept.is_finite()
+            || !self.conformal_alpha.is_finite()
+            || self.conformal_alpha <= 0.0
+            || self.conformal_alpha >= 1.0
+            || !self.conformal_q_log1p.is_finite()
+            || self.conformal_q_log1p < 0.0
+            || self.conformal_q_log1p > VOL_CONFORMAL_Q_MAX
+        {
             return false;
         }
         let mut i = 0;
@@ -261,12 +323,18 @@ pub struct VolatilityForecastInputs {
     pub news_sentiment: Option<f64>,
     pub social_sentiment: Option<f64>,
     pub sentiment_z_score: Option<f64>,
+    pub et_hour: Option<u32>,
+    pub hourly_volatility_6h: Option<f64>,
+    pub hourly_volatility_5d: Option<f64>,
 }
 
 /// Output of [`predict_6h_volatility`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct VolatilityForecast {
     pub expected_6h_range_pct: f64,
+    pub expected_6h_range_low_pct: f64,
+    pub expected_6h_range_high_pct: f64,
+    pub conformal_alpha: f64,
     pub expected_6h_move_dollars: Option<f64>,
     pub trailing_expected_6h_pct: Option<f64>,
     pub vol_expansion_ratio: Option<f64>,
@@ -382,6 +450,28 @@ pub fn predict_6h_volatility(
         hv
     };
     let log_hv = ln_positive_vol(hv_clamped);
+    let et_hour_sq_offset = inputs.et_hour.map(|h| {
+        let d = (h as f64) - 12.5;
+        d * d
+    });
+    let log_vol_from_opt = |opt: Option<f64>| -> f64 {
+        match opt.filter(|v| v.is_finite() && *v > 0.0) {
+            Some(v) => {
+                let c = if v < VOL_HV_MIN {
+                    VOL_HV_MIN
+                } else if v > VOL_HV_MAX {
+                    VOL_HV_MAX
+                } else {
+                    v
+                };
+                ln_positive_vol(c)
+            }
+            None => log_hv,
+        }
+    };
+    let log_vol_6h = log_vol_from_opt(inputs.hourly_volatility_6h);
+    let log_vol_5d = log_vol_from_opt(inputs.hourly_volatility_5d);
+
     let z = [
         standardize_opt(Some(log_hv), weights.means[0], weights.stds[0]),
         standardize_opt(Some(earnings_prox), weights.means[1], weights.stds[1]),
@@ -391,6 +481,9 @@ pub fn predict_6h_volatility(
         standardize_opt(news_sent, weights.means[5], weights.stds[5]),
         standardize_opt(abs_div, weights.means[6], weights.stds[6]),
         standardize_opt(abs_z, weights.means[7], weights.stds[7]),
+        standardize_opt(et_hour_sq_offset, weights.means[8], weights.stds[8]),
+        standardize_opt(Some(log_vol_6h), weights.means[9], weights.stds[9]),
+        standardize_opt(Some(log_vol_5d), weights.means[10], weights.stds[10]),
     ];
 
     let mut linear = weights.intercept;
@@ -419,6 +512,39 @@ pub fn predict_6h_volatility(
         40.0
     } else {
         raw_range_pct
+    };
+
+    let low_log1p_raw = clamped_log1p - weights.conformal_q_log1p;
+    let low_log1p = if !low_log1p_raw.is_finite() || low_log1p_raw < VOL_LOG1P_MIN {
+        VOL_LOG1P_MIN
+    } else if low_log1p_raw > clamped_log1p {
+        clamped_log1p
+    } else {
+        low_log1p_raw
+    };
+    let high_log1p_raw = clamped_log1p + weights.conformal_q_log1p;
+    let high_log1p = if !high_log1p_raw.is_finite() || high_log1p_raw > VOL_LOG1P_MAX {
+        VOL_LOG1P_MAX
+    } else if high_log1p_raw < clamped_log1p {
+        clamped_log1p
+    } else {
+        high_log1p_raw
+    };
+    let raw_low = exp_bounded_vol(low_log1p) - 1.0;
+    let expected_6h_range_low_pct = if !raw_low.is_finite() || raw_low < 0.05 {
+        0.05
+    } else if raw_low > expected_6h_range_pct {
+        expected_6h_range_pct
+    } else {
+        raw_low
+    };
+    let raw_high = exp_bounded_vol(high_log1p) - 1.0;
+    let expected_6h_range_high_pct = if !raw_high.is_finite() || raw_high < expected_6h_range_pct {
+        expected_6h_range_pct
+    } else if raw_high > 40.0 {
+        40.0
+    } else {
+        raw_high
     };
 
     let expected_6h_move_dollars = inputs
@@ -467,6 +593,9 @@ pub fn predict_6h_volatility(
 
     Some(VolatilityForecast {
         expected_6h_range_pct,
+        expected_6h_range_low_pct,
+        expected_6h_range_high_pct,
+        conformal_alpha: weights.conformal_alpha,
         expected_6h_move_dollars,
         trailing_expected_6h_pct,
         vol_expansion_ratio,
@@ -491,6 +620,9 @@ mod tests {
             news_sentiment: Some(0.05),
             social_sentiment: Some(0.05),
             sentiment_z_score: Some(0.2),
+            et_hour: Some(12),
+            hourly_volatility_6h: Some(hourly_volatility),
+            hourly_volatility_5d: Some(hourly_volatility),
         }
     }
 
@@ -553,6 +685,9 @@ mod tests {
             news_sentiment: Some(f64::INFINITY),
             social_sentiment: Some(f64::NEG_INFINITY),
             sentiment_z_score: Some(f64::NAN),
+            et_hour: None,
+            hourly_volatility_6h: None,
+            hourly_volatility_5d: None,
         };
         let fc = predict_6h_volatility(&inp, &w).unwrap();
         assert!(fc.expected_6h_range_pct.is_finite());
@@ -563,7 +698,9 @@ mod tests {
     #[test]
     fn calm_stock_scales_smoothly_without_false_expansion_ratio() {
         let w = VolatilityModelWeights::default();
-        let fc = predict_6h_volatility(&base_inputs(0.0027), &w).unwrap();
+        let mut inp = base_inputs(0.0027);
+        inp.et_hour = None; // test session-average calm baseline without midday expansion
+        let fc = predict_6h_volatility(&inp, &w).unwrap();
         assert_eq!(fc.regime, VolatilityRegime::Low);
         assert!(
             fc.expected_6h_range_pct < 2.0,
@@ -604,6 +741,55 @@ mod tests {
 
         assert!(classify_vol_pricing_edge(0.0, 2.4).is_none());
         assert!(classify_vol_pricing_edge(2.4, f64::INFINITY).is_none());
+    }
+
+    #[test]
+    fn conformal_bounds_and_session_phase_behave_as_expected() {
+        let w = VolatilityModelWeights::default();
+        let midday = predict_6h_volatility(&base_inputs(0.010), &w).unwrap();
+        let mut open_inp = base_inputs(0.010);
+        open_inp.et_hour = Some(9);
+        let open_fc = predict_6h_volatility(&open_inp, &w).unwrap();
+        let mut close_inp = base_inputs(0.010);
+        close_inp.et_hour = Some(16);
+        let close_fc = predict_6h_volatility(&close_inp, &w).unwrap();
+
+        assert!(midday.expected_6h_range_pct > open_fc.expected_6h_range_pct);
+        assert!(midday.expected_6h_range_pct > close_fc.expected_6h_range_pct);
+        assert!(midday.expected_6h_range_low_pct >= 0.05);
+        assert!(midday.expected_6h_range_low_pct <= midday.expected_6h_range_pct);
+        assert!(midday.expected_6h_range_pct <= midday.expected_6h_range_high_pct);
+        assert!(midday.expected_6h_range_high_pct <= 40.0);
+
+        let (_, cheap) = classify_vol_pricing_edge_conformal(
+            midday.expected_6h_range_pct,
+            midday.expected_6h_range_low_pct,
+            midday.expected_6h_range_high_pct,
+            midday.expected_6h_range_low_pct * 0.9,
+        )
+        .unwrap();
+        assert_eq!(cheap, VolPricingEdge::CheapIv);
+
+        let (_, fair) = classify_vol_pricing_edge_conformal(
+            midday.expected_6h_range_pct,
+            midday.expected_6h_range_low_pct,
+            midday.expected_6h_range_high_pct,
+            midday.expected_6h_range_pct,
+        )
+        .unwrap();
+        assert_eq!(fair, VolPricingEdge::FairIv);
+
+        let (_, rich) = classify_vol_pricing_edge_conformal(
+            midday.expected_6h_range_pct,
+            midday.expected_6h_range_low_pct,
+            midday.expected_6h_range_high_pct,
+            midday.expected_6h_range_high_pct * 1.1,
+        )
+        .unwrap();
+        assert_eq!(rich, VolPricingEdge::RichIv);
+
+        assert!(classify_vol_pricing_edge_conformal(3.0, 4.0, 5.0, 3.0).is_none());
+        assert!(classify_vol_pricing_edge_conformal(3.0, 2.0, 5.0, f64::NAN).is_none());
     }
 }
 
@@ -706,12 +892,28 @@ mod proofs {
             } else {
                 None
             },
+            et_hour: if kani::any() { Some(kani::any()) } else { None },
+            hourly_volatility_6h: if kani::any() {
+                Some(f64::from(hv_f32))
+            } else {
+                None
+            },
+            hourly_volatility_5d: if kani::any() {
+                Some(f64::from(hv_f32))
+            } else {
+                None
+            },
         };
 
         let w = VolatilityModelWeights::default();
         if let Some(fc) = predict_6h_volatility(&inputs, &w) {
             assert!(fc.expected_6h_range_pct.is_finite());
-            assert!(fc.expected_6h_range_pct >= 0.05 && fc.expected_6h_range_pct <= 40.0);
+            assert!(fc.expected_6h_range_low_pct.is_finite());
+            assert!(fc.expected_6h_range_high_pct.is_finite());
+            assert!(fc.expected_6h_range_low_pct >= 0.05);
+            assert!(fc.expected_6h_range_low_pct <= fc.expected_6h_range_pct);
+            assert!(fc.expected_6h_range_pct <= fc.expected_6h_range_high_pct);
+            assert!(fc.expected_6h_range_high_pct <= 40.0);
             if let Some(d) = fc.expected_6h_move_dollars {
                 assert!(d.is_finite() && d >= 0.0);
             }
@@ -726,8 +928,12 @@ mod proofs {
     fn verify_implied_6h_range_and_pricing_edge() {
         let iv_f32: f32 = kani::any();
         let pred_f32: f32 = kani::any();
+        let lo_f32: f32 = kani::any();
+        let hi_f32: f32 = kani::any();
         let iv = f64::from(iv_f32);
         let pred = f64::from(pred_f32);
+        let lo = f64::from(lo_f32);
+        let hi = f64::from(hi_f32);
         if let Some(implied) = implied_6h_range_pct_from_iv(iv) {
             assert!(implied.is_finite() && implied > 0.0);
             if let Some((ratio, edge)) = classify_vol_pricing_edge(pred, implied) {
@@ -735,6 +941,17 @@ mod proofs {
                 if ratio >= 1.15 {
                     assert_eq!(edge, VolPricingEdge::CheapIv);
                 } else if ratio <= 0.85 {
+                    assert_eq!(edge, VolPricingEdge::RichIv);
+                } else {
+                    assert_eq!(edge, VolPricingEdge::FairIv);
+                }
+            }
+            if let Some((ratio, edge)) = classify_vol_pricing_edge_conformal(pred, lo, hi, implied)
+            {
+                assert!(ratio.is_finite() && ratio > 0.0);
+                if implied < lo {
+                    assert_eq!(edge, VolPricingEdge::CheapIv);
+                } else if implied > hi {
                     assert_eq!(edge, VolPricingEdge::RichIv);
                 } else {
                     assert_eq!(edge, VolPricingEdge::FairIv);

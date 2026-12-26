@@ -39,7 +39,8 @@ use crate::{
     causal_lead_correlation, causal_z_score, days_to_next_earnings, point_in_time_lookup,
     BASELINE_Z_WINDOW_HOURS, MIN_BASELINE_Z_SAMPLES, RVOL_LOOKBACK_DAYS, RVOL_MIN_SAMPLES,
     SENTIMENT_HOURLY_DECAY, SIGNAL_SMA_PERIOD, SIGNAL_SR_MIN_OPEN_BARS, SIGNAL_SR_OPEN_BARS,
-    SIGNAL_VOL_MIN_RETURNS, SIGNAL_VOL_OPEN_BARS,
+    SIGNAL_VOL_MIN_RETURNS, SIGNAL_VOL_OPEN_BARS, SIGNAL_VOL_SHORT_MIN_RETURNS,
+    SIGNAL_VOL_SHORT_OPEN_BARS, SIGNAL_VOL_WEEKLY_MIN_RETURNS, SIGNAL_VOL_WEEKLY_OPEN_BARS,
 };
 
 pub const CONFORMAL_WINDOW_DAYS: i64 = 28;
@@ -65,6 +66,8 @@ pub struct SymbolRadarSnapshot {
     pub classification: String,
     pub trailing_lead_r: Option<f64>,
     pub expected_6h_range_pct: Option<f64>,
+    pub expected_6h_range_low_pct: Option<f64>,
+    pub expected_6h_range_high_pct: Option<f64>,
     pub vol_regime: Option<String>,
     pub days_to_earnings: Option<i32>,
 }
@@ -957,6 +960,18 @@ fn replay_symbol_v3_events(
         SIGNAL_VOL_OPEN_BARS,
         SIGNAL_VOL_MIN_RETURNS,
     );
+    let trailing_vol_6h = rolling_hourly_volatility(
+        &prices,
+        &is_open,
+        SIGNAL_VOL_SHORT_OPEN_BARS,
+        SIGNAL_VOL_SHORT_MIN_RETURNS,
+    );
+    let trailing_vol_5d = rolling_hourly_volatility(
+        &prices,
+        &is_open,
+        SIGNAL_VOL_WEEKLY_OPEN_BARS,
+        SIGNAL_VOL_WEEKLY_MIN_RETURNS,
+    );
 
     let mut open_returns: Vec<Option<f64>> = vec![None; n];
     let mut prev_open: Option<f64> = None;
@@ -1177,6 +1192,9 @@ fn replay_symbol_v3_events(
             news_sentiment: news_sent[vol_idx],
             social_sentiment: social_sent[vol_idx],
             sentiment_z_score: z_series[vol_idx],
+            et_hour: Some(times[vol_idx].with_timezone(&New_York).hour()),
+            hourly_volatility_6h: trailing_vol_6h[vol_idx],
+            hourly_volatility_5d: trailing_vol_5d[vol_idx],
         },
         vol_model,
     );
@@ -1190,6 +1208,8 @@ fn replay_symbol_v3_events(
         classification: latest_class.to_owned(),
         trailing_lead_r: lead_rs[vol_idx],
         expected_6h_range_pct: vol_fc.as_ref().map(|fc| fc.expected_6h_range_pct),
+        expected_6h_range_low_pct: vol_fc.as_ref().map(|fc| fc.expected_6h_range_low_pct),
+        expected_6h_range_high_pct: vol_fc.as_ref().map(|fc| fc.expected_6h_range_high_pct),
         vol_regime: vol_fc.as_ref().map(|fc| fc.regime.as_str().to_owned()),
         days_to_earnings,
     })

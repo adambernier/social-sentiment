@@ -17,6 +17,7 @@ use social_sentiment_math::timeseries::{
     rolling_hourly_volatility, simple_return, trailing_trading_support_resistance,
     DEFAULT_ATR_MIN_BARS, DEFAULT_ATR_OPEN_BARS,
 };
+use social_sentiment_math::volatility::BROWNIAN_RANGE_FACTOR;
 use std::collections::{HashMap, VecDeque};
 
 /// Exact constants matching `crates/api-service/src/main.rs`.
@@ -199,7 +200,8 @@ pub struct EvaluatedBar {
     pub forward_excess_return_pct: Option<f64>,
     /// Realized high-to-low percentage range over the next `horizon_bars` regular-session open bars.
     pub forward_realized_range_pct: Option<f64>,
-    /// Ratio of `forward_realized_range_pct` to trailing `hourly_volatility * sqrt(horizon_bars) * 100`.
+    /// Ratio of `forward_realized_range_pct` to trailing Brownian expected high-low range
+    /// (`hourly_volatility * sqrt(horizon_bars) * BROWNIAN_RANGE_FACTOR * 100`).
     pub forward_range_vol_ratio: Option<f64>,
 }
 
@@ -693,7 +695,8 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             (Some(range_pct), Some(vol))
                 if range_pct.is_finite() && vol.is_finite() && vol > 0.0 && horizon_bars > 0 =>
             {
-                let expected_pct = vol * (horizon_bars as f64).sqrt() * 100.0;
+                let expected_pct =
+                    vol * (horizon_bars as f64).sqrt() * BROWNIAN_RANGE_FACTOR * 100.0;
                 (expected_pct.is_finite() && expected_pct > 0.0).then_some(range_pct / expected_pct)
             }
             _ => None,
@@ -1031,5 +1034,45 @@ mod tests {
         let after_t0 = causal_sec_window_flags(&filings, t0 + chrono::Duration::seconds(1));
         assert!(after_t0.insider_buy_14d);
         assert!(after_t0.dilution_7d);
+    }
+
+    #[test]
+    fn forward_range_vol_ratio_uses_brownian_range_factor() {
+        let start = Utc.with_ymd_and_hms(2026, 10, 1, 14, 0, 0).unwrap();
+        let mut market = HashMap::new();
+        for h in 0..24 {
+            let ts = start + chrono::Duration::hours(h);
+            let p = 100.0 + if h % 2 == 0 { 0.0 } else { 1.0 };
+            market.insert(
+                ts,
+                MarketBar {
+                    price: Some(p),
+                    high: Some(p + 0.5),
+                    low: Some(p - 0.5),
+                    volume: Some(1000.0),
+                    is_market_open: true,
+                },
+            );
+        }
+        let hist = SymbolHistory {
+            symbol: "NVDA".to_string(),
+            start_hour: start,
+            end_hour: start + chrono::Duration::hours(23),
+            market,
+            future_market: HashMap::new(),
+            sentiment: HashMap::new(),
+            pe_history: Vec::new(),
+            vix_history: Vec::new(),
+            earnings_calendar: Vec::new(),
+            sec_filings: Vec::new(),
+        };
+        let horizon = 6_usize;
+        let tl = build_symbol_timeline(&hist, horizon);
+        let bar = &tl[10];
+        let range = bar.forward_realized_range_pct.unwrap();
+        let vol = bar.hourly_volatility.unwrap();
+        let expected_denom = vol * (horizon as f64).sqrt() * BROWNIAN_RANGE_FACTOR * 100.0;
+        let ratio = bar.forward_range_vol_ratio.unwrap();
+        assert!((ratio - range / expected_denom).abs() < 1e-12);
     }
 }
