@@ -521,3 +521,77 @@ def test_hypothesis_slices_and_widened_lambda_grids():
     assert em_slices["sma > 0.15"]["count"] == 1
     assert em_slices["sma > 0.15"]["hit_rate"] == 0.0
     assert "final_equity" in em_slices["sma <= 0.15"]["portfolio"]
+
+
+def test_nlp_calibration_export_schema(tmp_path: Path):
+    rows = _make_synthetic_feature_rows(220)
+    feat_csv = tmp_path / "features.csv"
+    with feat_csv.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    rng = np.random.default_rng(1234)
+    start = datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc)
+    cal_rows: list[dict[str, str]] = []
+    for i in range(300):
+        ts = start + timedelta(minutes=i * 30)
+        true_logit = float(rng.normal(0.0, 1.0))
+        is_pos = float(rng.random()) < 1.0 / (1.0 + math.exp(-true_logit))
+        overconf = max(-12.0, min(12.0, true_logit * 4.5))
+        p_over = 1.0 / (1.0 + math.exp(-overconf))
+        p_pos = 0.90 * p_over
+        p_neg = 0.90 * (1.0 - p_over)
+        cal_rows.append(
+            {
+                "timestamp": ts.isoformat(),
+                "symbol": "NVDA",
+                "platform": "stocktwits",
+                "source_tier": "",
+                "source_publisher": "",
+                "sentiment": "positive" if p_pos >= p_neg else "negative",
+                "p_positive": f"{p_pos:.6f}",
+                "p_neutral": "0.100000",
+                "p_negative": f"{p_neg:.6f}",
+                "raw_signal": f"{p_pos - p_neg:.6f}",
+                "native_sentiment": "positive" if is_pos else "negative",
+                "forward_6h_return_pct": f"{(1.5 if is_pos else -1.5):.4f}",
+                "forward_barrier_quality": "good" if is_pos else "bad",
+            }
+        )
+    cal_csv = tmp_path / "calibration.csv"
+    with cal_csv.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(cal_rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(cal_rows)
+
+    out_json = tmp_path / "nlp_calibration.json"
+    subprocess.run(
+        [
+            sys.executable,
+            str(ANALYZE_PATH),
+            "--features",
+            str(feat_csv),
+            "--calibration",
+            str(cal_csv),
+            "--train-days",
+            "20",
+            "--test-days",
+            "10",
+            "--repeats",
+            "1",
+            "--export-nlp-calibration",
+            str(out_json),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["version"] == 1
+    st = payload["platforms"]["stocktwits"]
+    assert st["method"] in ("platt", "temperature")
+    assert st["platt_a"] > 0.0
+    assert math.isfinite(st["platt_b"])
+    assert st["temperature"] > 0.0
+    assert st["calibrated_ece"] < st["raw_ece"]

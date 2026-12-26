@@ -9,6 +9,7 @@ use lapin::{
     types::{AMQPValue, FieldTable},
     BasicProperties, Channel, Connection, ConnectionProperties,
 };
+use service_sentiment::calibration::{load_nlp_calibration_from_env, NlpCalibrationConfig};
 use service_sentiment::sentiment_model::{blend_sentiment_predictions, SentimentModel};
 use social_sentiment_core::{
     config::Config,
@@ -32,6 +33,7 @@ const NEWS_HEADLINE_WEIGHT: f64 = 0.7;
 struct SentimentModels {
     social: Arc<SentimentModel>,
     news: Option<Arc<SentimentModel>>,
+    calibration: Arc<NlpCalibrationConfig>,
 }
 
 impl SentimentModels {
@@ -306,6 +308,10 @@ async fn process_batch(
             continue;
         };
 
+        let (sentiment, scores) = models
+            .calibration
+            .apply(&clean_post.platform, sentiment, scores);
+
         if let Some(native) = clean_post.native_sentiment.as_deref() {
             if sentiment != "neutral" {
                 let outcome = if sentiment == native {
@@ -502,9 +508,17 @@ async fn main() -> Result<()> {
         None
     };
 
+    let (calibration, cal_source) = load_nlp_calibration_from_env();
+    info!(
+        source = cal_source,
+        platforms = ?calibration.configured_platforms(),
+        "NLP probability calibration configured"
+    );
+
     let models = Arc::new(SentimentModels {
         social: social_model,
         news: news_model,
+        calibration: Arc::new(calibration),
     });
 
     loop {

@@ -3041,6 +3041,42 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def build_nlp_calibration_export(
+    cal_report: dict[str, Any], generated_at: str
+) -> dict[str, Any]:
+    """Build gated versioned per-platform Platt/temperature calibration JSON for Rust."""
+    platforms: dict[str, dict[str, Any]] = {}
+    native = cal_report.get("native_labels") or {}
+    for plat, res in sorted(native.items()):
+        if not isinstance(res, dict) or res.get("status") != "ok":
+            continue
+        raw_ll = float(res["raw"]["log_loss"])
+        platt_ll = float(res["platt_scaled"]["log_loss"])
+        temp_ll = float(res["temperature_scaled"]["log_loss"])
+        best_ll = min(platt_ll, temp_ll)
+        if not (math.isfinite(raw_ll) and math.isfinite(best_ll) and best_ll < raw_ll):
+            continue
+        method = "platt" if platt_ll <= temp_ll else "temperature"
+        cal_metrics = res["platt_scaled"] if method == "platt" else res["temperature_scaled"]
+        platforms[str(plat).strip().lower()] = {
+            "method": method,
+            "platt_a": res["platt_a"],
+            "platt_b": res["platt_b"],
+            "temperature": res["temperature"],
+            "n_train": res["n_train"],
+            "n_test": res["n_test"],
+            "raw_ece": res["raw"]["ece"],
+            "calibrated_ece": cal_metrics["ece"],
+            "raw_log_loss": res["raw"]["log_loss"],
+            "calibrated_log_loss": cal_metrics["log_loss"],
+        }
+    return {
+        "version": 1,
+        "generated_at": generated_at,
+        "platforms": platforms,
+    }
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Offline ML feature attribution, volatility modeling & NLP probability calibration."
@@ -3056,7 +3092,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ebm-jobs", type=int, default=4, help="Parallel worker jobs for optional interpret EBM fitting (default: 4)")
     parser.add_argument("--report-out", type=Path, default=None, help="Write Markdown report to this path")
     parser.add_argument("--json-out", type=Path, default=None, help="Write full JSON report to this path")
-    parser.add_argument("--export-vol-weights", type=Path, default=None, help="Write compact 8-feature volatility model JSON for Rust api-service")
+    parser.add_argument("--export-vol-weights", type=Path, default=None, help="Write compact 11-feature HAR-v3 volatility model JSON for Rust api-service")
+    parser.add_argument("--export-nlp-calibration", type=Path, default=None, help="Write versioned per-platform Platt/temperature calibration JSON for sentiment-service")
     return parser.parse_args(argv)
 
 
@@ -3171,6 +3208,20 @@ def main(argv: list[str] | None = None) -> int:
             }
             args.export_vol_weights.write_text(json.dumps(export_payload, indent=2), encoding="utf-8")
             print(f"Wrote compact volatility weights to {args.export_vol_weights}", file=sys.stderr)
+
+    if args.export_nlp_calibration is not None:
+        cal = report.get("nlp_calibration")
+        if not cal or cal.get("status") != "ok":
+            print("Skipping --export-nlp-calibration: no calibration report available", file=sys.stderr)
+        else:
+            cal_payload = build_nlp_calibration_export(cal, report["generated_at"])
+            args.export_nlp_calibration.parent.mkdir(parents=True, exist_ok=True)
+            args.export_nlp_calibration.write_text(json.dumps(cal_payload, indent=2), encoding="utf-8")
+            print(
+                f"Wrote NLP calibration parameters ({len(cal_payload['platforms'])} platforms) "
+                f"to {args.export_nlp_calibration}",
+                file=sys.stderr,
+            )
 
     return 0
 

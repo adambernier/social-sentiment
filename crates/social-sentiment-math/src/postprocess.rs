@@ -122,6 +122,147 @@ pub fn topic_entailment_prob(entail: f32, contra: f32) -> Option<f32> {
     Some((prob as f32).clamp(0.0, 1.0))
 }
 
+/// Minimum positive Platt slope (`a >= 0.05`).
+pub const PLATT_A_MIN: f64 = 0.05;
+
+/// Maximum positive Platt slope (`a <= 20.0`).
+pub const PLATT_A_MAX: f64 = 20.0;
+
+/// Maximum absolute Platt intercept (`|b| <= 10.0`).
+pub const PLATT_B_MAX: f64 = 10.0;
+
+/// Probability clamp epsilon used before taking `logit` to prevent `±inf`.
+pub const PLATT_PROB_EPS: f64 = 1e-6;
+
+/// Logit clamp bound prior to sigmoid evaluation (`[-35.0, 35.0]`).
+pub const PLATT_ETA_CLIP: f64 = 35.0;
+
+/// Binary directional Platt scaling parameters (`sigmoid(a * logit(p_bull) + b)`).
+///
+/// Temperature scaling is the special case `PlattCalibration { a: 1.0 / T, b: 0.0 }`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlattCalibration {
+    pub a: f64,
+    pub b: f64,
+}
+
+impl PlattCalibration {
+    /// Identity calibration (`a = 1.0, b = 0.0`).
+    pub const IDENTITY: Self = Self { a: 1.0, b: 0.0 };
+
+    /// Empirical 180-day Stocktwits FinTwitBERT calibration (`n_test = 7,170`,
+    /// ECE `0.2158 -> 0.0330`, Brier `0.2194 -> 0.1268`, Log-Loss `0.7975 -> 0.4084`).
+    pub const fn stocktwits_default() -> Self {
+        Self {
+            a: 0.2902,
+            b: 1.2827,
+        }
+    }
+
+    /// Construct a temperature-scaling calibration (`a = 1 / T, b = 0`).
+    pub fn from_temperature(temperature: f64) -> Option<Self> {
+        if !temperature.is_finite() || temperature <= 0.0 {
+            return None;
+        }
+        let cal = Self {
+            a: 1.0 / temperature,
+            b: 0.0,
+        };
+        cal.is_valid().then_some(cal)
+    }
+
+    /// Verify finite, bounded, strictly positive slope calibration parameters.
+    pub fn is_valid(self) -> bool {
+        self.a.is_finite()
+            && self.a >= PLATT_A_MIN
+            && self.a <= PLATT_A_MAX
+            && self.b.is_finite()
+            && self.b >= -PLATT_B_MAX
+            && self.b <= PLATT_B_MAX
+    }
+}
+
+/// Bounded logit `ln(p / (1 - p))` on `[PLATT_PROB_EPS, 1 - PLATT_PROB_EPS]`.
+///
+/// Separated as a 1D primitive so Kani can stub transcendental `ln` with exact
+/// domain assertions (`[-14.0, 14.0]` output bound) while unit tests verify `f64::ln`.
+#[inline]
+pub(crate) fn logit_bounded(p: f64) -> f64 {
+    debug_assert!(p.is_finite() && (PLATT_PROB_EPS..=(1.0 - PLATT_PROB_EPS)).contains(&p));
+    (p / (1.0 - p)).ln()
+}
+
+/// Branch-stable logistic sigmoid using [`exp_nonpositive`] exclusively on `x <= 0.0`.
+#[inline]
+fn sigmoid_stable(eta: f64) -> f64 {
+    debug_assert!(eta.is_finite());
+    if eta >= 0.0 {
+        let r = exp_nonpositive(-eta);
+        1.0 / (1.0 + r)
+    } else {
+        let r = exp_nonpositive(eta);
+        r / (1.0 + r)
+    }
+}
+
+/// Apply directional Platt/temperature scaling to a 3-class sentiment prediction,
+/// preserving neutral probability mass (`neutral`), simplex sum, and conservative
+/// neutral-first argmax label selection.
+///
+/// Returns `None` if `cal` is invalid or any probability in `pred` is non-finite or
+/// outside `[0.0, 1.0]`.
+pub fn calibrate_sentiment_prediction(
+    pred: SentimentPrediction,
+    cal: PlattCalibration,
+) -> Option<SentimentPrediction> {
+    if !cal.is_valid()
+        || !pred.neutral.is_finite()
+        || !pred.positive.is_finite()
+        || !pred.negative.is_finite()
+        || !(0.0..=1.0).contains(&pred.neutral)
+        || !(0.0..=1.0).contains(&pred.positive)
+        || !(0.0..=1.0).contains(&pred.negative)
+    {
+        return None;
+    }
+
+    let p_neu = pred.neutral.clamp(0.0, 1.0);
+    let dir_mass = (1.0 - p_neu).clamp(0.0, 1.0);
+    let raw_dir = pred.positive + pred.negative;
+
+    let (p_pos_cal, p_neg_cal) =
+        if !raw_dir.is_finite() || raw_dir <= PLATT_PROB_EPS || dir_mass <= PLATT_PROB_EPS {
+            (pred.positive, pred.negative)
+        } else {
+            let p_bull = (pred.positive / raw_dir).clamp(PLATT_PROB_EPS, 1.0 - PLATT_PROB_EPS);
+            let z = logit_bounded(p_bull);
+            if !z.is_finite() {
+                return None;
+            }
+            let eta = (cal.a * z + cal.b).clamp(-PLATT_ETA_CLIP, PLATT_ETA_CLIP);
+            let p_bull_cal = sigmoid_stable(eta).clamp(0.0, 1.0);
+            (
+                (dir_mass * p_bull_cal).clamp(0.0, 1.0),
+                (dir_mass * (1.0 - p_bull_cal)).clamp(0.0, 1.0),
+            )
+        };
+
+    let label = if p_neu >= p_pos_cal && p_neu >= p_neg_cal {
+        SentimentLabel::Neutral
+    } else if p_pos_cal >= p_neg_cal {
+        SentimentLabel::Positive
+    } else {
+        SentimentLabel::Negative
+    };
+
+    Some(SentimentPrediction {
+        label,
+        neutral: p_neu,
+        positive: p_pos_cal,
+        negative: p_neg_cal,
+    })
+}
+
 /// Select the index of the highest finite entailment probability meeting `threshold`.
 ///
 /// Returns `None` if `threshold` is `NaN`, `probs` is empty, or no finite score
@@ -233,6 +374,125 @@ mod tests {
             prev = y;
         }
     }
+
+    #[test]
+    fn logit_bounded_satisfies_kani_stub_contract() {
+        let samples = [
+            PLATT_PROB_EPS,
+            1e-4,
+            0.01,
+            0.25,
+            0.5,
+            0.75,
+            0.99,
+            1.0 - 1e-4,
+            1.0 - PLATT_PROB_EPS,
+        ];
+        let mut prev = f64::NEG_INFINITY;
+        for p in samples {
+            let z = logit_bounded(p);
+            assert!(z.is_finite());
+            assert!((-14.0..=14.0).contains(&z));
+            assert!(z >= prev);
+            prev = z;
+        }
+        assert_eq!(logit_bounded(0.5), 0.0);
+    }
+
+    #[test]
+    fn platt_calibration_identity_preserves_prediction_and_simplex() {
+        let pred = SentimentPrediction {
+            label: SentimentLabel::Positive,
+            neutral: 0.15,
+            positive: 0.68,
+            negative: 0.17,
+        };
+        let cal = calibrate_sentiment_prediction(pred, PlattCalibration::IDENTITY).unwrap();
+        assert_eq!(cal.label, SentimentLabel::Positive);
+        assert!((cal.neutral - pred.neutral).abs() < 1e-12);
+        assert!((cal.positive - pred.positive).abs() < 1e-12);
+        assert!((cal.negative - pred.negative).abs() < 1e-12);
+        assert!(validate_probability_simplex_with_tol(
+            cal.positive,
+            cal.neutral,
+            cal.negative,
+            STRICT_SIMPLEX_TOLERANCE,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn platt_calibration_stocktwits_corrects_bearish_overconfidence_and_preserves_neutral() {
+        let st = PlattCalibration::stocktwits_default();
+
+        // Model predicts p_bull = 0.026 -> Platt corrects upward to ~0.558 (bullish)
+        let mild_bear = SentimentPrediction {
+            label: SentimentLabel::Negative,
+            neutral: 0.10,
+            positive: 0.90 * 0.026,
+            negative: 0.90 * (1.0 - 0.026),
+        };
+        let cal = calibrate_sentiment_prediction(mild_bear, st).unwrap();
+        assert!((cal.neutral - 0.10).abs() < 1e-12);
+        let p_bull_cal = cal.positive / (cal.positive + cal.negative);
+        assert!(
+            (p_bull_cal - 0.5579).abs() < 0.01,
+            "expected ~0.558, got {p_bull_cal}"
+        );
+        assert_eq!(cal.label, SentimentLabel::Positive);
+        assert!(validate_probability_simplex_with_tol(
+            cal.positive,
+            cal.neutral,
+            cal.negative,
+            STRICT_SIMPLEX_TOLERANCE,
+        )
+        .is_ok());
+
+        // Extreme bearish p_bull = 0.001 -> softened to ~0.327, still bearish
+        let extreme_bear = SentimentPrediction {
+            label: SentimentLabel::Negative,
+            neutral: 0.0,
+            positive: 0.001,
+            negative: 0.999,
+        };
+        let cal_ext = calibrate_sentiment_prediction(extreme_bear, st).unwrap();
+        assert!(cal_ext.positive > 0.25 && cal_ext.positive < 0.40);
+        assert_eq!(cal_ext.label, SentimentLabel::Negative);
+
+        // Temperature scaling softens confidence symmetrically without shifting neutral
+        let temp = PlattCalibration::from_temperature(4.0).unwrap();
+        let cal_t = calibrate_sentiment_prediction(extreme_bear, temp).unwrap();
+        assert!(cal_t.positive > extreme_bear.positive && cal_t.positive < 0.5);
+        assert_eq!(cal_t.label, SentimentLabel::Negative);
+    }
+
+    #[test]
+    fn platt_calibration_rejects_invalid_params_and_handles_pure_neutral() {
+        let pred = SentimentPrediction {
+            label: SentimentLabel::Neutral,
+            neutral: 1.0,
+            positive: 0.0,
+            negative: 0.0,
+        };
+        let out = calibrate_sentiment_prediction(pred, PlattCalibration::stocktwits_default())
+            .expect("pure neutral handled");
+        assert_eq!(out, pred);
+
+        assert!(PlattCalibration::from_temperature(0.0).is_none());
+        assert!(PlattCalibration::from_temperature(-2.0).is_none());
+        assert!(PlattCalibration::from_temperature(f64::NAN).is_none());
+        assert!(calibrate_sentiment_prediction(pred, PlattCalibration { a: 0.0, b: 0.0 }).is_none());
+        assert!(calibrate_sentiment_prediction(
+            SentimentPrediction {
+                label: SentimentLabel::Neutral,
+                neutral: f64::NAN,
+                positive: 0.5,
+                negative: 0.5,
+            },
+            PlattCalibration::IDENTITY,
+        )
+        .is_none());
+    }
 }
 
 #[cfg(kani)]
@@ -309,6 +569,61 @@ mod kani_proofs {
         assert!(top_p >= pred.negative);
         if pred.neutral == top_p {
             assert_eq!(pred.label, SentimentLabel::Neutral);
+        }
+    }
+
+    #[allow(dead_code)]
+    fn stub_logit_bounded(p: f64) -> f64 {
+        assert!(p.is_finite() && (PLATT_PROB_EPS..=(1.0 - PLATT_PROB_EPS)).contains(&p));
+        let z: f64 = kani::any();
+        kani::assume(z.is_finite() && (-14.0..=14.0).contains(&z));
+        z
+    }
+
+    #[kani::proof]
+    #[kani::stub(exp_nonpositive, stub_exp_nonpositive)]
+    #[kani::stub(logit_bounded, stub_logit_bounded)]
+    fn verify_calibrate_sentiment_prediction_bounds_and_argmax() {
+        let neu = f64::from(kani::any::<f32>());
+        let pos = f64::from(kani::any::<f32>());
+        let neg = f64::from(kani::any::<f32>());
+        let a = f64::from(kani::any::<f32>());
+        let b = f64::from(kani::any::<f32>());
+
+        let pred = SentimentPrediction {
+            label: SentimentLabel::Neutral,
+            neutral: neu,
+            positive: pos,
+            negative: neg,
+        };
+        let cal = PlattCalibration { a, b };
+
+        let valid_inputs = cal.is_valid()
+            && neu.is_finite()
+            && pos.is_finite()
+            && neg.is_finite()
+            && (0.0..=1.0).contains(&neu)
+            && (0.0..=1.0).contains(&pos)
+            && (0.0..=1.0).contains(&neg);
+
+        let result = calibrate_sentiment_prediction(pred, cal);
+        if !valid_inputs {
+            assert!(result.is_none());
+            return;
+        }
+
+        let out = result.expect("valid inputs must produce calibrated prediction");
+        assert!(out.neutral.is_finite() && (0.0..=1.0).contains(&out.neutral));
+        assert!(out.positive.is_finite() && (0.0..=1.0).contains(&out.positive));
+        assert!(out.negative.is_finite() && (0.0..=1.0).contains(&out.negative));
+        assert_eq!(out.neutral, neu);
+
+        let top_p = out.probability_for(out.label);
+        assert!(top_p >= out.neutral);
+        assert!(top_p >= out.positive);
+        assert!(top_p >= out.negative);
+        if out.neutral == top_p {
+            assert_eq!(out.label, SentimentLabel::Neutral);
         }
     }
 
