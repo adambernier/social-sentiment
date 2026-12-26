@@ -41,12 +41,12 @@ pub struct MetaModelWeights {
 
 impl Default for MetaModelWeights {
     /// Exact 180-day calibrated compact 12-feature L2 logistic defaults
-    /// (`n=558`, `485` purged OOS across 10 folds, `l2_lambda=50.0`,
-    /// OOS AUC `0.6117`, Brier `0.24445` / skill `+0.021`, ECE `0.0742`).
+    /// (`n=558`, `485` purged OOS across 10 folds, inner-CV `l2_lambda=160.0`,
+    /// OOS AUC `0.6352`, Brier `0.25509` / skill `-0.0216`, ECE `0.1248`).
     /// Re-run `ml-research/analyze.py --export-meta-model` to override via `META_MODEL_PATH`.
     fn default() -> Self {
         Self {
-            intercept: 0.077828,
+            intercept: 0.070642,
             means: [
                 44.641577, 21.197294, 0.011505, 2.084541, 4.137615, 0.529881, 0.003737, 1.523587,
                 1.425247, 0.294729, 0.150625, 12.387097,
@@ -56,8 +56,8 @@ impl Default for MetaModelWeights {
                 1.076911, 0.397776, 0.068192, 1.8839,
             ],
             coefs: [
-                0.217085, 0.219764, 0.162685, 0.036179, 0.050843, 0.132954, -0.116458, 0.171301,
-                0.090475, 0.009346, -0.057624, 0.07817,
+                0.13837, 0.14113, 0.111401, 0.021919, 0.021857, 0.055924, -0.076276, 0.081215,
+                0.060608, 0.000852, -0.021385, 0.043079,
             ],
         }
     }
@@ -172,7 +172,11 @@ pub fn predict_meta_probability(
     let et_hour_f = inputs.et_hour.map(f64::from);
 
     let z = [
-        standardize_opt(Some(inputs.prod_v3_score), weights.means[0], weights.stds[0]),
+        standardize_opt(
+            Some(inputs.prod_v3_score),
+            weights.means[0],
+            weights.stds[0],
+        ),
         standardize_opt(inputs.vix_price, weights.means[1], weights.stds[1]),
         standardize_opt(inputs.hourly_volatility, weights.means[2], weights.stds[2]),
         standardize_opt(support_dist_atr, weights.means[3], weights.stds[3]),

@@ -18,7 +18,9 @@ use social_sentiment_core::{
         LAST_ERROR_HEADER, LAST_ERROR_TYPE_HEADER, ORIGINAL_QUEUE_HEADER,
         PROCESSING_ATTEMPT_HEADER,
     },
-    observability::{increment_errors, increment_processed, start_metrics_server},
+    observability::{
+        increment_errors, increment_native_agreement, increment_processed, start_metrics_server,
+    },
     runtime::shutdown_signal,
     schemas::{CleanPost, ScoredPost},
 };
@@ -154,9 +156,28 @@ struct ScoredItem {
     model_hash: String,
 }
 
+fn should_blend_news_headline(post: &CleanPost, body: &str) -> Option<String> {
+    // Skip untargeted full-document headline blending when multi-ticker clause extraction
+    // isolated a symbol-specific `scoring_text`.
+    let has_targeted_scoring_text = post
+        .scoring_text
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_targeted_scoring_text
+        || !social_sentiment_core::cleaner::is_news_platform(&post.platform)
+    {
+        return None;
+    }
+    post.headline
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| h.len() >= 3 && *h != body.trim())
+        .map(str::to_owned)
+}
+
 async fn score_group(model: Arc<SentimentModel>, posts: &[CleanPost]) -> Result<Vec<ScoredItem>> {
     // Build a single flat inference list: each item has 1 primary scoring text, plus
-    // an optional headline for news items where headline is distinct from full text.
+    // an optional headline for single-ticker news items where headline is distinct from full text.
     let mut texts: Vec<String> = Vec::with_capacity(posts.len() * 2);
     let mut spans: Vec<(usize, Option<usize>)> = Vec::with_capacity(posts.len());
 
@@ -169,20 +190,11 @@ async fn score_group(model: Arc<SentimentModel>, posts: &[CleanPost]) -> Result<
         let body_idx = texts.len();
         texts.push(body.to_owned());
 
-        let is_news = social_sentiment_core::cleaner::is_news_platform(&post.platform);
-        let head_idx = if is_news {
-            post.headline
-                .as_deref()
-                .map(str::trim)
-                .filter(|h| h.len() >= 3 && *h != body.trim())
-                .map(|h| {
-                    let idx = texts.len();
-                    texts.push(h.to_owned());
-                    idx
-                })
-        } else {
-            None
-        };
+        let head_idx = should_blend_news_headline(post, body).map(|h| {
+            let idx = texts.len();
+            texts.push(h);
+            idx
+        });
         spans.push((body_idx, head_idx));
     }
 
@@ -308,10 +320,7 @@ async fn process_batch(
             continue;
         };
 
-        let (sentiment, scores) = models
-            .calibration
-            .apply(&clean_post.platform, sentiment, scores);
-
+        // Record raw ONNX agreement against platform-native self-labels BEFORE any calibration.
         if let Some(native) = clean_post.native_sentiment.as_deref() {
             if sentiment != "neutral" {
                 let outcome = if sentiment == native {
@@ -319,14 +328,22 @@ async fn process_batch(
                 } else {
                     "disagree"
                 };
-                metrics::counter!(
-                    "sentiment_native_agreement_total",
-                    "platform" => clean_post.platform.clone(),
-                    "outcome" => outcome
-                )
-                .increment(1);
+                increment_native_agreement(&clean_post.platform, outcome);
             }
         }
+
+        let (sentiment, scores, was_calibrated) =
+            models
+                .calibration
+                .apply(&clean_post.platform, sentiment, scores);
+        let (model_version, model_hash) = if was_calibrated {
+            models
+                .calibration
+                .calibrated_identity(&clean_post.platform, &model_version, &model_hash)
+                .unwrap_or((model_version, model_hash))
+        } else {
+            (model_version, model_hash)
+        };
 
         let scored_post = ScoredPost {
             clean: clean_post,
@@ -532,5 +549,56 @@ async fn main() -> Result<()> {
             }
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn sample_news_post(scoring_text: Option<&str>, headline: Option<&str>) -> CleanPost {
+        CleanPost {
+            id: "1".to_string(),
+            symbol: "NVDA".to_string(),
+            platform: "finnhub".to_string(),
+            text: "Intel fell while Nvidia surged.".to_string(),
+            timestamp: Utc::now(),
+            topic_id: None,
+            topic_label: None,
+            engagement: 1,
+            ingested_at: Utc::now(),
+            engagement_observed_at: Utc::now(),
+            source_schema_version: 1,
+            pipeline_git_commit: "test".to_string(),
+            cleaned_at: Utc::now(),
+            topic_scored_at: Utc::now(),
+            topic_model_version: "v1".to_string(),
+            topic_model_hash: "0".repeat(64),
+            author_hash: None,
+            source_publisher: Some("Reuters".to_string()),
+            source_tier: Some(1),
+            canonical_url_hash: None,
+            content_simhash: None,
+            native_sentiment: None,
+            headline: headline.map(str::to_owned),
+            scoring_text: scoring_text.map(str::to_owned),
+            matched_symbol_count: 2,
+        }
+    }
+
+    #[test]
+    fn skips_headline_blend_when_targeted_scoring_text_is_present() {
+        let targeted = sample_news_post(
+            Some("Nvidia surged"),
+            Some("Intel fell while Nvidia surged"),
+        );
+        assert_eq!(should_blend_news_headline(&targeted, "Nvidia surged"), None);
+
+        let untargeted = sample_news_post(None, Some("Nvidia surged on guidance"));
+        assert_eq!(
+            should_blend_news_headline(&untargeted, "Nvidia surged on guidance. Full article body"),
+            Some("Nvidia surged on guidance".to_string())
+        );
     }
 }

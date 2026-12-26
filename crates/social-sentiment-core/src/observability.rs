@@ -24,6 +24,10 @@ static GLOBAL_LAST_SUCCESS: LazyLock<Mutex<HashMap<(String, String), f64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static GLOBAL_RULE_MATCHES: LazyLock<Mutex<HashMap<(String, String), u64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static PREPROCESSING_DROPPED: LazyLock<Mutex<HashMap<(String, String), u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static SENTIMENT_NATIVE_AGREEMENT: LazyLock<Mutex<HashMap<(String, String), u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub fn increment_processed(count: u64) {
     MESSAGES_PROCESSED.fetch_add(count, Ordering::Relaxed);
@@ -86,6 +90,22 @@ pub fn increment_global_rule_matches(provider: &str, symbol: &str, count: u64) {
         .expect("global rule metrics lock")
         .entry((provider.to_owned(), symbol.to_owned()))
         .or_default() += count;
+}
+
+pub fn increment_preprocessing_dropped(reason: &str, platform: &str) {
+    *PREPROCESSING_DROPPED
+        .lock()
+        .expect("preprocessing dropped metrics lock")
+        .entry((reason.to_owned(), platform.to_owned()))
+        .or_default() += 1;
+}
+
+pub fn increment_native_agreement(platform: &str, outcome: &str) {
+    *SENTIMENT_NATIVE_AGREEMENT
+        .lock()
+        .expect("sentiment native agreement metrics lock")
+        .entry((platform.to_owned(), outcome.to_owned()))
+        .or_default() += 1;
 }
 
 fn producer_metrics_body() -> String {
@@ -179,6 +199,38 @@ fn producer_metrics_body() -> String {
             "global_context_rule_matches_total{{provider=\"{provider}\",symbol=\"{symbol}\"}} {count}\n"
         ));
     }
+    drop(matches);
+
+    body.push_str(
+        "# HELP preprocessing_dropped_total Posts dropped during preprocessing by reason and platform.\n\
+         # TYPE preprocessing_dropped_total counter\n",
+    );
+    let dropped = PREPROCESSING_DROPPED
+        .lock()
+        .expect("preprocessing dropped metrics lock");
+    let mut rows = dropped.iter().collect::<Vec<_>>();
+    rows.sort_by_key(|((reason, platform), _)| (reason.as_str(), platform.as_str()));
+    for ((reason, platform), count) in rows {
+        body.push_str(&format!(
+            "preprocessing_dropped_total{{reason=\"{reason}\",platform=\"{platform}\"}} {count}\n"
+        ));
+    }
+    drop(dropped);
+
+    body.push_str(
+        "# HELP sentiment_native_agreement_total Raw ONNX sentiment agreement against platform-native labels.\n\
+         # TYPE sentiment_native_agreement_total counter\n",
+    );
+    let agreements = SENTIMENT_NATIVE_AGREEMENT
+        .lock()
+        .expect("sentiment native agreement metrics lock");
+    let mut rows = agreements.iter().collect::<Vec<_>>();
+    rows.sort_by_key(|((platform, outcome), _)| (platform.as_str(), outcome.as_str()));
+    for ((platform, outcome), count) in rows {
+        body.push_str(&format!(
+            "sentiment_native_agreement_total{{platform=\"{platform}\",outcome=\"{outcome}\"}} {count}\n"
+        ));
+    }
     body
 }
 
@@ -228,4 +280,22 @@ pub fn start_metrics_server(port: u16, service: &'static str) -> tokio::task::Jo
             });
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_body_exposes_dropped_and_native_agreement_counters() {
+        increment_preprocessing_dropped("near_duplicate_url", "finnhub");
+        increment_native_agreement("stocktwits", "agree");
+        let body = metrics_body("test");
+        assert!(body.contains(
+            "preprocessing_dropped_total{reason=\"near_duplicate_url\",platform=\"finnhub\"}"
+        ));
+        assert!(body.contains(
+            "sentiment_native_agreement_total{platform=\"stocktwits\",outcome=\"agree\"}"
+        ));
+    }
 }

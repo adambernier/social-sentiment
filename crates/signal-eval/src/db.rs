@@ -373,7 +373,7 @@ pub async fn load_histories(
         CROSS JOIN LATERAL (
             SELECT
                 CASE
-                    WHEN p.platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar') THEN
+                    WHEN p.platform IN ('finnhub', 'alpaca', 'press_wire', 'yahoo_rss', 'sec_edgar') THEN
                         CASE p.source_tier
                             WHEN 1 THEN 3.0
                             WHEN 2 THEN 1.8
@@ -537,7 +537,10 @@ pub(crate) fn accumulate_sentiment(
     bar.unweighted_signal_sum += signal_sum;
     bar.unweighted_signal_sq_sum += signal_sq_sum;
 
-    if matches!(platform, "finnhub" | "alpaca" | "press_wire" | "sec_edgar") {
+    if matches!(
+        platform,
+        "finnhub" | "alpaca" | "press_wire" | "yahoo_rss" | "sec_edgar"
+    ) {
         bar.news_posts += posts;
         bar.news_total_weighted += weight_sum;
         bar.news_weighted_signal += weighted_signal_sum;
@@ -545,7 +548,7 @@ pub(crate) fn accumulate_sentiment(
             bar.primary_disclosure_posts += posts;
             bar.primary_disclosure_total_weighted += weight_sum;
             bar.primary_disclosure_weighted_signal += weighted_signal_sum;
-        } else if matches!(platform, "finnhub" | "alpaca") {
+        } else if matches!(platform, "finnhub" | "alpaca" | "yahoo_rss") {
             bar.syndicated_news_posts += posts;
             bar.syndicated_news_total_weighted += weight_sum;
             bar.syndicated_news_weighted_signal += weighted_signal_sum;

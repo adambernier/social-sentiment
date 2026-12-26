@@ -369,6 +369,9 @@ impl YahooProvider {
         ) {
             return Ok(AdapterOutcome::failure(outcome.status, outcome.retry_after));
         }
+        if outcome.items.is_empty() {
+            return Ok(AdapterOutcome::success(Vec::new()));
+        }
         Ok(AdapterOutcome::success(
             parse_chart(&outcome.items[0])?
                 .into_iter()
@@ -417,6 +420,9 @@ impl YahooProvider {
             ProviderStatus::Success | ProviderStatus::NoData
         ) {
             return Ok(AdapterOutcome::failure(outcome.status, outcome.retry_after));
+        }
+        if outcome.items.is_empty() {
+            return Ok(AdapterOutcome::success(Vec::new()));
         }
         let timezone: Tz = instrument
             .timezone
@@ -487,6 +493,9 @@ impl YahooProvider {
         ) {
             return Ok(AdapterOutcome::failure(outcome.status, outcome.retry_after));
         }
+        if outcome.items.is_empty() {
+            return Ok(AdapterOutcome::success(Vec::new()));
+        }
         Ok(AdapterOutcome::success(
             parse_chart(&outcome.items[0])?
                 .into_iter()
@@ -537,6 +546,9 @@ impl QuoteProvider for YahooProvider {
             ProviderStatus::Success | ProviderStatus::NoData
         ) {
             return Ok(AdapterOutcome::failure(outcome.status, outcome.retry_after));
+        }
+        if outcome.items.is_empty() {
+            return Ok(AdapterOutcome::success(Vec::new()));
         }
         let root = &outcome.items[0];
         let mut bars = parse_chart(root)?;

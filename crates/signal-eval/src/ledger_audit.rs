@@ -474,6 +474,7 @@ mod tests {
                 .then_some(bucket_hour + Duration::hours(4)),
             forward_excess_return_pct: realized_return_pct,
             forward_realized_range_pct: Some(2.5),
+            forward_range_end_at: Some(bucket_hour + Duration::hours(6)),
             forward_range_vol_ratio: Some(1.02),
         }
     }

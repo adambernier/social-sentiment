@@ -468,8 +468,8 @@ impl ConformalSentimentCache {
                 SUM(weighted_signal_sum)::DOUBLE PRECISION AS weighted_signal,
                 SUM(signal_sum)::DOUBLE PRECISION AS unweighted_signal_sum,
                 SUM(signal_sq_sum)::DOUBLE PRECISION AS unweighted_signal_sq_sum,
-                COALESCE(SUM(weight_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar')), 0.0)::DOUBLE PRECISION AS news_total_weighted,
-                COALESCE(SUM(weighted_signal_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar')), 0.0)::DOUBLE PRECISION AS news_weighted_signal,
+                COALESCE(SUM(weight_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca', 'press_wire', 'yahoo_rss', 'sec_edgar')), 0.0)::DOUBLE PRECISION AS news_total_weighted,
+                COALESCE(SUM(weighted_signal_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca', 'press_wire', 'yahoo_rss', 'sec_edgar')), 0.0)::DOUBLE PRECISION AS news_weighted_signal,
                 COALESCE(SUM(weight_sum) FILTER (WHERE platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_total_weighted,
                 COALESCE(SUM(weighted_signal_sum) FILTER (WHERE platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_weighted_signal,
                 COALESCE(SUM(post_count) FILTER (WHERE topic_label IN ('Earnings & Guidance', 'M&A & Partnerships', 'Management & Insider', 'Product & Tech', 'Macro & Regulation')), 0)::BIGINT AS catalyst_posts
@@ -496,8 +496,8 @@ impl ConformalSentimentCache {
                 COALESCE(SUM(derived.weight * derived.signal), 0.0)::DOUBLE PRECISION AS weighted_signal,
                 COALESCE(SUM(derived.signal), 0.0)::DOUBLE PRECISION AS unweighted_signal_sum,
                 COALESCE(SUM(derived.signal * derived.signal), 0.0)::DOUBLE PRECISION AS unweighted_signal_sq_sum,
-                COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar')), 0.0)::DOUBLE PRECISION AS news_total_weighted,
-                COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar')), 0.0)::DOUBLE PRECISION AS news_weighted_signal,
+                COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('finnhub', 'alpaca', 'press_wire', 'yahoo_rss', 'sec_edgar')), 0.0)::DOUBLE PRECISION AS news_total_weighted,
+                COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('finnhub', 'alpaca', 'press_wire', 'yahoo_rss', 'sec_edgar')), 0.0)::DOUBLE PRECISION AS news_weighted_signal,
                 COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_total_weighted,
                 COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION AS social_weighted_signal,
                 COALESCE(SUM(CASE WHEN p.topic_label IN ('Earnings & Guidance', 'M&A & Partnerships', 'Management & Insider', 'Product & Tech', 'Macro & Regulation') THEN 1 ELSE 0 END), 0)::BIGINT AS catalyst_posts
@@ -505,7 +505,7 @@ impl ConformalSentimentCache {
             CROSS JOIN LATERAL (
                 SELECT
                     CASE
-                        WHEN p.platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar') THEN
+                        WHEN p.platform IN ('finnhub', 'alpaca', 'press_wire', 'yahoo_rss', 'sec_edgar') THEN
                             CASE p.source_tier
                                 WHEN 1 THEN 3.0
                                 WHEN 2 THEN 1.8
@@ -1006,6 +1006,7 @@ fn replay_symbol_v3_events(
     let mut prior_post_counts: VecDeque<f64> = VecDeque::with_capacity(BASELINE_Z_WINDOW_HOURS + 1);
     let mut prior_vol_by_et_hour: HashMap<u32, VecDeque<f64>> = HashMap::new();
     let mut last_open_idx: Option<usize> = None;
+    let mut last_open_class: Option<&'static str> = None;
     let mut latest_class: &'static str = "NO SETUP / WAIT";
 
     for i in 0..n {
@@ -1078,6 +1079,7 @@ fn replay_symbol_v3_events(
             scores[i] = opp.score;
             latest_class = opp.classification;
             if is_open[i] {
+                last_open_class = Some(opp.classification);
                 raw_buy[i] = opp.class.is_buy_signal();
                 if raw_buy[i] && ts >= closed_range.0 && ts <= closed_range.1 {
                     opp_snapshots[i] = Some(opp);
@@ -1211,14 +1213,16 @@ fn replay_symbol_v3_events(
         },
         vol_model,
     );
-    let radar_score = if is_open[last_idx] {
-        scores[last_idx]
+    let (radar_score, radar_class) = if is_open[last_idx] {
+        (scores[last_idx], latest_class)
+    } else if let Some(idx) = last_open_idx {
+        (scores[idx], last_open_class.unwrap_or(latest_class))
     } else {
-        last_open_idx.map_or(scores[last_idx], |idx| scores[idx])
+        (scores[last_idx], latest_class)
     };
     Some(SymbolRadarSnapshot {
         setup_score: radar_score,
-        classification: latest_class.to_owned(),
+        classification: radar_class.to_owned(),
         trailing_lead_r: lead_rs[vol_idx],
         expected_6h_range_pct: vol_fc.as_ref().map(|fc| fc.expected_6h_range_pct),
         expected_6h_range_low_pct: vol_fc.as_ref().map(|fc| fc.expected_6h_range_low_pct),

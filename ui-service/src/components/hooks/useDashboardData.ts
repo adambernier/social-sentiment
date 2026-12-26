@@ -46,6 +46,8 @@ export function useDashboardData() {
   const hasSetDefaultHoursRef = useRef(false);
   const symbolRef = useRef(symbol);
   const platformRef = useRef(platform);
+  const seenPostKeysRef = useRef<Set<string>>(new Set());
+  const prevSymbolRef = useRef<string | null>(null);
   const [clockNow, setClockNow] = useState(0);
 
   useEffect(() => {
@@ -111,19 +113,61 @@ export function useDashboardData() {
     ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/api` 
     : 'ws://localhost:3000/api';
 
+  // Clear stale per-symbol state and hour drill-down when switching tickers.
   useEffect(() => {
+    if (prevSymbolRef.current === null) {
+      prevSymbolRef.current = symbol;
+      return;
+    }
+    if (prevSymbolRef.current === symbol) return;
+    prevSymbolRef.current = symbol;
+    seenPostKeysRef.current = new Set();
+    const resetTimer = window.setTimeout(() => {
+      setSelectedHour(null);
+      setDrillDownPosts([]);
+      setPosts([]);
+      setSentimentStats([]);
+      setTopicStats([]);
+      setMarketData([]);
+      setMetrics(null);
+      setLatestQuote(undefined);
+      setPrimaryDelta(null);
+      setFutureSymbol(null);
+      setFutureQuote(null);
+      setFutureDelta(null);
+      setFutureMarketData([]);
+      setCorrelationData({
+        data: [], closedRegions: [], supportPrice: 0, supportPct: 0,
+        resistancePrice: 0, resistancePct: 0, maxR: 0, bestLag: 0, lagSweeps: [],
+        correlationText: "Insufficient data for correlation", correlationStrength: "weak",
+        opportunity: null
+      });
+    }, 0);
+    return () => window.clearTimeout(resetTimer);
+  }, [symbol]);
+
+  useEffect(() => {
+    if (!hasHydrated) return;
     return startCompletionScheduledPolling(
       async (signal) => {
         const observedAt = Date.now();
         setClockNow(observedAt);
-        const platformParam = platform !== 'all' ? `&platform=${platform}` : '';
+        const platformParam =
+          platform !== 'all' ? `&platform=${encodeURIComponent(platform)}` : '';
         const data = await requestJson<DashboardPayload>(
-          `${API_BASE}/stats/dashboard?symbol=${symbol}&hours=${hours}${platformParam}`,
+          `${API_BASE}/stats/dashboard?symbol=${encodeURIComponent(symbol)}&hours=${hours}${platformParam}`,
           signal,
         );
         if (!data) return;
 
-        setPosts(data.posts ?? []);
+        const nextPosts = data.posts ?? [];
+        const keys = new Set<string>();
+        for (const p of nextPosts) {
+          keys.add(`${p.platform}:${p.id}:${p.symbol}`);
+        }
+        seenPostKeysRef.current = keys;
+
+        setPosts(nextPosts);
         setSentimentStats(data.sentiment_stats ?? []);
         setTopicStats(data.topic_stats ?? []);
         setMarketData(data.market_data ?? []);
@@ -158,17 +202,19 @@ export function useDashboardData() {
         onError: (error) => console.error('Failed to fetch dashboard data', error),
       },
     );
-  }, [symbol, hours, platform]);
+  }, [symbol, hours, platform, hasHydrated]);
 
   useEffect(() => {
+    if (!hasHydrated) return;
     return startCompletionScheduledPolling(
       async (signal) => {
-        const platformParam = platform !== 'all' ? `&platform=${platform}` : '';
+        const platformParam =
+          platform !== 'all' ? `&platform=${encodeURIComponent(platform)}` : '';
         const topicParam = selectedTopic !== 'all'
           ? `&topic=${encodeURIComponent(selectedTopic)}`
           : '';
         const data = await requestJson<CorrelationData>(
-          `${API_BASE}/stats/correlation?symbol=${symbol}&hours=${hours}${platformParam}${topicParam}`,
+          `${API_BASE}/stats/correlation?symbol=${encodeURIComponent(symbol)}&hours=${hours}${platformParam}${topicParam}`,
           signal,
         );
         if (data) {
@@ -180,7 +226,7 @@ export function useDashboardData() {
         onError: (error) => console.error('Failed to fetch correlation data', error),
       },
     );
-  }, [symbol, hours, platform, selectedTopic]);
+  }, [symbol, hours, platform, selectedTopic, hasHydrated]);
 
   useEffect(() => {
     return startCompletionScheduledPolling(
@@ -240,6 +286,11 @@ export function useDashboardData() {
             newPost.symbol === activeSymbol &&
             (activePlatform === 'all' || newPost.platform === activePlatform)
           ) {
+            const postKey = `${newPost.platform}:${newPost.id}:${newPost.symbol}`;
+            if (seenPostKeysRef.current.has(postKey)) {
+              return;
+            }
+            seenPostKeysRef.current.add(postKey);
             setPosts((prev) => [newPost, ...prev].slice(0, 500));
             setSentimentStats((prev) => {
               const exists = prev.find((s) => s.sentiment === newPost.sentiment);
@@ -282,10 +333,11 @@ export function useDashboardData() {
     const fetchDrillDown = async () => {
       setIsDrillDownLoading(true);
       try {
-        const platformParam = platform !== 'all' ? `&platform=${platform}` : '';
+        const platformParam =
+          platform !== 'all' ? `&platform=${encodeURIComponent(platform)}` : '';
         const topicParam = selectedTopic !== 'all' ? `&topic=${encodeURIComponent(selectedTopic)}` : '';
         const data = await requestJson<Post[]>(
-          `${API_BASE}/stats/posts?symbol=${symbol}&hour=${selectedHour}${platformParam}${topicParam}`,
+          `${API_BASE}/stats/posts?symbol=${encodeURIComponent(symbol)}&hour=${encodeURIComponent(selectedHour)}&limit=200${platformParam}${topicParam}`,
           controller.signal,
         );
         if (data) {
@@ -355,7 +407,7 @@ export function useDashboardData() {
 
   const vixRegime = useMemo(() => {
     if (!vixQuote || !vixQuote.price) {
-      return { label: "Quiet", color: "text-emerald-400" };
+      return { label: "N/A", color: "text-slate-400" };
     }
     const val = vixQuote.price;
     if (val < 18) {

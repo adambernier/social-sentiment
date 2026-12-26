@@ -221,8 +221,8 @@ async fn poll_quotes(
 async fn insert_quote(pool: &PgPool, quote: &StockQuote) -> Result<bool> {
     let inserted = sqlx::query_scalar::<_, String>(
         r#"
-        INSERT INTO stock_quotes (symbol, timestamp, price, volume, market_session)
-        VALUES ($1,$2,$3,$4,$5)
+        INSERT INTO stock_quotes (symbol, timestamp, price, volume, market_session, provider)
+        VALUES ($1,$2,$3,$4,$5,$6)
         ON CONFLICT (symbol, timestamp) DO NOTHING
         RETURNING symbol
         "#,
@@ -232,6 +232,7 @@ async fn insert_quote(pool: &PgPool, quote: &StockQuote) -> Result<bool> {
     .bind(quote.price)
     .bind(quote.volume)
     .bind(&quote.market_session)
+    .bind(&quote.provider)
     .fetch_optional(pool)
     .await?;
     Ok(inserted.is_some())
@@ -502,7 +503,7 @@ async fn ensure_us_equity_instruments(pool: &PgPool) -> Result<()> {
             instrument_key, display_name, asset_class, currency, exchange,
             timezone, provider_aliases, session_metadata
         )
-        SELECT 'equity:' || lower(symbol), symbol, 'us_equity', 'USD', 'US',
+        SELECT 'us-stock:' || upper(symbol), symbol, 'us_equity', 'USD', 'US',
                'America/New_York', jsonb_build_object('yahoo', symbol),
                '{"open":"09:30","close":"16:00","weekdays":[1,2,3,4,5]}'::jsonb
         FROM tracked_symbols WHERE is_active

@@ -700,21 +700,27 @@ struct MarketDeltaQueryParams {
     since: DateTime<Utc>,
 }
 
-async fn health_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+async fn health_handler(State(state): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
     match sqlx::query_scalar::<_, i32>("SELECT 1")
         .fetch_one(&state.pool)
         .await
     {
-        Ok(_) => Json(serde_json::json!({
-            "status": "healthy",
-            "database": "connected"
-        })),
+        Ok(_) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "healthy",
+                "database": "connected"
+            })),
+        ),
         Err(error) => {
             error!(%error, "health check database query failed");
-            Json(serde_json::json!({
-                "status": "unhealthy",
-                "error": error.to_string()
-            }))
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "status": "unhealthy",
+                    "database": "unavailable"
+                })),
+            )
         }
     }
 }
@@ -1523,6 +1529,7 @@ async fn sources_handler(
         "finnhub",
         "alpaca",
         "press_wire",
+        "yahoo_rss",
         "sec_edgar",
     ];
     let posts_fut = async {
@@ -1822,7 +1829,7 @@ async fn posts_handler(
         WHERE ($1::TEXT IS NULL OR symbol = $1)
           AND ($2::TEXT IS NULL OR platform = $2)
           AND ($3::TEXT IS NULL OR sentiment = $3)
-          AND ($4::TEXT IS NULL OR topic_label = $4)
+          AND ($4::TEXT IS NULL OR topic_label = $4 OR ($4 = 'General / Outlier' AND topic_label IS NULL))
           AND ($5::TIMESTAMPTZ IS NULL OR date_trunc('hour', timestamp) = date_trunc('hour', $5))
           AND ($6::TIMESTAMPTZ IS NULL OR timestamp >= $6)
           AND ($7::TIMESTAMPTZ IS NULL OR timestamp < $7)
@@ -2430,9 +2437,9 @@ const HOT_POSTS_HOURLY_SQL: &str = r#"
             AS weighted_signal_sum,
         COALESCE(SUM(derived.signal), 0.0)::DOUBLE PRECISION AS signal_sum,
         COALESCE(SUM(derived.signal * derived.signal), 0.0)::DOUBLE PRECISION AS signal_sq_sum,
-        COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar')), 0.0)::DOUBLE PRECISION
+        COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('finnhub', 'alpaca', 'press_wire', 'yahoo_rss', 'sec_edgar')), 0.0)::DOUBLE PRECISION
             AS news_total_weighted,
-        COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar')), 0.0)::DOUBLE PRECISION
+        COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('finnhub', 'alpaca', 'press_wire', 'yahoo_rss', 'sec_edgar')), 0.0)::DOUBLE PRECISION
             AS news_weighted_signal,
         COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::DOUBLE PRECISION
             AS social_total_weighted,
@@ -2444,7 +2451,7 @@ const HOT_POSTS_HOURLY_SQL: &str = r#"
     CROSS JOIN LATERAL (
         SELECT
             CASE
-                WHEN p.platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar') THEN
+                WHEN p.platform IN ('finnhub', 'alpaca', 'press_wire', 'yahoo_rss', 'sec_edgar') THEN
                     CASE p.source_tier
                         WHEN 1 THEN 3.0
                         WHEN 2 THEN 1.8
@@ -2494,7 +2501,7 @@ const SENTIMENT_BASELINE_28D_SQL: &str = r#"
         CROSS JOIN LATERAL (
             SELECT
                 CASE
-                    WHEN p.platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar') THEN
+                    WHEN p.platform IN ('finnhub', 'alpaca', 'press_wire', 'yahoo_rss', 'sec_edgar') THEN
                         CASE p.source_tier
                             WHEN 1 THEN 3.0
                             WHEN 2 THEN 1.8
@@ -2760,9 +2767,9 @@ async fn correlation_handler(
                     COALESCE(SUM(weighted_signal_sum), 0.0)::double precision AS weighted_signal_sum,
                     COALESCE(SUM(signal_sum), 0.0)::double precision AS signal_sum,
                     COALESCE(SUM(signal_sq_sum), 0.0)::double precision AS signal_sq_sum,
-                    COALESCE(SUM(weight_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar')), 0.0)::double precision
+                    COALESCE(SUM(weight_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca', 'press_wire', 'yahoo_rss', 'sec_edgar')), 0.0)::double precision
                         AS news_total_weighted,
-                    COALESCE(SUM(weighted_signal_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca', 'press_wire', 'sec_edgar')), 0.0)::double precision
+                    COALESCE(SUM(weighted_signal_sum) FILTER (WHERE platform IN ('finnhub', 'alpaca', 'press_wire', 'yahoo_rss', 'sec_edgar')), 0.0)::double precision
                         AS news_weighted_signal,
                     COALESCE(SUM(weight_sum) FILTER (WHERE platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::double precision
                         AS social_total_weighted,
@@ -2773,7 +2780,7 @@ async fn correlation_handler(
                 FROM hourly_sentiment_facts
                 WHERE symbol = $1 AND bucket_hour >= $2
                   AND ($3::TEXT IS NULL OR platform = $3)
-                  AND ($4::TEXT IS NULL OR topic_label = $4)
+                  AND ($4::TEXT IS NULL OR topic_label = $4 OR ($4 = 'General / Outlier' AND topic_label IS NULL))
                 GROUP BY bucket_hour
             ),
             legacy AS (
@@ -3695,7 +3702,10 @@ async fn main() -> Result<()> {
     let ledger_config = signal_ledger::SignalLedgerConfig::from_env();
     let (vol_model, vol_model_source) = load_volatility_model_from_env();
     let (meta_model, meta_model_source) = load_meta_model_from_env();
-    info!(source = meta_model_source, "shadow-mode meta-model configured");
+    info!(
+        source = meta_model_source,
+        "shadow-mode meta-model configured"
+    );
     let state = AppState {
         pool,
         post_events,

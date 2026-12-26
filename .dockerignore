@@ -12,3 +12,13 @@ target/
 
 # Local database backups
 /backups/
+
+# Offline ML env, caches, build outputs, and local tooling
+ml-research/.venv/
+ui-service/.next/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+artifacts/
+.antigravitycli/
+.codewhale/

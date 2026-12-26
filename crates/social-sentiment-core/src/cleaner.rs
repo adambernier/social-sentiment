@@ -15,7 +15,7 @@ static CASHTAG_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\$([A-Za-z]{1,6})\b").expect("valid cashtag regex"));
 
 static SENTENCE_SPLIT_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?:[.!?;]+|\n+)\s*").expect("valid sentence regex"));
+    Lazy::new(|| Regex::new(r"(?:[.!?;]+(?:\s+|$)|\n+)").expect("valid sentence regex"));
 
 static CLAUSE_SPLIT_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
@@ -195,13 +195,13 @@ pub fn simhash_distance(a: i64, b: i64) -> u32 {
 }
 
 /// Dedicated news platforms scored by FinBERT and weighted by publisher tier.
-pub const NEWS_PLATFORMS: &[&str] = &["finnhub", "alpaca", "press_wire", "sec_edgar"];
+pub const NEWS_PLATFORMS: &[&str] = &["finnhub", "alpaca", "press_wire", "yahoo_rss", "sec_edgar"];
 
 /// Primary corporate disclosure & regulatory filing feeds (`press_wire`, `sec_edgar`).
 pub const PRIMARY_DISCLOSURE_PLATFORMS: &[&str] = &["press_wire", "sec_edgar"];
 
-/// Syndicated financial news wires (`finnhub`, `alpaca`).
-pub const SYNDICATED_NEWS_PLATFORMS: &[&str] = &["finnhub", "alpaca"];
+/// Syndicated financial news wires (`finnhub`, `alpaca`, `yahoo_rss`).
+pub const SYNDICATED_NEWS_PLATFORMS: &[&str] = &["finnhub", "alpaca", "yahoo_rss"];
 
 /// Returns `true` when `platform` is a news or primary-filing feed scored by FinBERT.
 #[inline]
@@ -477,14 +477,14 @@ mod tests {
         assert_eq!(classify_news_source_tier(Some("Benzinga")), 3);
         assert_eq!(classify_news_source_tier(None), 3);
 
-        for p in ["finnhub", "alpaca", "press_wire", "sec_edgar"] {
+        for p in ["finnhub", "alpaca", "press_wire", "yahoo_rss", "sec_edgar"] {
             assert!(is_news_platform(p), "expected {p} to be a news platform");
         }
         for p in ["press_wire", "sec_edgar"] {
             assert!(is_primary_disclosure_platform(p));
             assert!(!is_syndicated_news_platform(p));
         }
-        for p in ["finnhub", "alpaca"] {
+        for p in ["finnhub", "alpaca", "yahoo_rss"] {
             assert!(is_syndicated_news_platform(p));
             assert!(!is_primary_disclosure_platform(p));
         }
@@ -515,5 +515,14 @@ mod tests {
             extract_targeted_text("$NVDA earnings beat expectations cleanly", "NVDA", &[], 1),
             None
         );
+
+        // Decimals and percentages must not split sentences mid-clause
+        let decimals = "$NVDA jumped 12.5% after beating EPS of $0.81, while $INTC dropped 8.2%.";
+        let nvda_dec = extract_targeted_text(decimals, "NVDA", &[], 2).unwrap();
+        let intc_dec = extract_targeted_text(decimals, "INTC", &[], 2).unwrap();
+        assert!(
+            nvda_dec.contains("12.5%") && nvda_dec.contains("$0.81") && !nvda_dec.contains("$INTC")
+        );
+        assert!(intc_dec.contains("8.2%") && !intc_dec.contains("$NVDA"));
     }
 }

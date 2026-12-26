@@ -1,6 +1,5 @@
 import React from "react";
 import { TrendingUp, TrendingDown, Zap, BarChart3 } from "lucide-react";
-import { format } from "date-fns";
 import { cn, formatLargeNumber } from "./utils";
 import type { DashboardDataProps } from "../hooks/useDashboardData";
 
@@ -41,7 +40,14 @@ export default function TelemetryGrid({ state, computed }: DashboardDataProps) {
       ? `${metrics.avg_return_1y >= 0 ? "+" : ""}${(metrics.avg_return_1y * 100).toFixed(0)}%`
       : "---";
   const metricsTooltip = metrics?.updated_at
-    ? `Trailing P/E, Beta, and 1Y return (updated ${format(new Date(metrics.updated_at), "MMM d, h:mm a 'ET'")}).`
+    ? `Trailing P/E, Beta, and 1Y return (updated ${new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/New_York",
+        month: "short",
+        day: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+        hour12: true,
+      }).format(new Date(metrics.updated_at))} ET).`
     : "Trailing P/E, Beta, and 1Y annual return for the selected symbol.";
 
   return (

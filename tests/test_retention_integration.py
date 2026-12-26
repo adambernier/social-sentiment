@@ -56,6 +56,7 @@ def retention_database():
             "0013_signal_ledger.sql",
             "0014_options_implied_vol.sql",
             "0015_signal_ledger_meta_prob.sql",
+            "0016_us_equity_key_cleanup.sql",
         ):
             conn.execute((migrations_dir / migration_name).read_text())
 

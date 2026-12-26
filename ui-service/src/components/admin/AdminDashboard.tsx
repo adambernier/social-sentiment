@@ -33,6 +33,8 @@ export default function AdminDashboard() {
   const [loading, setLoading] = useState(true);
   const [apiKey, setApiKey] = useState("");
   const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [symbolRequests] = useState(() => createLatestRequestRunner());
   const [mutationRequests] = useState(() => createAbortableRequestGroup());
   
@@ -67,22 +69,30 @@ export default function AdminDashboard() {
 
       if (result.status === "forbidden") {
         setIsAuthenticated(false);
+        setAuthError("Invalid API key. Please check your credentials and try again.");
+        sessionStorage.removeItem(ADMIN_API_KEY_STORAGE);
         localStorage.removeItem(ADMIN_API_KEY_STORAGE);
       } else {
         setSymbols(result.symbols);
         setIsAuthenticated(true);
-        localStorage.setItem(ADMIN_API_KEY_STORAGE, key);
+        setAuthError(null);
+        setActionError(null);
+        sessionStorage.setItem(ADMIN_API_KEY_STORAGE, key);
+        localStorage.removeItem(ADMIN_API_KEY_STORAGE);
       }
       setLoading(false);
     } catch (error) {
       console.error("Error fetching tracked symbols", error);
+      setAuthError("Unable to reach the admin API. Please try again.");
       setLoading(false);
     }
   }, [symbolRequests]);
 
   useEffect(() => {
     const hydrationTimer = window.setTimeout(() => {
-      const storedKey = localStorage.getItem(ADMIN_API_KEY_STORAGE);
+      // Migrate away from persistent localStorage to sessionStorage.
+      localStorage.removeItem(ADMIN_API_KEY_STORAGE);
+      const storedKey = sessionStorage.getItem(ADMIN_API_KEY_STORAGE);
       if (storedKey) {
         setApiKey(storedKey);
         void fetchSymbols(storedKey);
@@ -124,9 +134,12 @@ export default function AdminDashboard() {
   const handleLogout = () => {
     symbolRequests.cancel();
     mutationRequests.cancelAll();
+    sessionStorage.removeItem(ADMIN_API_KEY_STORAGE);
     localStorage.removeItem(ADMIN_API_KEY_STORAGE);
     setSymbols([]);
     setIsAuthenticated(false);
+    setAuthError(null);
+    setActionError(null);
     setApiKey("");
     setLoading(false);
   };
@@ -154,13 +167,16 @@ export default function AdminDashboard() {
   };
 
   const saveSymbol = async () => {
+    setActionError(null);
     const method = editingSymbol ? "PUT" : "POST";
-    const url = editingSymbol 
-      ? `/api/admin/symbols/${editingSymbol.symbol}`
+    const url = editingSymbol
+      ? `/api/admin/symbols/${encodeURIComponent(editingSymbol.symbol)}`
       : `/api/admin/symbols`;
 
     const payload = {
       ...formData,
+      future: formData.future?.trim() || null,
+      sector: formData.sector?.trim() || null,
       keywords: rawKeywords.split(",").map(k => k.trim()).filter(Boolean),
       block_phrases: rawBlockPhrases.split(",").map(k => k.trim()).filter(Boolean)
     };
@@ -178,22 +194,25 @@ export default function AdminDashboard() {
         }),
       );
       if (!res) return;
-      
+
       if (res.ok) {
         setIsModalOpen(false);
         await fetchSymbols(apiKey);
       } else {
-        alert("Failed to save symbol");
+        const msg = `Failed to save symbol (HTTP ${res.status}).`;
+        setActionError(msg);
       }
     } catch (e) {
       console.error(e);
+      setActionError("Network error while saving symbol.");
     }
   };
 
   const toggleActive = async (symbol: TrackedSymbol) => {
+    setActionError(null);
     try {
       const res = await mutationRequests.run((signal) =>
-        fetch(`/api/admin/symbols/${symbol.symbol}`, {
+        fetch(`/api/admin/symbols/${encodeURIComponent(symbol.symbol)}`, {
           method: "PUT",
           headers: { "Content-Type": "application/json", "X-API-Key": apiKey },
           body: JSON.stringify({ ...symbol, is_active: !symbol.is_active }),
@@ -205,18 +224,20 @@ export default function AdminDashboard() {
       if (res.ok) {
         await fetchSymbols(apiKey);
       } else {
-        console.error(`Failed to update ${symbol.symbol}: ${res.status}`);
+        setActionError(`Failed to update ${symbol.symbol} (HTTP ${res.status}).`);
       }
     } catch (e) {
       console.error(e);
+      setActionError(`Network error while updating ${symbol.symbol}.`);
     }
   };
 
   const deleteSymbol = async (symbolStr: string) => {
     if (!confirm("Are you sure you want to disable this symbol?")) return;
+    setActionError(null);
     try {
       const res = await mutationRequests.run((signal) =>
-        fetch(`/api/admin/symbols/${symbolStr}`, {
+        fetch(`/api/admin/symbols/${encodeURIComponent(symbolStr)}`, {
           method: "DELETE",
           headers: { "X-API-Key": apiKey },
           signal,
@@ -227,10 +248,11 @@ export default function AdminDashboard() {
       if (res.ok) {
         await fetchSymbols(apiKey);
       } else {
-        console.error(`Failed to delete ${symbolStr}: ${res.status}`);
+        setActionError(`Failed to disable ${symbolStr} (HTTP ${res.status}).`);
       }
     } catch (e) {
       console.error(e);
+      setActionError(`Network error while disabling ${symbolStr}.`);
     }
   };
 
@@ -252,6 +274,11 @@ export default function AdminDashboard() {
             </div>
           </div>
           <form onSubmit={handleLogin} className="flex flex-col gap-4">
+            {authError && (
+              <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-sm text-rose-300">
+                {authError}
+              </div>
+            )}
             <input
               type="password"
               placeholder="Enter API Key"
@@ -286,7 +313,7 @@ export default function AdminDashboard() {
         </div>
         <div className="flex items-center gap-3">
           <a
-            href="/grafana"
+            href="/grafana/"
             target="_blank"
             rel="noopener noreferrer"
             className="flex items-center gap-2 bg-slate-800 hover:bg-slate-700 text-slate-300 px-4 py-2.5 rounded-xl font-semibold transition-colors border border-white/5"
@@ -309,6 +336,20 @@ export default function AdminDashboard() {
           </button>
         </div>
       </header>
+
+      {actionError && (
+        <div role="alert" className="flex items-center justify-between rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-300">
+          <span>{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="text-rose-200 hover:text-white ml-4"
+            aria-label="Dismiss error"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       <div className="bg-slate-900/60 rounded-2xl border border-white/10 overflow-hidden backdrop-blur-xl">
         <table className="w-full text-left text-sm text-slate-300">

@@ -103,12 +103,13 @@ impl Repository {
     pub async fn upsert_quote(&self, quote: &StockQuote) -> Result<(), sqlx::Error> {
         sqlx::query(
             r#"
-            INSERT INTO stock_quotes (symbol, timestamp, price, volume, market_session)
-            VALUES ($1, $2, $3, $4, $5)
+            INSERT INTO stock_quotes (symbol, timestamp, price, volume, market_session, provider)
+            VALUES ($1, $2, $3, $4, $5, $6)
             ON CONFLICT (symbol, timestamp) DO UPDATE SET
                 price = EXCLUDED.price,
                 volume = EXCLUDED.volume,
-                market_session = EXCLUDED.market_session
+                market_session = EXCLUDED.market_session,
+                provider = EXCLUDED.provider
             "#,
         )
         .bind(&quote.symbol)
@@ -116,6 +117,7 @@ impl Repository {
         .bind(quote.price)
         .bind(quote.volume)
         .bind(&quote.market_session)
+        .bind(&quote.provider)
         .execute(&self.pool)
         .await?;
         Ok(())

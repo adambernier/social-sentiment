@@ -173,6 +173,7 @@ def parse_features_dataset(rows: list[dict[str, str]]) -> dict[str, Any]:
         return {
             "timestamps_s": np.empty(0, dtype=np.float64),
             "resolved_s": np.empty(0, dtype=np.float64),
+            "range_end_s": np.empty(0, dtype=np.float64),
             "X": np.empty((0, len(FEATURE_COLUMNS)), dtype=np.float64),
             "feature_names": list(FEATURE_COLUMNS),
             "quality": np.empty(0, dtype=object),
@@ -194,6 +195,7 @@ def parse_features_dataset(rows: list[dict[str, str]]) -> dict[str, Any]:
     n = len(order)
     timestamps_s = np.empty(n, dtype=np.float64)
     resolved_s = np.full(n, np.nan, dtype=np.float64)
+    range_end_s = np.full(n, np.nan, dtype=np.float64)
     X = np.full((n, len(FEATURE_COLUMNS)), np.nan, dtype=np.float64)
     quality = np.empty(n, dtype=object)
     realized_ret_pct = np.full(n, np.nan, dtype=np.float64)
@@ -211,6 +213,7 @@ def parse_features_dataset(rows: list[dict[str, str]]) -> dict[str, Any]:
         r = rows[src_i]
         timestamps_s[out_i] = _parse_iso_ts(r.get("timestamp", ""))
         resolved_s[out_i] = _parse_iso_ts(r.get("forward_resolved_at", ""))
+        range_end_s[out_i] = _parse_iso_ts(r.get("forward_range_end_at", ""))
         for j, col in enumerate(FEATURE_COLUMNS):
             X[out_i, j] = _parse_float(r.get(col, ""))
         quality[out_i] = (r.get("forward_barrier_quality") or "").strip().lower()
@@ -230,6 +233,15 @@ def parse_features_dataset(rows: list[dict[str, str]]) -> dict[str, Any]:
     return {
         "timestamps_s": timestamps_s,
         "resolved_s": resolved_s,
+        "range_end_s": np.where(
+            np.isfinite(range_end_s),
+            range_end_s,
+            np.where(
+                np.isfinite(resolved_s),
+                np.maximum(resolved_s, timestamps_s + 24.0 * 3600.0),
+                timestamps_s + 24.0 * 3600.0,
+            ),
+        ),
         "X": X,
         "feature_names": list(FEATURE_COLUMNS),
         "quality": quality,
@@ -1102,6 +1114,14 @@ def run_volatility_analysis(
 ) -> dict[str, Any]:
     """Target 2: Predict absolute 6h realized range and volatility surprise ratio."""
     feature_names: list[str] = dataset["feature_names"]
+    # Purge using the full 6-open-bar range end timestamp rather than early-exit barrier time.
+    range_end_all = dataset.get("range_end_s")
+    if range_end_all is None or len(range_end_all) != len(dataset["timestamps_s"]):
+        range_end_all = np.where(
+            np.isfinite(dataset["resolved_s"]),
+            np.maximum(dataset["resolved_s"], dataset["timestamps_s"] + 24.0 * 3600.0),
+            dataset["timestamps_s"] + 24.0 * 3600.0,
+        )
     range_raw = dataset["realized_range_pct"]
     range_mask = np.isfinite(range_raw) & (range_raw >= 0.0)
     abs_range = _evaluate_volatility_target(
@@ -1109,7 +1129,7 @@ def run_volatility_analysis(
         np.log1p(range_raw[range_mask]),
         range_raw[range_mask],
         dataset["timestamps_s"][range_mask],
-        dataset["resolved_s"][range_mask],
+        range_end_all[range_mask],
         feature_names,
         train_days,
         test_days,
@@ -1126,7 +1146,7 @@ def run_volatility_analysis(
         np.log(ratio_raw[ratio_mask]),
         ratio_raw[ratio_mask],
         dataset["timestamps_s"][ratio_mask],
-        dataset["resolved_s"][ratio_mask],
+        range_end_all[ratio_mask],
         feature_names,
         train_days,
         test_days,
@@ -1265,7 +1285,14 @@ def fit_compact_volatility_model(
     y_raw = range_raw[mask]
     y_c = np.log1p(y_raw)
     ts_c = dataset["timestamps_s"][mask]
-    res_c = dataset["resolved_s"][mask]
+    range_end_all = dataset.get("range_end_s")
+    if range_end_all is None or len(range_end_all) != len(dataset["timestamps_s"]):
+        range_end_all = np.where(
+            np.isfinite(dataset["resolved_s"]),
+            np.maximum(dataset["resolved_s"], dataset["timestamps_s"] + 24.0 * 3600.0),
+            dataset["timestamps_s"] + 24.0 * 3600.0,
+        )
+    res_c = range_end_all[mask]
 
     def _fit_std(X_in: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         means = np.zeros(X_in.shape[1], dtype=np.float64)
@@ -3082,7 +3109,7 @@ def fit_compact_meta_model(
     train_days: int = 42,
     test_days: int = 14,
     embargo_hours: int = 6,
-    l2_lambda: float = 50.0,
+    l2_lambda: float | None = None,
 ) -> dict[str, Any]:
     """Fit & evaluate the compact 12-feature live-parity L2 logistic meta-model."""
     q = dataset["quality"]
@@ -3144,15 +3171,38 @@ def fit_compact_meta_model(
 
     oos_y_parts: list[np.ndarray] = []
     oos_p_parts: list[np.ndarray] = []
+    chosen_lambdas: list[float] = []
     for tr_idx, te_idx in folds:
         if len(np.unique(y_m[tr_idx])) < 2:
             continue
+        fold_lam = (
+            float(l2_lambda)
+            if l2_lambda is not None
+            else _select_lambda_meta(
+                X_m[tr_idx],
+                y_m[tr_idx],
+                ts_m[tr_idx],
+                res_m[tr_idx],
+                COMPACT_META_FEATURE_NAMES,
+            )
+        )
+        chosen_lambdas.append(fold_lam)
         m, s = _fit_std(X_m[tr_idx])
         model = fit_l2_logistic(
-            _transform_std(X_m[tr_idx], m, s), y_m[tr_idx], l2_lambda=l2_lambda
+            _transform_std(X_m[tr_idx], m, s), y_m[tr_idx], l2_lambda=fold_lam
         )
         oos_y_parts.append(y_m[te_idx])
         oos_p_parts.append(predict_logistic_proba(model, _transform_std(X_m[te_idx], m, s)))
+
+    selected_lambda = (
+        float(l2_lambda)
+        if l2_lambda is not None
+        else (
+            float(np.median(chosen_lambdas))
+            if chosen_lambdas
+            else _select_lambda_meta(X_m, y_m, ts_m, res_m, COMPACT_META_FEATURE_NAMES)
+        )
+    )
 
     oos_auc = None
     oos_brier = None
@@ -3177,14 +3227,14 @@ def fit_compact_meta_model(
 
     full_means, full_stds = _fit_std(X_m)
     full_model = fit_l2_logistic(
-        _transform_std(X_m, full_means, full_stds), y_m, l2_lambda=l2_lambda
+        _transform_std(X_m, full_means, full_stds), y_m, l2_lambda=selected_lambda
     )
     return {
         "status": "ok",
         "version": 1,
         "feature_names": list(COMPACT_META_FEATURE_NAMES),
         "candidate_threshold": float(candidate_threshold),
-        "l2_lambda": float(l2_lambda),
+        "l2_lambda": float(selected_lambda),
         "n_rows": n,
         "n_oos": n_oos,
         "n_folds": len(folds),

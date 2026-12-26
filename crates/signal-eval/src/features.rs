@@ -107,8 +107,9 @@ impl SentimentBar {
     }
 
     pub fn primary_disclosure_sentiment(&self) -> Option<f64> {
-        (self.primary_disclosure_total_weighted > 0.0)
-            .then_some(self.primary_disclosure_weighted_signal / self.primary_disclosure_total_weighted)
+        (self.primary_disclosure_total_weighted > 0.0).then_some(
+            self.primary_disclosure_weighted_signal / self.primary_disclosure_total_weighted,
+        )
     }
 
     pub fn syndicated_news_sentiment(&self) -> Option<f64> {
@@ -236,6 +237,9 @@ pub struct EvaluatedBar {
     pub forward_realized_range_pct: Option<f64>,
     /// Ratio of `forward_realized_range_pct` to trailing Brownian expected high-low range
     /// (`hourly_volatility * sqrt(horizon_bars) * BROWNIAN_RANGE_FACTOR * 100`).
+    /// Timestamp of the last regular-session open bar included in `forward_realized_range_pct`
+    /// (used for purged volatility cross-validation so full 6h range targets cannot leak).
+    pub forward_range_end_at: Option<DateTime<Utc>>,
     pub forward_range_vol_ratio: Option<f64>,
 }
 
@@ -603,8 +607,7 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
         let sma_slice = &decayed[sma_start..=i];
         let sentiment_sma = sma_slice.iter().sum::<f64>() / sma_slice.len() as f64;
         let news_sma_slice = &news_decayed[sma_start..=i];
-        let news_sentiment_sma =
-            news_sma_slice.iter().sum::<f64>() / news_sma_slice.len() as f64;
+        let news_sentiment_sma = news_sma_slice.iter().sum::<f64>() / news_sma_slice.len() as f64;
 
         // Causal trailing 28d sentiment z-score & buzz z-score (strictly prior hours).
         let sentiment_z_score = raw_sentiment[i]
@@ -718,6 +721,9 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             }
         }
 
+        let forward_range_end_at = (horizon_bars > 0 && forward_open_prices.len() == horizon_bars)
+            .then(|| forward_open_times.last().copied())
+            .flatten();
         let forward_realized_range_pct = match prices[i] {
             Some(entry)
                 if entry.is_finite()
@@ -856,6 +862,7 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             forward_resolved_at,
             forward_excess_return_pct,
             forward_realized_range_pct,
+            forward_range_end_at,
             forward_range_vol_ratio,
         });
 

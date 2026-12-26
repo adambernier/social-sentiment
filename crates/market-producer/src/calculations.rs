@@ -71,10 +71,12 @@ pub fn build_metrics(
         beta: Some(beta),
         avg_return_1y: Some(average_return),
         inflation_adj_return_1y: Some(average_return - 0.03),
-        pe_relative_sector: Some(
-            social_sentiment_math::market::SectorRelativeScore::lower_is_better(pe, baseline_pe)
-                .value(),
-        ),
+        pe_relative_sector:
+            social_sentiment_math::market::SectorRelativeScore::positive_lower_is_better(
+                pe,
+                baseline_pe,
+            )
+            .map(social_sentiment_math::market::SectorRelativeScore::value),
         beta_relative_sector: Some(
             social_sentiment_math::market::SectorRelativeScore::lower_is_better(
                 Some(beta),

@@ -21,6 +21,30 @@ pub fn sha256_file<P: AsRef<Path>>(path: P) -> anyhow::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// Return the lowercase SHA-256 hex digest for raw bytes.
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+/// Derive a deterministic 64-hex-char SHA-256 provenance hash for a calibrated model artifact
+/// so `model_artifacts`' `^[0-9a-f]{64}$` constraint is satisfied while keeping raw and
+/// calibrated outputs isolated in `hourly_sentiment_facts`.
+pub fn calibrated_model_identity(
+    raw_version: &str,
+    raw_hash: &str,
+    platform: &str,
+    a: f64,
+    b: f64,
+) -> (String, String) {
+    let material = format!("{raw_hash}:cal:{platform}:{a:.6}:{b:.6}");
+    let cal_hash = sha256_bytes(material.as_bytes());
+    let short_tag = &cal_hash[..8];
+    let cal_version = format!("{raw_version}+cal-{short_tag}");
+    (cal_version, cal_hash)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -263,7 +263,7 @@ export default function SignalLedgerPanel({
             </span>
           </div>
           <div className="mt-1 text-[10px] text-slate-400 tabular-nums">
-            vs NQ=F:{" "}
+            vs Bench:{" "}
             <span className="text-slate-200 font-semibold">
               {fmtSignedPct(summary?.avgExcessNqPct)}
             </span>
@@ -527,7 +527,7 @@ export default function SignalLedgerPanel({
                 <th className="py-2.5 px-3">Tier &amp; Score</th>
                 <th className="py-2.5 px-3">Entry → Exit</th>
                 <th className="py-2.5 px-3">Outcome / Barrier</th>
-                <th className="py-2.5 px-3">vs NQ=F</th>
+                <th className="py-2.5 px-3">vs Bench</th>
                 <th className="py-2.5 px-3">Strategy</th>
                 <th className="py-2.5 px-3 text-right">Alert</th>
               </tr>

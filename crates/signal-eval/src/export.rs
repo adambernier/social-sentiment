@@ -26,7 +26,8 @@ trailing_lead_r,trailing_lag_abs_r,\
 prod_v2_score,prod_v3_score,prod_v3_emitted,\
 forward_barrier_quality,forward_realized_return_pct,forward_excess_return_pct,\
 forward_barrier_pct,forward_resolved_at,forward_realized_range_pct,forward_range_vol_ratio,\
-primary_disclosure_sentiment,syndicated_news_sentiment,has_primary_disclosure,stocktwits_native_sentiment";
+primary_disclosure_sentiment,syndicated_news_sentiment,has_primary_disclosure,stocktwits_native_sentiment,\
+forward_range_end_at";
 
 const CALIBRATION_HEADER: &str = "\
 timestamp,symbol,platform,source_tier,source_publisher,sentiment,\
@@ -115,10 +116,14 @@ pub fn export_features_csv(
                 .forward_resolved_at
                 .map(|ts| ts.to_rfc3339())
                 .unwrap_or_default();
+            let range_end_at = bar
+                .forward_range_end_at
+                .map(|ts| ts.to_rfc3339())
+                .unwrap_or_default();
 
             writeln!(
                 writer,
-                "{},{},{},{:.6},{},{},{},{},{},{:.8},{:.8},{},{},{:.8},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.4},{:.4},{},{},{},{},{},{},{},{},{},{},{},{}",
+                "{},{},{},{:.6},{},{},{},{},{},{:.8},{:.8},{},{},{:.8},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.4},{:.4},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 bar.bucket_time.to_rfc3339(),
                 csv_escape(&bar.symbol),
                 bar.et_hour,
@@ -170,6 +175,7 @@ pub fn export_features_csv(
                 fmt_opt_f64(bar.syndicated_news_sentiment),
                 fmt_bool(bar.has_primary_disclosure),
                 fmt_opt_f64(bar.stocktwits_native_sentiment),
+                range_end_at,
             )?;
             written += 1;
         }
@@ -348,6 +354,7 @@ mod tests {
             forward_resolved_at: ret_pct.map(|_| bucket_time + Duration::hours(3)),
             forward_excess_return_pct: ret_pct,
             forward_realized_range_pct: Some(3.2),
+            forward_range_end_at: Some(bucket_time + Duration::hours(6)),
             forward_range_vol_ratio: Some(0.87),
         }
     }
@@ -390,8 +397,14 @@ mod tests {
         assert_eq!(row0_cols[col_idx("prod_v3_emitted")], "1");
         assert_eq!(row1_cols[col_idx("prod_v3_emitted")], "0"); // suppressed by cooldown
         assert_eq!(row0_cols[col_idx("has_primary_disclosure")], "1");
-        assert_eq!(row0_cols[col_idx("primary_disclosure_sentiment")], "0.40000000");
-        assert_eq!(row0_cols[col_idx("stocktwits_native_sentiment")], "0.50000000");
+        assert_eq!(
+            row0_cols[col_idx("primary_disclosure_sentiment")],
+            "0.40000000"
+        );
+        assert_eq!(
+            row0_cols[col_idx("stocktwits_native_sentiment")],
+            "0.50000000"
+        );
     }
 
     #[test]

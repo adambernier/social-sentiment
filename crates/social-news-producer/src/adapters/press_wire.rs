@@ -104,9 +104,17 @@ pub fn parse_rss_feed(
             .max(distinct_cashtag_count(&capped_text))
             .clamp(1, 255) as u8;
 
+        let is_yahoo_syndicated =
+            target_symbol.is_some() || feed_url.to_ascii_lowercase().contains("finance.yahoo.com");
+        let platform = if is_yahoo_syndicated {
+            "yahoo_rss"
+        } else {
+            "press_wire"
+        };
+
         for sym in matched_targets {
             let post_id = format!(
-                "press_wire_{}_{}",
+                "{platform}_{}_{}",
                 sym.symbol,
                 &dedup_digest[..dedup_digest.len().min(20)]
             );
@@ -116,7 +124,7 @@ pub fn parse_rss_feed(
             let mut rp = raw_post(
                 post_id,
                 &sym.symbol,
-                "press_wire",
+                platform,
                 capped_text.clone(),
                 timestamp,
                 1,
@@ -504,6 +512,8 @@ mod tests {
             Utc::now(),
         );
         assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].platform, "yahoo_rss");
+        assert!(posts[0].id.starts_with("yahoo_rss_NVDA_"));
         assert_eq!(posts[0].symbol, "NVDA");
         assert_eq!(posts[0].source_publisher.as_deref(), Some("Yahoo Finance"));
     }

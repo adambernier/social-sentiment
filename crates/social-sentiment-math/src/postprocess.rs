@@ -481,7 +481,9 @@ mod tests {
         assert!(PlattCalibration::from_temperature(0.0).is_none());
         assert!(PlattCalibration::from_temperature(-2.0).is_none());
         assert!(PlattCalibration::from_temperature(f64::NAN).is_none());
-        assert!(calibrate_sentiment_prediction(pred, PlattCalibration { a: 0.0, b: 0.0 }).is_none());
+        assert!(
+            calibrate_sentiment_prediction(pred, PlattCalibration { a: 0.0, b: 0.0 }).is_none()
+        );
         assert!(calibrate_sentiment_prediction(
             SentimentPrediction {
                 label: SentimentLabel::Neutral,

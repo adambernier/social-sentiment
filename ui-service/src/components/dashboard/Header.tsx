@@ -89,6 +89,7 @@ export default function Header({ state, setters, computed }: DashboardDataProps)
           <option value="finnhub">News Article</option>
           <option value="alpaca">Alpaca News</option>
           <option value="press_wire">Press Wire</option>
+          <option value="yahoo_rss">Yahoo RSS</option>
           <option value="sec_edgar">SEC 8-K</option>
         </select>
         <select 

@@ -41,7 +41,7 @@ const MODEL_VERSION: &str = "v3";
 const DEFAULT_POLL_SECONDS: u64 = 300;
 const DEFAULT_ALERT_MAX_AGE_HOURS: i64 = 2;
 const DEFAULT_EXPIRE_DAYS: i64 = 10;
-const LEDGER_HOUR_CLOSE_GRACE_MINUTES: u32 = 2;
+const DEFAULT_LEDGER_HOUR_CLOSE_GRACE_MINUTES: u32 = 16;
 
 static LEDGER_EMITTED: LazyLock<StdMutex<BTreeMap<String, u64>>> = LazyLock::new(|| {
     let mut map = BTreeMap::new();
@@ -191,9 +191,13 @@ fn truncate_to_utc_hour(ts: DateTime<Utc>) -> DateTime<Utc> {
         .unwrap_or(ts)
 }
 
-fn should_run_snapshot_scan(now: DateTime<Utc>, scan_state: LedgerScanState) -> bool {
+fn should_run_snapshot_scan(
+    now: DateTime<Utc>,
+    scan_state: LedgerScanState,
+    grace_minutes: u32,
+) -> bool {
     let current_hour = truncate_to_utc_hour(now);
-    let past_grace = now.minute() >= LEDGER_HOUR_CLOSE_GRACE_MINUTES;
+    let past_grace = now.minute() >= grace_minutes;
     scan_state.last_scanned_hour != Some(current_hour)
         || (!scan_state.scanned_after_grace && past_grace)
 }
@@ -266,6 +270,7 @@ pub struct SignalLedgerConfig {
     pub public_base_url: Option<String>,
     pub alert_max_age_hours: i64,
     pub expire_after_days: i64,
+    pub grace_minutes: u32,
 }
 
 fn parse_bool_env(key: &str, default: bool) -> bool {
@@ -332,6 +337,11 @@ impl SignalLedgerConfig {
             .and_then(|v| v.trim().parse::<i64>().ok())
             .unwrap_or(DEFAULT_EXPIRE_DAYS)
             .clamp(1, 60);
+        let grace_minutes = std::env::var("SIGNAL_LEDGER_GRACE_MINUTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(DEFAULT_LEDGER_HOUR_CLOSE_GRACE_MINUTES)
+            .clamp(0, 55);
 
         Self {
             ledger_enabled,
@@ -346,6 +356,7 @@ impl SignalLedgerConfig {
             public_base_url,
             alert_max_age_hours,
             expire_after_days,
+            grace_minutes,
         }
     }
 }
@@ -928,7 +939,8 @@ async fn run_ledger_cycle(
 ) -> anyhow::Result<()> {
     let now = Utc::now();
     let mut emitted_count = 0_usize;
-    if should_run_snapshot_scan(now, *scan_state) {
+    let grace_minutes = state.ledger_config.grace_minutes;
+    if should_run_snapshot_scan(now, *scan_state, grace_minutes) {
         let (snap, candidates) = build_conformal_snapshot_with_candidates(
             &state.pool,
             &state.vix_symbol,
@@ -994,7 +1006,7 @@ async fn run_ledger_cycle(
         }
 
         scan_state.last_scanned_hour = Some(truncate_to_utc_hour(now));
-        scan_state.scanned_after_grace = now.minute() >= LEDGER_HOUR_CLOSE_GRACE_MINUTES;
+        scan_state.scanned_after_grace = now.minute() >= grace_minutes;
     }
 
     if state.ledger_config.alerts_enabled {
@@ -1176,6 +1188,7 @@ async fn settle_pending_signals(
 ) -> Result<usize, sqlx::Error> {
     let expire_after_days = config.expire_after_days;
     let now = Utc::now();
+    let current_hour = truncate_to_utc_hour(now);
     let pending = sqlx::query(
         r#"
         SELECT
@@ -1216,7 +1229,7 @@ async fn settle_pending_signals(
                     had_regular_session AS is_market_open,
                     last_observed_at
                 FROM market_hourly_facts
-                WHERE symbol = $1 AND bucket_hour > $2
+                WHERE symbol = $1 AND bucket_hour > $2 AND bucket_hour < $3
 
                 UNION ALL
 
@@ -1226,7 +1239,9 @@ async fn settle_pending_signals(
                     bool_or(market_session = 'regular') AS is_market_open,
                     MAX(timestamp) AS last_observed_at
                 FROM stock_quotes
-                WHERE symbol = $1 AND timestamp >= ($2 + INTERVAL '1 hour')
+                WHERE symbol = $1
+                  AND timestamp >= ($2 + INTERVAL '1 hour')
+                  AND timestamp < $3
                 GROUP BY date_trunc('hour', timestamp, 'UTC')
             )
             SELECT
@@ -1240,6 +1255,7 @@ async fn settle_pending_signals(
         )
         .bind(&symbol)
         .bind(bucket_hour)
+        .bind(current_hour)
         .fetch_all(pool)
         .await?;
 
@@ -2207,34 +2223,61 @@ mod tests {
     fn should_run_snapshot_scan_gates_per_closed_hour_with_grace() {
         let t = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
         let mut state = LedgerScanState::default();
+        let grace = DEFAULT_LEDGER_HOUR_CLOSE_GRACE_MINUTES;
+        assert_eq!(grace, 16);
 
         // Startup always runs.
-        assert!(should_run_snapshot_scan(t("2026-12-21T20:00:30Z"), state));
+        assert!(should_run_snapshot_scan(
+            t("2026-12-21T20:00:30Z"),
+            state,
+            grace
+        ));
         state.last_scanned_hour = Some(truncate_to_utc_hour(t("2026-12-21T20:00:30Z")));
         state.scanned_after_grace = false;
 
-        // Still before :02 grace window in same hour -> skip.
-        assert!(!should_run_snapshot_scan(t("2026-12-21T20:01:30Z"), state));
+        // Still before :16 grace window in same hour -> skip.
+        assert!(!should_run_snapshot_scan(
+            t("2026-12-21T20:15:30Z"),
+            state,
+            grace
+        ));
 
-        // Once >= :02 in same hour and we only scanned pre-grace -> run one confirmatory scan.
-        assert!(should_run_snapshot_scan(t("2026-12-21T20:02:00Z"), state));
+        // Once >= :16 in same hour and we only scanned pre-grace -> run one confirmatory scan.
+        assert!(should_run_snapshot_scan(
+            t("2026-12-21T20:16:00Z"),
+            state,
+            grace
+        ));
         state.scanned_after_grace = true;
 
         // Subsequent ticks in the same hour skip.
-        assert!(!should_run_snapshot_scan(t("2026-12-21T20:07:00Z"), state));
-        assert!(!should_run_snapshot_scan(t("2026-12-21T20:59:59Z"), state));
+        assert!(!should_run_snapshot_scan(
+            t("2026-12-21T20:20:00Z"),
+            state,
+            grace
+        ));
+        assert!(!should_run_snapshot_scan(
+            t("2026-12-21T20:59:59Z"),
+            state,
+            grace
+        ));
 
         // Next UTC hour triggers a fresh scan.
-        assert!(should_run_snapshot_scan(t("2026-12-21T21:00:10Z"), state));
+        assert!(should_run_snapshot_scan(
+            t("2026-12-21T21:00:10Z"),
+            state,
+            grace
+        ));
 
-        // If startup happens at or after :02, no second scan fires in the same hour.
+        // If startup happens at or after :16, no second scan fires in the same hour.
         let post_grace_state = LedgerScanState {
-            last_scanned_hour: Some(truncate_to_utc_hour(t("2026-12-21T21:05:00Z"))),
+            last_scanned_hour: Some(truncate_to_utc_hour(t("2026-12-21T21:18:00Z"))),
             scanned_after_grace: true,
         };
         assert!(!should_run_snapshot_scan(
-            t("2026-12-21T21:10:00Z"),
-            post_grace_state
+            t("2026-12-21T21:25:00Z"),
+            post_grace_state,
+            grace
         ));
     }
 }

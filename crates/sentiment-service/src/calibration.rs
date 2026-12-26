@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use social_sentiment_core::model_identity::calibrated_model_identity;
 use social_sentiment_math::postprocess::{
     calibrate_sentiment_prediction, PlattCalibration, SentimentLabel, SentimentPrediction,
 };
@@ -32,11 +33,10 @@ pub struct NlpCalibrationConfig {
 }
 
 impl Default for NlpCalibrationConfig {
-    /// Built-in 180-day calibrated defaults (Stocktwits FinTwitBERT Platt scaling).
+    /// Pass-through by default so raw ONNX scores stay unmixed and unbiased in `posts`
+    /// and `calibration.csv`; opt into calibration explicitly via `NLP_CALIBRATION_PATH`.
     fn default() -> Self {
-        let mut platforms = HashMap::new();
-        platforms.insert("stocktwits".to_string(), PlattCalibration::stocktwits_default());
-        Self { platforms }
+        Self::empty()
     }
 }
 
@@ -56,22 +56,23 @@ impl NlpCalibrationConfig {
     }
 
     /// Apply per-platform calibration if configured; unconfigured platforms pass through unchanged.
+    /// Returns `(sentiment, scores, was_calibrated)`.
     pub fn apply(
         &self,
         platform: &str,
         sentiment: String,
         scores: HashMap<String, f64>,
-    ) -> (String, HashMap<String, f64>) {
+    ) -> (String, HashMap<String, f64>, bool) {
         let key = platform.trim().to_ascii_lowercase();
         let Some(&cal) = self.platforms.get(&key) else {
-            return (sentiment, scores);
+            return (sentiment, scores, false);
         };
         let (Some(&neu), Some(&pos), Some(&neg)) = (
             scores.get("neutral"),
             scores.get("positive"),
             scores.get("negative"),
         ) else {
-            return (sentiment, scores);
+            return (sentiment, scores, false);
         };
         let input_label = match sentiment.as_str() {
             "positive" => SentimentLabel::Positive,
@@ -85,13 +86,32 @@ impl NlpCalibrationConfig {
             negative: neg,
         };
         let Some(calibrated) = calibrate_sentiment_prediction(pred, cal) else {
-            return (sentiment, scores);
+            return (sentiment, scores, false);
         };
         let mut out_scores = HashMap::with_capacity(3);
         out_scores.insert("neutral".to_string(), calibrated.neutral);
         out_scores.insert("positive".to_string(), calibrated.positive);
         out_scores.insert("negative".to_string(), calibrated.negative);
-        (calibrated.label.as_str().to_string(), out_scores)
+        (calibrated.label.as_str().to_string(), out_scores, true)
+    }
+
+    /// Derive distinct `(model_version, model_hash)` provenance for a calibrated prediction
+    /// while keeping `model_hash` compliant with the 64-hex-char SHA-256 DB constraint.
+    pub fn calibrated_identity(
+        &self,
+        platform: &str,
+        raw_version: &str,
+        raw_hash: &str,
+    ) -> Option<(String, String)> {
+        let key = platform.trim().to_ascii_lowercase();
+        let &cal = self.platforms.get(&key)?;
+        Some(calibrated_model_identity(
+            raw_version,
+            raw_hash,
+            &key,
+            cal.a,
+            cal.b,
+        ))
     }
 }
 
@@ -128,14 +148,14 @@ pub fn load_nlp_calibration_from_json(raw: &str) -> Option<NlpCalibrationConfig>
 }
 
 /// Load NLP calibration from `NLP_CALIBRATION_PATH`, supporting `"none"`/`"off"`/`"disabled"`
-/// opt-out and falling back to built-in calibrated defaults when unset or invalid.
+/// opt-out and defaulting to pass-through (`empty`) when unset, invalid, or unreadable.
 pub fn load_nlp_calibration_from_env() -> (NlpCalibrationConfig, &'static str) {
     let Some(path) = std::env::var("NLP_CALIBRATION_PATH")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     else {
-        return (NlpCalibrationConfig::default(), "default");
+        return (NlpCalibrationConfig::empty(), "disabled");
     };
     if matches!(
         path.to_ascii_lowercase().as_str(),
@@ -150,13 +170,13 @@ pub fn load_nlp_calibration_from_env() -> (NlpCalibrationConfig, &'static str) {
                 (cfg, "calibrated_file")
             }
             None => {
-                warn!(path = %path, "invalid NLP calibration file; falling back to default calibration");
-                (NlpCalibrationConfig::default(), "default")
+                warn!(path = %path, "invalid NLP calibration file; falling back to pass-through (uncalibrated)");
+                (NlpCalibrationConfig::empty(), "disabled")
             }
         },
         Err(error) => {
-            warn!(path = %path, %error, "failed to read NLP calibration file; falling back to default calibration");
-            (NlpCalibrationConfig::default(), "default")
+            warn!(path = %path, %error, "failed to read NLP calibration file; falling back to pass-through (uncalibrated)");
+            (NlpCalibrationConfig::empty(), "disabled")
         }
     }
 }
@@ -207,22 +227,46 @@ mod tests {
     }
 
     #[test]
-    fn calibrates_configured_platform_and_passes_through_others() {
-        let cfg = NlpCalibrationConfig::default();
+    fn default_is_passthrough_and_explicit_platt_tags_provenance() {
         let raw_scores = sample_scores(0.10, 0.90 * 0.026, 0.90 * (1.0 - 0.026));
 
-        let (st_label, st_scores) = cfg.apply("stocktwits", "negative".to_string(), raw_scores.clone());
+        let default_cfg = NlpCalibrationConfig::default();
+        assert!(default_cfg.configured_platforms().is_empty());
+        let (def_label, def_scores, def_applied) =
+            default_cfg.apply("stocktwits", "negative".to_string(), raw_scores.clone());
+        assert!(!def_applied);
+        assert_eq!(def_label, "negative");
+        assert_eq!(def_scores, raw_scores);
+
+        let mut platforms = HashMap::new();
+        platforms.insert(
+            "stocktwits".to_string(),
+            PlattCalibration::stocktwits_default(),
+        );
+        let cfg = NlpCalibrationConfig { platforms };
+
+        let (st_label, st_scores, st_applied) =
+            cfg.apply("stocktwits", "negative".to_string(), raw_scores.clone());
+        assert!(st_applied);
         assert_eq!(st_label, "positive");
         assert!((st_scores["neutral"] - 0.10).abs() < 1e-12);
         assert!(st_scores["positive"] > st_scores["negative"]);
 
-        let (fh_label, fh_scores) = cfg.apply("finnhub", "negative".to_string(), raw_scores.clone());
+        let raw_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let (cal_ver, cal_hash) = cfg
+            .calibrated_identity("stocktwits", "fintwitbert-onnx-v1", raw_hash)
+            .expect("calibrated provenance");
+        assert!(cal_ver.starts_with("fintwitbert-onnx-v1+cal-"));
+        assert_eq!(cal_hash.len(), 64);
+        assert!(cal_hash
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_ne!(cal_hash, raw_hash);
+
+        let (fh_label, fh_scores, fh_applied) =
+            cfg.apply("finnhub", "negative".to_string(), raw_scores.clone());
+        assert!(!fh_applied);
         assert_eq!(fh_label, "negative");
         assert_eq!(fh_scores, raw_scores);
-
-        let empty = NlpCalibrationConfig::empty();
-        let (off_label, off_scores) = empty.apply("stocktwits", "negative".to_string(), raw_scores.clone());
-        assert_eq!(off_label, "negative");
-        assert_eq!(off_scores, raw_scores);
     }
 }

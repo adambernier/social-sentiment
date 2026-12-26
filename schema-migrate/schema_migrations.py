@@ -94,6 +94,10 @@ MIGRATIONS = (
         "0015_signal_ledger_meta_prob",
         Path(__file__).parent / "0015_signal_ledger_meta_prob.sql",
     ),
+    Migration(
+        "0016_us_equity_key_cleanup",
+        Path(__file__).parent / "0016_us_equity_key_cleanup.sql",
+    ),
 )
 
 

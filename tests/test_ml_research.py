@@ -678,3 +678,27 @@ def test_compact_meta_model_export_schema(tmp_path: Path):
     assert all(s > 0.0 for s in payload["stds"])
     assert math.isfinite(payload["intercept"])
     assert payload["oos_auc"] is not None and payload["oos_auc"] > 0.55
+
+
+def test_parse_features_dataset_range_end_s_prefers_explicit_and_falls_back_safely():
+    analyze = _load_analyze()
+    t0 = datetime(2026, 7, 1, 15, 0, tzinfo=timezone.utc)
+    explicit_end = t0 + timedelta(hours=20)
+    rows = [
+        {
+            "timestamp": t0.isoformat(),
+            "symbol": "NVDA",
+            "forward_resolved_at": (t0 + timedelta(hours=1)).isoformat(),
+            "forward_range_end_at": explicit_end.isoformat(),
+        },
+        {
+            "timestamp": (t0 + timedelta(hours=2)).isoformat(),
+            "symbol": "NVDA",
+            "forward_resolved_at": (t0 + timedelta(hours=3)).isoformat(),
+        },
+    ]
+    ds = analyze.parse_features_dataset(rows)
+    assert math.isclose(ds["range_end_s"][0], explicit_end.timestamp(), abs_tol=1e-6)
+    # Legacy row lacking forward_range_end_at must purge at least 24h past timestamp.
+    assert ds["range_end_s"][1] >= ds["timestamps_s"][1] + 24.0 * 3600.0
+

@@ -7,6 +7,7 @@ export const platformColors: Record<string, string> = {
   finnhub: 'bg-blue-500/20 text-blue-400 border border-blue-500/10',
   alpaca: 'bg-teal-500/20 text-teal-400 border border-teal-500/10',
   press_wire: 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/20',
+  yahoo_rss: 'bg-purple-500/20 text-purple-300 border border-purple-500/20',
   sec_edgar: 'bg-violet-500/20 text-violet-300 border border-violet-500/20',
   yfinance: 'bg-yellow-500/20 text-yellow-400 border border-yellow-500/10',
 };
@@ -19,11 +20,12 @@ export const platformLabels: Record<string, string> = {
   finnhub: 'News Article',
   alpaca: 'Alpaca News',
   press_wire: 'Press Wire',
+  yahoo_rss: 'Yahoo RSS',
   sec_edgar: 'SEC 8-K',
   yfinance: 'Market Data (YF)',
 };
 
-export const NEWS_PLATFORMS = new Set(["finnhub", "alpaca", "press_wire", "sec_edgar"]);
+export const NEWS_PLATFORMS = new Set(["finnhub", "alpaca", "press_wire", "yahoo_rss", "sec_edgar"]);
 export const isNewsPlatform = (platform: string) => NEWS_PLATFORMS.has(platform);
 
 export const topicColors: Record<string, string> = {

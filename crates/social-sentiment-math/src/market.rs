@@ -56,6 +56,23 @@ impl SectorRelativeScore {
         Self(calculate_relative(value, baseline, true))
     }
 
+    /// Construct for metrics where lower **strictly positive** values are better (e.g., P/E).
+    /// Returns `None` when `value` or `baseline` is missing, non-finite, or `<= 0.0` so
+    /// unprofitable or ETF tickers never receive spurious fair/undervalued points.
+    pub fn positive_lower_is_better(value: Option<f64>, baseline: Option<f64>) -> Option<Self> {
+        let (Some(v), Some(b)) = (value, baseline) else {
+            return None;
+        };
+        if !v.is_finite() || !b.is_finite() || v <= 0.0 || b <= 0.0 {
+            return None;
+        }
+        let relative = (v - b) / b;
+        if !relative.is_finite() {
+            return None;
+        }
+        Some(Self(-relative))
+    }
+
     /// Construct for metrics where higher values are better (e.g., 1Y return).
     pub fn higher_is_better(value: Option<f64>, baseline: Option<f64>) -> Self {
         Self(calculate_relative(value, baseline, false))
@@ -207,6 +224,23 @@ mod tests {
             SectorRelativeScore::from_stored(0.25).map(SectorRelativeScore::value),
             Some(0.25)
         );
+        assert!(SectorRelativeScore::positive_lower_is_better(None, Some(20.0)).is_none());
+        assert!(SectorRelativeScore::positive_lower_is_better(Some(15.0), None).is_none());
+        assert!(SectorRelativeScore::positive_lower_is_better(Some(-5.0), Some(20.0)).is_none());
+        assert!(SectorRelativeScore::positive_lower_is_better(Some(0.0), Some(20.0)).is_none());
+        assert!(SectorRelativeScore::positive_lower_is_better(Some(15.0), Some(-10.0)).is_none());
+        assert!(
+            SectorRelativeScore::positive_lower_is_better(Some(10.0), Some(20.0))
+                .unwrap()
+                .value()
+                > 0.0
+        );
+        assert!(
+            SectorRelativeScore::positive_lower_is_better(Some(30.0), Some(20.0))
+                .unwrap()
+                .value()
+                < 0.0
+        );
     }
 }
 
@@ -312,6 +346,31 @@ mod kani_proofs {
             }
             None => {
                 assert!(!stored.is_finite());
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_positive_lower_is_better_rejects_nonpositive_and_sign_correct() {
+        let val = if kani::any() { Some(kani::any()) } else { None };
+        let base = if kani::any() { Some(kani::any()) } else { None };
+        let res = SectorRelativeScore::positive_lower_is_better(val, base);
+        let inputs_ok = matches!(
+            (val, base),
+            (Some(v), Some(b)) if v.is_finite() && b.is_finite() && v > 0.0 && b > 0.0
+        );
+        if !inputs_ok {
+            assert!(res.is_none());
+        } else if let Some(score) = res {
+            let v = val.unwrap();
+            let b = base.unwrap();
+            assert!(score.value().is_finite());
+            if v < b {
+                assert!(score.value() >= 0.0);
+            } else if v == b {
+                assert_eq!(score.value(), 0.0);
+            } else {
+                assert!(score.value() <= 0.0);
             }
         }
     }

@@ -672,19 +672,18 @@ pub fn evaluate_all(
             .sum();
         (raw * 10.0).clamp(0.0, 100.0)
     };
-    let v3_score_without_crowded_penalty = |b: &EvaluatedBar| -> f64 {
-        let pct: i32 = b
-            .prod_v3_opportunity
-            .items
-            .iter()
-            .filter(|&&i| i != ChecklistItem::CrowdedSentimentPenalty)
-            .map(|i| i.points_v3_pct())
-            .sum();
-        pct.clamp(0, 100) as f64
+    let v3_score_with_crowded_penalty = |b: &EvaluatedBar| -> f64 {
+        let mut s = b.prod_v3_opportunity.score;
+        if b.sentiment_sma.is_finite()
+            && b.sentiment_sma > social_sentiment_math::scoring::V3_CROWDED_SENTIMENT_SMA_THRESHOLD
+        {
+            s = (s - 15.0).max(0.0);
+        }
+        s
     };
-    let d2_no_crowded_pen =
+    let d2_with_crowded_pen =
         collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
-            let s = v3_score_without_crowded_penalty(b);
+            let s = v3_score_with_crowded_penalty(b);
             (s >= 50.0).then_some(s)
         });
     let c3_news_confirmed =
@@ -857,7 +856,7 @@ pub fn evaluate_all(
         summarize_outcomes("t33+t52:lead10+conf_35", &t33_lead10_conformal_35, v3_hr),
         summarize_outcomes("t33+t52:lead10+conf_25", &t33_lead10_conformal_25, v3_hr),
         summarize_outcomes("t33+t52:pen15+conf_25", &t33_soft15_conformal_25, v3_hr),
-        summarize_outcomes("d2:no_crowded_sma_pen", &d2_no_crowded_pen, v3_hr),
+        summarize_outcomes("d2:with_crowded_sma_pen15", &d2_with_crowded_pen, v3_hr),
         summarize_outcomes("c3:news_confirmed", &c3_news_confirmed, v3_hr),
         summarize_outcomes("c3:social_only", &c3_social_only, v3_hr),
         summarize_outcomes("c3:no_news_pen10", &c3_no_news_pen10, v3_hr),
@@ -1292,19 +1291,7 @@ mod tests {
             0,
         );
         crate::db::accumulate_sentiment(
-            &mut bar,
-            "finnhub",
-            "Market",
-            0,
-            0,
-            1,
-            1.8,
-            3.24,
-            -0.9,
-            -0.5,
-            0.25,
-            0,
-            0,
+            &mut bar, "finnhub", "Market", 0, 0, 1, 1.8, 3.24, -0.9, -0.5, 0.25, 0, 0,
         );
         crate::db::accumulate_sentiment(
             &mut bar,
@@ -1373,26 +1360,28 @@ mod tests {
             prod_opportunity: social_sentiment_math::scoring::OpportunityResult {
                 score: 50.0,
                 class: social_sentiment_math::scoring::OpportunityClass::Accumulate,
-                strategy_kind: social_sentiment_math::scoring::OpportunityStrategy::LongSharesOrBullCallSpread,
+                strategy_kind:
+                    social_sentiment_math::scoring::OpportunityStrategy::LongSharesOrBullCallSpread,
                 classification: "ACCUMULATE",
                 color: "teal",
                 strategy: "",
                 description: "",
                 items: vec![
-                    ChecklistItem::PriceNearSupport, // +25
+                    ChecklistItem::PriceNearSupport,                     // +25
                     ChecklistItem::BullishSentimentCrossoverNegativeSma, // +10 (replaced)
                 ],
             },
             prod_v3_opportunity: social_sentiment_math::scoring::OpportunityResult {
                 score: 35.0,
                 class: social_sentiment_math::scoring::OpportunityClass::HoldNeutral,
-                strategy_kind: social_sentiment_math::scoring::OpportunityStrategy::HoldOrSellCoveredCalls,
+                strategy_kind:
+                    social_sentiment_math::scoring::OpportunityStrategy::HoldOrSellCoveredCalls,
                 classification: "HOLD / NEUTRAL",
                 color: "slate",
                 strategy: "",
                 description: "",
                 items: vec![
-                    ChecklistItem::PriceNearSupport, // +25
+                    ChecklistItem::PriceNearSupport,                     // +25
                     ChecklistItem::BullishSentimentCrossoverNegativeSma, // +10 (replaced by +25 positive news SMA crossover)
                 ],
             },
@@ -1405,6 +1394,7 @@ mod tests {
             forward_resolved_at: None,
             forward_excess_return_pct: None,
             forward_realized_range_pct: None,
+            forward_range_end_at: None,
             forward_range_vol_ratio: None,
         };
         assert_eq!(compute_c3_news_heavy_score(&ev), 50.0);
@@ -1496,6 +1486,7 @@ mod tests {
             forward_resolved_at: None,
             forward_excess_return_pct: None,
             forward_realized_range_pct: None,
+            forward_range_end_at: None,
             forward_range_vol_ratio: None,
         };
 
