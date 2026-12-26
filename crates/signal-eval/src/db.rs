@@ -282,7 +282,9 @@ pub async fn load_histories(
 
         canonical_hours.insert((sym.clone(), hour));
         let bar = sent_by_sym.entry(sym).or_default().entry(hour).or_default();
-        accumulate_sentiment(bar, &platform, &topic, pos, neu, neg, w, w_sq, ws, ss, ssq);
+        accumulate_sentiment(
+            bar, &platform, &topic, pos, neu, neg, w, w_sq, ws, ss, ssq, 0, 0,
+        );
     }
 
     // 5. Legacy fallback (`hourly_sentiment_agg`) ONLY for (symbol, hour) absent from canonical facts
@@ -344,6 +346,8 @@ pub async fn load_histories(
             ws,
             ss,
             ssq,
+            0,
+            0,
         );
     }
 
@@ -362,7 +366,9 @@ pub async fn load_histories(
             COALESCE(SUM(derived.weight * derived.weight), 0.0)::DOUBLE PRECISION AS weight_sq_sum,
             COALESCE(SUM(derived.weight * derived.signal), 0.0)::DOUBLE PRECISION AS weighted_signal_sum,
             COALESCE(SUM(derived.signal), 0.0)::DOUBLE PRECISION AS signal_sum,
-            COALESCE(SUM(derived.signal * derived.signal), 0.0)::DOUBLE PRECISION AS signal_sq_sum
+            COALESCE(SUM(derived.signal * derived.signal), 0.0)::DOUBLE PRECISION AS signal_sq_sum,
+            COUNT(*) FILTER (WHERE p.platform = 'stocktwits' AND p.native_sentiment = 'positive')::BIGINT AS native_pos_count,
+            COUNT(*) FILTER (WHERE p.platform = 'stocktwits' AND p.native_sentiment = 'negative')::BIGINT AS native_neg_count
         FROM posts AS p
         CROSS JOIN LATERAL (
             SELECT
@@ -409,9 +415,13 @@ pub async fn load_histories(
         let ws: f64 = row.get("weighted_signal_sum");
         let ss: f64 = row.get("signal_sum");
         let ssq: f64 = row.get("signal_sq_sum");
+        let native_pos: i64 = row.get("native_pos_count");
+        let native_neg: i64 = row.get("native_neg_count");
 
         let bar = sent_by_sym.entry(sym).or_default().entry(hour).or_default();
-        accumulate_sentiment(bar, &platform, &topic, pos, neu, neg, w, w_sq, ws, ss, ssq);
+        accumulate_sentiment(
+            bar, &platform, &topic, pos, neu, neg, w, w_sq, ws, ss, ssq, native_pos, native_neg,
+        );
     }
 
     // 7. Per-symbol earnings calendar (past + upcoming dates from `symbol_earnings_calendar`)
@@ -502,7 +512,7 @@ pub async fn load_histories(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn accumulate_sentiment(
+pub(crate) fn accumulate_sentiment(
     bar: &mut SentimentBar,
     platform: &str,
     topic: &str,
@@ -514,6 +524,8 @@ fn accumulate_sentiment(
     weighted_signal_sum: f64,
     signal_sum: f64,
     signal_sq_sum: f64,
+    native_pos: i64,
+    native_neg: i64,
 ) {
     let posts = (pos + neu + neg).max(0);
     bar.positive_count += pos;
@@ -529,10 +541,23 @@ fn accumulate_sentiment(
         bar.news_posts += posts;
         bar.news_total_weighted += weight_sum;
         bar.news_weighted_signal += weighted_signal_sum;
+        if matches!(platform, "press_wire" | "sec_edgar") {
+            bar.primary_disclosure_posts += posts;
+            bar.primary_disclosure_total_weighted += weight_sum;
+            bar.primary_disclosure_weighted_signal += weighted_signal_sum;
+        } else if matches!(platform, "finnhub" | "alpaca") {
+            bar.syndicated_news_posts += posts;
+            bar.syndicated_news_total_weighted += weight_sum;
+            bar.syndicated_news_weighted_signal += weighted_signal_sum;
+        }
     } else if matches!(platform, "bluesky" | "stocktwits" | "reddit") {
         bar.social_posts += posts;
         bar.social_total_weighted += weight_sum;
         bar.social_weighted_signal += weighted_signal_sum;
+        if platform == "stocktwits" {
+            bar.stocktwits_native_positive += native_pos.max(0);
+            bar.stocktwits_native_negative += native_neg.max(0);
+        }
     }
 
     if is_catalyst_topic(topic) {

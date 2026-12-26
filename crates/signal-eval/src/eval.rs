@@ -687,6 +687,34 @@ pub fn evaluate_all(
             let s = v3_score_without_crowded_penalty(b);
             (s >= 50.0).then_some(s)
         });
+    let c3_news_confirmed =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = b.prod_v3_opportunity.score;
+            (s >= 50.0 && b.has_news && b.news_sentiment.is_some_and(|ns| ns > 0.0)).then_some(s)
+        });
+    let c3_social_only =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = b.prod_v3_opportunity.score;
+            (s >= 50.0 && !b.has_news).then_some(s)
+        });
+    let c3_no_news_pen10 =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let mut s = b.prod_v3_opportunity.score;
+            if !b.has_news {
+                s = (s - 10.0).max(0.0);
+            }
+            (s >= 50.0).then_some(s)
+        });
+    let c3_primary_disclosure =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = b.prod_v3_opportunity.score;
+            (s >= 50.0 && b.has_primary_disclosure).then_some(s)
+        });
+    let c3_news_heavy_dir =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = compute_c3_news_heavy_score(b);
+            (s >= 50.0).then_some(s)
+        });
     let t33_lead_pos =
         collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
             let s = v3_score_without_lead_penalty(b);
@@ -830,6 +858,11 @@ pub fn evaluate_all(
         summarize_outcomes("t33+t52:lead10+conf_25", &t33_lead10_conformal_25, v3_hr),
         summarize_outcomes("t33+t52:pen15+conf_25", &t33_soft15_conformal_25, v3_hr),
         summarize_outcomes("d2:no_crowded_sma_pen", &d2_no_crowded_pen, v3_hr),
+        summarize_outcomes("c3:news_confirmed", &c3_news_confirmed, v3_hr),
+        summarize_outcomes("c3:social_only", &c3_social_only, v3_hr),
+        summarize_outcomes("c3:no_news_pen10", &c3_no_news_pen10, v3_hr),
+        summarize_outcomes("c3:primary_disclosure", &c3_primary_disclosure, v3_hr),
+        summarize_outcomes("c3:news_heavy_dir", &c3_news_heavy_dir, v3_hr),
     ];
 
     // 5c. Track 4.4 SEC EDGAR filing-window slices (strictly causal `accepted_at <= bucket_time`)
@@ -1122,6 +1155,37 @@ pub fn evaluate_all(
     }
 }
 
+/// Track C3 evaluation helper: lets news-tier sentiment drive the directional crossover
+/// while preserving social-informed `sentiment_z_score` shocks and overall `sentiment_sma`
+/// crowding penalties from `prod_v3_opportunity`.
+fn compute_c3_news_heavy_score(b: &EvaluatedBar) -> f64 {
+    let mut pct: i32 = 0;
+    for &item in &b.prod_v3_opportunity.items {
+        if matches!(
+            item,
+            ChecklistItem::BullishSentimentCrossoverPositiveSma
+                | ChecklistItem::BullishSentimentCrossoverNegativeSma
+        ) {
+            continue;
+        }
+        pct += item.points_v3_pct();
+    }
+    if b.has_news
+        && b.news_decayed_sentiment.is_finite()
+        && b.news_sentiment_sma.is_finite()
+        && b.news_decayed_sentiment - b.news_sentiment_sma
+            > social_sentiment_math::scoring::MIN_CROSSOVER_SPREAD
+    {
+        let item = if b.news_sentiment_sma > 0.0 {
+            ChecklistItem::BullishSentimentCrossoverPositiveSma
+        } else {
+            ChecklistItem::BullishSentimentCrossoverNegativeSma
+        };
+        pct += item.points_v3_pct();
+    }
+    pct.clamp(0, 100) as f64
+}
+
 fn slice_outcomes<F>(
     outcomes: &[SignalOutcome],
     key_fn: F,
@@ -1210,6 +1274,145 @@ mod tests {
     }
 
     #[test]
+    fn c2_channel_splits_and_c3_news_heavy_scorer_behave_cleanly() {
+        let mut bar = SentimentBar::default();
+        crate::db::accumulate_sentiment(
+            &mut bar,
+            "sec_edgar",
+            "Earnings & Guidance",
+            1,
+            0,
+            0,
+            3.0,
+            9.0,
+            2.4,
+            0.8,
+            0.64,
+            0,
+            0,
+        );
+        crate::db::accumulate_sentiment(
+            &mut bar,
+            "finnhub",
+            "Market",
+            0,
+            0,
+            1,
+            1.8,
+            3.24,
+            -0.9,
+            -0.5,
+            0.25,
+            0,
+            0,
+        );
+        crate::db::accumulate_sentiment(
+            &mut bar,
+            "stocktwits",
+            "General",
+            3,
+            0,
+            1,
+            4.0,
+            4.0,
+            1.0,
+            0.25,
+            0.5,
+            3,
+            1,
+        );
+        assert_eq!(bar.primary_disclosure_posts, 1);
+        assert!((bar.primary_disclosure_sentiment().unwrap() - 0.8).abs() < 1e-12);
+        assert_eq!(bar.syndicated_news_posts, 1);
+        assert!((bar.syndicated_news_sentiment().unwrap() - (-0.5)).abs() < 1e-12);
+        assert_eq!(bar.news_posts, 2);
+        assert!((bar.stocktwits_native_sentiment().unwrap() - 0.5).abs() < 1e-12);
+
+        let mut ev = EvaluatedBar {
+            symbol: "NVDA".to_string(),
+            bucket_time: Utc.with_ymd_and_hms(2026, 11, 1, 16, 0, 0).unwrap(),
+            et_hour: 11,
+            is_market_open: true,
+            price: Some(100.0),
+            support: Some(100.0),
+            resistance: Some(115.0),
+            hourly_atr: Some(2.0),
+            hourly_volatility: Some(0.01),
+            support_distance_atr: Some(0.0),
+            resistance_distance_atr: Some(7.5),
+            pe_relative: None,
+            decayed_sentiment: 0.2,
+            sentiment_sma: 0.05,
+            sentiment_macd_hist: None,
+            sample_count: 10,
+            effective_sample_size: 8.0,
+            sentiment_z_score: Some(1.0),
+            buzz_z: Some(0.5),
+            rvol: Some(1.3),
+            future_ret_3h_pct: None,
+            news_sentiment: Some(0.35),
+            primary_disclosure_sentiment: Some(0.4),
+            syndicated_news_sentiment: Some(0.2),
+            social_sentiment: Some(0.1),
+            news_social_divergence: Some(0.25),
+            has_news: true,
+            has_primary_disclosure: true,
+            stocktwits_native_sentiment: Some(0.5),
+            news_decayed_sentiment: 0.35,
+            news_sentiment_sma: 0.10,
+            has_catalyst_topic: true,
+            catalyst_post_share: Some(0.5),
+            earnings_post_share: Some(0.5),
+            technical_post_share: Some(0.0),
+            vix_price: Some(20.0),
+            days_to_earnings: None,
+            days_since_earnings: None,
+            sec_flags: crate::features::SecWindowFlags::default(),
+            trailing_lead_r: Some(0.2),
+            trailing_lag_abs_r: None,
+            prod_opportunity: social_sentiment_math::scoring::OpportunityResult {
+                score: 50.0,
+                class: social_sentiment_math::scoring::OpportunityClass::Accumulate,
+                strategy_kind: social_sentiment_math::scoring::OpportunityStrategy::LongSharesOrBullCallSpread,
+                classification: "ACCUMULATE",
+                color: "teal",
+                strategy: "",
+                description: "",
+                items: vec![
+                    ChecklistItem::PriceNearSupport, // +25
+                    ChecklistItem::BullishSentimentCrossoverNegativeSma, // +10 (replaced)
+                ],
+            },
+            prod_v3_opportunity: social_sentiment_math::scoring::OpportunityResult {
+                score: 35.0,
+                class: social_sentiment_math::scoring::OpportunityClass::HoldNeutral,
+                strategy_kind: social_sentiment_math::scoring::OpportunityStrategy::HoldOrSellCoveredCalls,
+                classification: "HOLD / NEUTRAL",
+                color: "slate",
+                strategy: "",
+                description: "",
+                items: vec![
+                    ChecklistItem::PriceNearSupport, // +25
+                    ChecklistItem::BullishSentimentCrossoverNegativeSma, // +10 (replaced by +25 positive news SMA crossover)
+                ],
+            },
+            forward_barrier: social_sentiment_math::scoring::BarrierEvaluation {
+                quality: social_sentiment_math::scoring::SignalQuality::Pending,
+                barrier_pct: Some(2.0),
+                realized_return_pct: None,
+                bars_observed: 0,
+            },
+            forward_resolved_at: None,
+            forward_excess_return_pct: None,
+            forward_realized_range_pct: None,
+            forward_range_vol_ratio: None,
+        };
+        assert_eq!(compute_c3_news_heavy_score(&ev), 50.0);
+        ev.has_news = false;
+        assert_eq!(compute_c3_news_heavy_score(&ev), 25.0);
+    }
+
+    #[test]
     fn v3_candidate_score_drops_divergence_and_rewards_consensus_shock_and_rvol() {
         use social_sentiment_math::scoring::{
             BarrierEvaluation, OpportunityClass, OpportunityResult, OpportunityStrategy,
@@ -1242,12 +1445,18 @@ mod tests {
             rvol,
             future_ret_3h_pct: Some(0.1),
             news_sentiment: news,
+            primary_disclosure_sentiment: None,
+            syndicated_news_sentiment: news,
             social_sentiment: social,
             news_social_divergence: match (news, social) {
                 (Some(n), Some(s)) => Some(n - s),
                 _ => None,
             },
             has_news: news.is_some(),
+            has_primary_disclosure: false,
+            stocktwits_native_sentiment: None,
+            news_decayed_sentiment: news.unwrap_or(0.0),
+            news_sentiment_sma: 0.0,
             has_catalyst_topic: true,
             catalyst_post_share: Some(0.5),
             earnings_post_share: Some(0.1),

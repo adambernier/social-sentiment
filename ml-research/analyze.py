@@ -60,10 +60,15 @@ FEATURE_COLUMNS: list[str] = [
     "trailing_lead_r",
     "trailing_lag_abs_r",
     "et_hour",
+    "primary_disclosure_sentiment",
+    "syndicated_news_sentiment",
+    "has_primary_disclosure",
+    "stocktwits_native_sentiment",
 ]
 
 BINARY_FEATURES: set[str] = {
     "has_news",
+    "has_primary_disclosure",
     "has_catalyst_topic",
     "sec_insider_buy_14d",
     "sec_discretionary_sell_14d",
@@ -77,6 +82,9 @@ MISSING_INDICATOR_FEATURES: set[str] = {
     "pe_relative",
     "days_to_earnings",
     "news_sentiment",
+    "primary_disclosure_sentiment",
+    "syndicated_news_sentiment",
+    "stocktwits_native_sentiment",
     "rvol",
     "trailing_lead_r",
 }
@@ -297,7 +305,7 @@ class FeaturePreprocessor:
             col = X[:, j]
             finite = col[np.isfinite(col)]
             medians[j] = float(np.median(finite)) if finite.size > 0 else 0.0
-            if feature_names[j] in MISSING_INDICATOR_FEATURES and finite.size < len(col):
+            if feature_names[j] in MISSING_INDICATOR_FEATURES and 0 < finite.size < len(col):
                 missing_flag_indices.append(j)
 
         X_imp = np.where(np.isfinite(X), X, medians)
@@ -2593,9 +2601,14 @@ def run_hypothesis_slices(
     feat_idx = {name: j for j, name in enumerate(dataset["feature_names"])}
     sma = dataset["X"][:, feat_idx["sentiment_sma"]]
     fut3h = dataset["X"][:, feat_idx["future_ret_3h_pct"]]
+    has_news_col = dataset["X"][:, feat_idx["has_news"]]
+    news_sent_col = dataset["X"][:, feat_idx["news_sentiment"]]
+    has_prim_col = dataset["X"][:, feat_idx["has_primary_disclosure"]]
 
     sma_fin = np.isfinite(sma)
     fut_fin = np.isfinite(fut3h)
+    news_fin = np.isfinite(news_sent_col)
+    has_news_yes = np.isfinite(has_news_col) & (has_news_col > 0.0)
     slice_defs: list[tuple[str, np.ndarray]] = [
         ("ALL", np.ones(n, dtype=bool)),
         ("sma <= 0.15", sma_fin & (sma <= 0.15)),
@@ -2605,7 +2618,14 @@ def run_hypothesis_slices(
         ("|fut3h| >= 0.15%", fut_fin & (np.abs(fut3h) >= 0.15)),
         ("|fut3h| < 0.15%", fut_fin & (np.abs(fut3h) < 0.15)),
         ("sma <= 0.15 & |fut3h| >= 0.15%", sma_fin & (sma <= 0.15) & fut_fin & (np.abs(fut3h) >= 0.15)),
+        ("has_news & news > 0", has_news_yes & news_fin & (news_sent_col > 0.0)),
+        ("social_only (!has_news)", ~has_news_yes),
+        ("sma <= 0.15 & has_news & news > 0", sma_fin & (sma <= 0.15) & has_news_yes & news_fin & (news_sent_col > 0.0)),
     ]
+    if np.any(np.isfinite(has_prim_col) & (has_prim_col > 0.0)):
+        slice_defs.append(
+            ("has_primary_disclosure", np.isfinite(has_prim_col) & (has_prim_col > 0.0))
+        )
 
     v3_ge50_cd = apply_per_symbol_cooldown(
         symbols, bidx, resolved & np.isfinite(v3_score) & (v3_score >= 50.0), cooldown_bars

@@ -25,7 +25,8 @@ sec_catalyst_8k_3d,sec_dilution_7d,sec_adverse_8k_7d,\
 trailing_lead_r,trailing_lag_abs_r,\
 prod_v2_score,prod_v3_score,prod_v3_emitted,\
 forward_barrier_quality,forward_realized_return_pct,forward_excess_return_pct,\
-forward_barrier_pct,forward_resolved_at,forward_realized_range_pct,forward_range_vol_ratio";
+forward_barrier_pct,forward_resolved_at,forward_realized_range_pct,forward_range_vol_ratio,\
+primary_disclosure_sentiment,syndicated_news_sentiment,has_primary_disclosure,stocktwits_native_sentiment";
 
 const CALIBRATION_HEADER: &str = "\
 timestamp,symbol,platform,source_tier,source_publisher,sentiment,\
@@ -117,7 +118,7 @@ pub fn export_features_csv(
 
             writeln!(
                 writer,
-                "{},{},{},{:.6},{},{},{},{},{},{:.8},{:.8},{},{},{:.8},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.4},{:.4},{},{},{},{},{},{},{},{}",
+                "{},{},{},{:.6},{},{},{},{},{},{:.8},{:.8},{},{},{:.8},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.4},{:.4},{},{},{},{},{},{},{},{},{},{},{},{}",
                 bar.bucket_time.to_rfc3339(),
                 csv_escape(&bar.symbol),
                 bar.et_hour,
@@ -165,6 +166,10 @@ pub fn export_features_csv(
                 resolved_at,
                 fmt_opt_f64(bar.forward_realized_range_pct),
                 fmt_opt_f64(bar.forward_range_vol_ratio),
+                fmt_opt_f64(bar.primary_disclosure_sentiment),
+                fmt_opt_f64(bar.syndicated_news_sentiment),
+                fmt_bool(bar.has_primary_disclosure),
+                fmt_opt_f64(bar.stocktwits_native_sentiment),
             )?;
             written += 1;
         }
@@ -309,9 +314,15 @@ mod tests {
             rvol: Some(1.4),
             future_ret_3h_pct: Some(0.5),
             news_sentiment: Some(0.3),
+            primary_disclosure_sentiment: Some(0.4),
+            syndicated_news_sentiment: Some(0.2),
             social_sentiment: Some(0.2),
             news_social_divergence: Some(0.1),
             has_news: true,
+            has_primary_disclosure: true,
+            stocktwits_native_sentiment: Some(0.5),
+            news_decayed_sentiment: 0.3,
+            news_sentiment_sma: 0.1,
             has_catalyst_topic: true,
             catalyst_post_share: Some(0.5),
             earnings_post_share: Some(0.25),
@@ -378,6 +389,9 @@ mod tests {
         assert_eq!(row0_cols[col_idx("pe_relative")], ""); // NaN omitted
         assert_eq!(row0_cols[col_idx("prod_v3_emitted")], "1");
         assert_eq!(row1_cols[col_idx("prod_v3_emitted")], "0"); // suppressed by cooldown
+        assert_eq!(row0_cols[col_idx("has_primary_disclosure")], "1");
+        assert_eq!(row0_cols[col_idx("primary_disclosure_sentiment")], "0.40000000");
+        assert_eq!(row0_cols[col_idx("stocktwits_native_sentiment")], "0.50000000");
     }
 
     #[test]

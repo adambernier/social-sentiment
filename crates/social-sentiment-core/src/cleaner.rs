@@ -197,10 +197,28 @@ pub fn simhash_distance(a: i64, b: i64) -> u32 {
 /// Dedicated news platforms scored by FinBERT and weighted by publisher tier.
 pub const NEWS_PLATFORMS: &[&str] = &["finnhub", "alpaca", "press_wire", "sec_edgar"];
 
+/// Primary corporate disclosure & regulatory filing feeds (`press_wire`, `sec_edgar`).
+pub const PRIMARY_DISCLOSURE_PLATFORMS: &[&str] = &["press_wire", "sec_edgar"];
+
+/// Syndicated financial news wires (`finnhub`, `alpaca`).
+pub const SYNDICATED_NEWS_PLATFORMS: &[&str] = &["finnhub", "alpaca"];
+
 /// Returns `true` when `platform` is a news or primary-filing feed scored by FinBERT.
 #[inline]
 pub fn is_news_platform(platform: &str) -> bool {
     NEWS_PLATFORMS.contains(&platform)
+}
+
+/// Returns `true` when `platform` is a primary corporate disclosure or regulatory filing feed.
+#[inline]
+pub fn is_primary_disclosure_platform(platform: &str) -> bool {
+    PRIMARY_DISCLOSURE_PLATFORMS.contains(&platform)
+}
+
+/// Returns `true` when `platform` is a syndicated financial news wire.
+#[inline]
+pub fn is_syndicated_news_platform(platform: &str) -> bool {
+    SYNDICATED_NEWS_PLATFORMS.contains(&platform)
 }
 
 /// Classify a news publisher string into a credibility tier:
@@ -462,8 +480,18 @@ mod tests {
         for p in ["finnhub", "alpaca", "press_wire", "sec_edgar"] {
             assert!(is_news_platform(p), "expected {p} to be a news platform");
         }
+        for p in ["press_wire", "sec_edgar"] {
+            assert!(is_primary_disclosure_platform(p));
+            assert!(!is_syndicated_news_platform(p));
+        }
+        for p in ["finnhub", "alpaca"] {
+            assert!(is_syndicated_news_platform(p));
+            assert!(!is_primary_disclosure_platform(p));
+        }
         for p in ["bluesky", "stocktwits", "reddit"] {
             assert!(!is_news_platform(p), "expected {p} to be social");
+            assert!(!is_primary_disclosure_platform(p));
+            assert!(!is_syndicated_news_platform(p));
         }
     }
 

@@ -521,6 +521,13 @@ def test_hypothesis_slices_and_widened_lambda_grids():
     assert em_slices["sma > 0.15"]["count"] == 1
     assert em_slices["sma > 0.15"]["hit_rate"] == 0.0
     assert "final_equity" in em_slices["sma <= 0.15"]["portfolio"]
+    assert "primary_disclosure_sentiment" in analyze.FEATURE_COLUMNS
+    assert "syndicated_news_sentiment" in analyze.FEATURE_COLUMNS
+    assert "has_primary_disclosure" in analyze.FEATURE_COLUMNS
+    assert "stocktwits_native_sentiment" in analyze.FEATURE_COLUMNS
+    assert "has_news & news > 0" in em_slices
+    assert "social_only (!has_news)" in em_slices
+    assert "sma <= 0.15 & has_news & news > 0" in em_slices
 
 
 def test_nlp_calibration_export_schema(tmp_path: Path):

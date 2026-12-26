@@ -76,9 +76,17 @@ pub struct SentimentBar {
     pub news_posts: i64,
     pub news_total_weighted: f64,
     pub news_weighted_signal: f64,
+    pub primary_disclosure_posts: i64,
+    pub primary_disclosure_total_weighted: f64,
+    pub primary_disclosure_weighted_signal: f64,
+    pub syndicated_news_posts: i64,
+    pub syndicated_news_total_weighted: f64,
+    pub syndicated_news_weighted_signal: f64,
     pub social_posts: i64,
     pub social_total_weighted: f64,
     pub social_weighted_signal: f64,
+    pub stocktwits_native_positive: i64,
+    pub stocktwits_native_negative: i64,
     pub catalyst_posts: i64,
     pub earnings_posts: i64,
     pub ma_posts: i64,
@@ -98,9 +106,29 @@ impl SentimentBar {
             .then_some(self.news_weighted_signal / self.news_total_weighted)
     }
 
+    pub fn primary_disclosure_sentiment(&self) -> Option<f64> {
+        (self.primary_disclosure_total_weighted > 0.0)
+            .then_some(self.primary_disclosure_weighted_signal / self.primary_disclosure_total_weighted)
+    }
+
+    pub fn syndicated_news_sentiment(&self) -> Option<f64> {
+        (self.syndicated_news_total_weighted > 0.0)
+            .then_some(self.syndicated_news_weighted_signal / self.syndicated_news_total_weighted)
+    }
+
     pub fn social_sentiment(&self) -> Option<f64> {
         (self.social_total_weighted > 0.0)
             .then_some(self.social_weighted_signal / self.social_total_weighted)
+    }
+
+    pub fn stocktwits_native_sentiment(&self) -> Option<f64> {
+        let total = self.stocktwits_native_positive + self.stocktwits_native_negative;
+        if total <= 0 {
+            return None;
+        }
+        let val = (self.stocktwits_native_positive - self.stocktwits_native_negative) as f64
+            / (total as f64);
+        val.is_finite().then_some(val)
     }
 }
 
@@ -174,9 +202,15 @@ pub struct EvaluatedBar {
     pub rvol: Option<f64>,
     pub future_ret_3h_pct: Option<f64>,
     pub news_sentiment: Option<f64>,
+    pub primary_disclosure_sentiment: Option<f64>,
+    pub syndicated_news_sentiment: Option<f64>,
     pub social_sentiment: Option<f64>,
     pub news_social_divergence: Option<f64>,
     pub has_news: bool,
+    pub has_primary_disclosure: bool,
+    pub stocktwits_native_sentiment: Option<f64>,
+    pub news_decayed_sentiment: f64,
+    pub news_sentiment_sma: f64,
     pub has_catalyst_topic: bool,
     pub catalyst_post_share: Option<f64>,
     pub earnings_post_share: Option<f64>,
@@ -405,8 +439,12 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
     let mut eff_sizes: Vec<f64> = Vec::with_capacity(total_hours);
     let mut sample_vars: Vec<Option<f64>> = Vec::with_capacity(total_hours);
     let mut news_sent: Vec<Option<f64>> = Vec::with_capacity(total_hours);
+    let mut primary_disc_sent: Vec<Option<f64>> = Vec::with_capacity(total_hours);
+    let mut syndicated_news_sent: Vec<Option<f64>> = Vec::with_capacity(total_hours);
     let mut social_sent: Vec<Option<f64>> = Vec::with_capacity(total_hours);
     let mut has_news: Vec<bool> = Vec::with_capacity(total_hours);
+    let mut has_primary_disc: Vec<bool> = Vec::with_capacity(total_hours);
+    let mut stocktwits_native_sent: Vec<Option<f64>> = Vec::with_capacity(total_hours);
     let mut has_catalyst: Vec<bool> = Vec::with_capacity(total_hours);
     let mut catalyst_shares: Vec<Option<f64>> = Vec::with_capacity(total_hours);
     let mut earnings_shares: Vec<Option<f64>> = Vec::with_capacity(total_hours);
@@ -451,8 +489,12 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             .and_then(|ci| ci.sample_variance);
             sample_vars.push(sv);
             news_sent.push(s.news_sentiment());
+            primary_disc_sent.push(s.primary_disclosure_sentiment());
+            syndicated_news_sent.push(s.syndicated_news_sentiment());
             social_sent.push(s.social_sentiment());
             has_news.push(s.news_posts > 0);
+            has_primary_disc.push(s.primary_disclosure_posts > 0);
+            stocktwits_native_sent.push(s.stocktwits_native_sentiment());
             has_catalyst.push(s.catalyst_posts > 0);
             if count > 0 {
                 let denom = count as f64;
@@ -470,8 +512,12 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             eff_sizes.push(0.0);
             sample_vars.push(None);
             news_sent.push(None);
+            primary_disc_sent.push(None);
+            syndicated_news_sent.push(None);
             social_sent.push(None);
             has_news.push(false);
+            has_primary_disc.push(false);
+            stocktwits_native_sent.push(None);
             has_catalyst.push(false);
             catalyst_shares.push(None);
             earnings_shares.push(None);
@@ -483,6 +529,7 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
 
     let n = times.len();
     let decayed = decayed_sentiment_series(&raw_sentiment, SENTIMENT_HOURLY_DECAY);
+    let news_decayed = decayed_sentiment_series(&news_sent, SENTIMENT_HOURLY_DECAY);
     let decayed_opts: Vec<Option<f64>> = decayed.iter().copied().map(Some).collect();
     let macd_series = compute_sentiment_macd(
         &decayed_opts,
@@ -555,6 +602,9 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
         let sma_start = (i + 1).saturating_sub(SIGNAL_SMA_PERIOD);
         let sma_slice = &decayed[sma_start..=i];
         let sentiment_sma = sma_slice.iter().sum::<f64>() / sma_slice.len() as f64;
+        let news_sma_slice = &news_decayed[sma_start..=i];
+        let news_sentiment_sma =
+            news_sma_slice.iter().sum::<f64>() / news_sma_slice.len() as f64;
 
         // Causal trailing 28d sentiment z-score & buzz z-score (strictly prior hours).
         let sentiment_z_score = raw_sentiment[i]
@@ -781,9 +831,15 @@ pub fn build_symbol_timeline(history: &SymbolHistory, horizon_bars: usize) -> Ve
             rvol,
             future_ret_3h_pct,
             news_sentiment: news_sent[i],
+            primary_disclosure_sentiment: primary_disc_sent[i],
+            syndicated_news_sentiment: syndicated_news_sent[i],
             social_sentiment: social_sent[i],
             news_social_divergence,
             has_news: has_news[i],
+            has_primary_disclosure: has_primary_disc[i],
+            stocktwits_native_sentiment: stocktwits_native_sent[i],
+            news_decayed_sentiment: news_decayed[i],
+            news_sentiment_sma,
             has_catalyst_topic: has_catalyst[i],
             catalyst_post_share: catalyst_shares[i],
             earnings_post_share: earnings_shares[i],
@@ -990,6 +1046,27 @@ mod tests {
             assert_eq!(tl_a[i].resistance, tl_b[i].resistance);
             assert_eq!(tl_a[i].decayed_sentiment, tl_b[i].decayed_sentiment);
             assert_eq!(tl_a[i].sentiment_sma, tl_b[i].sentiment_sma);
+            assert_eq!(
+                tl_a[i].primary_disclosure_sentiment,
+                tl_b[i].primary_disclosure_sentiment
+            );
+            assert_eq!(
+                tl_a[i].syndicated_news_sentiment,
+                tl_b[i].syndicated_news_sentiment
+            );
+            assert_eq!(
+                tl_a[i].has_primary_disclosure,
+                tl_b[i].has_primary_disclosure
+            );
+            assert_eq!(
+                tl_a[i].stocktwits_native_sentiment,
+                tl_b[i].stocktwits_native_sentiment
+            );
+            assert_eq!(
+                tl_a[i].news_decayed_sentiment,
+                tl_b[i].news_decayed_sentiment
+            );
+            assert_eq!(tl_a[i].news_sentiment_sma, tl_b[i].news_sentiment_sma);
             assert_eq!(tl_a[i].sentiment_z_score, tl_b[i].sentiment_z_score);
             assert_eq!(tl_a[i].buzz_z, tl_b[i].buzz_z);
             assert_eq!(tl_a[i].rvol, tl_b[i].rvol);
