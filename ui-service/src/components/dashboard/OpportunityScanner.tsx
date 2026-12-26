@@ -89,6 +89,9 @@ export default function OpportunityScanner({ state }: DashboardDataProps) {
           ...(has("not leading")
             ? [{ key: "non-leading", text: "28d sentiment not leading price (-25% penalty)", active: true, penalty: true }]
             : []),
+          ...(has("crowded")
+            ? [{ key: "crowded-sma", text: "Crowded bullish euphoria (SMA > 0.15, -15% penalty)", active: true, penalty: true }]
+            : []),
         ];
 
         const conformal = correlationData.conformalCalibration;

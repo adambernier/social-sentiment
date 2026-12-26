@@ -672,6 +672,21 @@ pub fn evaluate_all(
             .sum();
         (raw * 10.0).clamp(0.0, 100.0)
     };
+    let v3_score_without_crowded_penalty = |b: &EvaluatedBar| -> f64 {
+        let pct: i32 = b
+            .prod_v3_opportunity
+            .items
+            .iter()
+            .filter(|&&i| i != ChecklistItem::CrowdedSentimentPenalty)
+            .map(|i| i.points_v3_pct())
+            .sum();
+        pct.clamp(0, 100) as f64
+    };
+    let d2_no_crowded_pen =
+        collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
+            let s = v3_score_without_crowded_penalty(b);
+            (s >= 50.0).then_some(s)
+        });
     let t33_lead_pos =
         collect_strategy_outcomes(timelines, eval_start, eval_end, cooldown_bars, |b| {
             let s = v3_score_without_lead_penalty(b);
@@ -814,6 +829,7 @@ pub fn evaluate_all(
         summarize_outcomes("t33+t52:lead10+conf_35", &t33_lead10_conformal_35, v3_hr),
         summarize_outcomes("t33+t52:lead10+conf_25", &t33_lead10_conformal_25, v3_hr),
         summarize_outcomes("t33+t52:pen15+conf_25", &t33_soft15_conformal_25, v3_hr),
+        summarize_outcomes("d2:no_crowded_sma_pen", &d2_no_crowded_pen, v3_hr),
     ];
 
     // 5c. Track 4.4 SEC EDGAR filing-window slices (strictly causal `accepted_at <= bucket_time`)

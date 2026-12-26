@@ -77,6 +77,9 @@ pub const V3_PRE_EARNINGS_GUARD_DAYS: i32 = 3;
 /// sentiment-driven buy setups incur a `-25` pt penalty (`Option B+`).
 pub const V3_MIN_LEAD_CORRELATION: f64 = 0.10;
 
+/// V3 crowded bullish euphoria cutoff (`sentiment_sma > 0.15` incurs `-15` pt penalty).
+pub const V3_CROWDED_SENTIMENT_SMA_THRESHOLD: f64 = 0.15;
+
 /// Discrete opportunity classification tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpportunityClass {
@@ -199,6 +202,7 @@ pub enum ChecklistItem {
     OpeningWhipsawPenalty,
     PreEarningsWindowPenalty,
     NonLeadingSentimentPenalty,
+    CrowdedSentimentPenalty,
 }
 
 impl ChecklistItem {
@@ -213,7 +217,7 @@ impl ChecklistItem {
             Self::NewsSocialConsensus | Self::StrongSentimentShock => 2.0,
             Self::ModerateSentimentShock => 1.0,
             Self::VolumeAbsorption => 1.5,
-            Self::NegativeNewsContradiction => -1.5,
+            Self::NegativeNewsContradiction | Self::CrowdedSentimentPenalty => -1.5,
             Self::LowVixRegimePenalty | Self::OpeningWhipsawPenalty => -1.0,
             Self::PreEarningsWindowPenalty => -2.0,
             Self::NonLeadingSentimentPenalty => -2.5,
@@ -225,7 +229,9 @@ impl ChecklistItem {
         match self {
             Self::PriceNearSupport | Self::BullishSentimentCrossoverPositiveSma => 25,
             Self::PriceApproachingSupport | Self::VolumeAbsorption => 15,
-            Self::PriceNearResistance | Self::NegativeNewsContradiction => -15,
+            Self::PriceNearResistance
+            | Self::NegativeNewsContradiction
+            | Self::CrowdedSentimentPenalty => -15,
             Self::NewsSocialConsensus | Self::StrongSentimentShock => 20,
             Self::BullishSentimentCrossoverNegativeSma
             | Self::UndervaluedRelativeToSector
@@ -274,6 +280,9 @@ impl ChecklistItem {
             Self::PreEarningsWindowPenalty => "Pre-earnings binary event window (<=3d penalty)",
             Self::NonLeadingSentimentPenalty => {
                 "Sentiment not leading price (28d lead r < 0.10 penalty)"
+            }
+            Self::CrowdedSentimentPenalty => {
+                "Crowded bullish euphoria (sentiment SMA > 0.15 penalty)"
             }
         }
     }
@@ -751,11 +760,12 @@ pub struct OpportunityV3Inputs {
 /// - Adds cross-channel News + Social consensus (`+20` / `-15` contradiction penalty).
 /// - Adds 28-day ticker-relative sentiment z-score shocks (`+20` / `+10`).
 /// - Adds hour-of-day relative volume absorption (`RVOL >= 1.2` -> `+15`).
-/// - Applies soft regime penalties (`-10` for `VIX < 18`, `-10` for `09-10 ET`) rather than
-///   hard bans so high-conviction multi-factor setups still fire in calm regimes.
+/// - Applies soft regime penalties (`-10` for `VIX < 18`, `-10` for `09-10 ET`) and
+///   a `-15` crowded bullish euphoria penalty (`sentiment_sma > 0.15`) rather than
+///   hard bans so high-conviction multi-factor setups still fire in calm or crowded regimes.
 pub fn compute_opportunity_v3(inputs: &OpportunityV3Inputs) -> OpportunityResult {
     let mut score_pct: i32 = 0;
-    let mut items = Vec::with_capacity(11);
+    let mut items = Vec::with_capacity(12);
     let mut near_resistance = false;
 
     // 1. Price support & resistance structure (ATR-scaled bands with fixed % fallback)
@@ -888,6 +898,15 @@ pub fn compute_opportunity_v3(inputs: &OpportunityV3Inputs) -> OpportunityResult
             score_pct += item.points_v3_pct();
             items.push(item);
         }
+    }
+
+    // 10. Crowded bullish euphoria guard (`sentiment_sma > 0.15` -> -15 pts)
+    if inputs.sentiment_sma.is_finite()
+        && inputs.sentiment_sma > V3_CROWDED_SENTIMENT_SMA_THRESHOLD
+    {
+        let item = ChecklistItem::CrowdedSentimentPenalty;
+        score_pct += item.points_v3_pct();
+        items.push(item);
     }
 
     let opportunity_pct = score_pct.clamp(0, 100) as f64;
@@ -1341,8 +1360,8 @@ mod tests {
             support: Some(100.0),
             resistance: Some(115.0),
             atr: None,
-            sentiment: 0.2,
-            sentiment_sma: 0.2,
+            sentiment: 0.1,
+            sentiment_sma: 0.1,
             sample_count: 12,
             effective_sample_size: 8.0,
             sample_variance: Some(0.05),
@@ -1367,6 +1386,9 @@ mod tests {
         assert!(!strong
             .items
             .contains(&ChecklistItem::NonLeadingSentimentPenalty));
+        assert!(!strong
+            .items
+            .contains(&ChecklistItem::CrowdedSentimentPenalty));
 
         // Same setup in low-VIX (<18, -10), opening whipsaw (10 ET, -10), pre-earnings (<=3d, -20),
         // and non-leading sentiment (lead_r = 0.04 < 0.10, -25) -> 15
@@ -1375,8 +1397,8 @@ mod tests {
             support: Some(100.0),
             resistance: Some(115.0),
             atr: None,
-            sentiment: 0.2,
-            sentiment_sma: 0.2,
+            sentiment: 0.1,
+            sentiment_sma: 0.1,
             sample_count: 12,
             effective_sample_size: 8.0,
             sample_variance: Some(0.05),
@@ -1434,6 +1456,62 @@ mod tests {
             overbought.strategy_kind,
             OpportunityStrategy::SellCallCreditSpreads
         );
+    }
+
+    #[test]
+    fn v3_applies_crowded_sentiment_sma_penalty_strictly_above_threshold() {
+        let base = OpportunityV3Inputs {
+            price: Some(100.0),
+            support: Some(100.0),
+            resistance: Some(115.0),
+            atr: None,
+            sentiment: 0.15,
+            sentiment_sma: V3_CROWDED_SENTIMENT_SMA_THRESHOLD,
+            sample_count: 12,
+            effective_sample_size: 8.0,
+            sample_variance: Some(0.05),
+            news_sentiment: Some(0.25),
+            social_sentiment: Some(0.30),
+            sentiment_z_score: Some(1.2),
+            rvol: Some(1.4),
+            vix_price: Some(21.0),
+            pe_relative: None,
+            et_hour: Some(13),
+            days_to_earnings: Some(15),
+            trailing_lead_r: Some(0.18),
+        };
+
+        // Exact boundary `0.15` must NOT trigger the penalty
+        let at_bound = compute_opportunity_v3(&base);
+        assert_eq!(at_bound.score, 80.0);
+        assert!(!at_bound
+            .items
+            .contains(&ChecklistItem::CrowdedSentimentPenalty));
+
+        // Strictly above `0.15` incurs -15 pts
+        for sma in [0.151, 0.25] {
+            let crowded = compute_opportunity_v3(&OpportunityV3Inputs {
+                sentiment: sma,
+                sentiment_sma: sma,
+                ..base
+            });
+            assert_eq!(crowded.score, 65.0);
+            assert!(crowded
+                .items
+                .contains(&ChecklistItem::CrowdedSentimentPenalty));
+        }
+
+        // Non-finite values must NOT trigger the penalty
+        for sma in [f64::NAN, f64::INFINITY] {
+            let non_finite = compute_opportunity_v3(&OpportunityV3Inputs {
+                sentiment_sma: sma,
+                ..base
+            });
+            assert_eq!(non_finite.score, 80.0);
+            assert!(!non_finite
+                .items
+                .contains(&ChecklistItem::CrowdedSentimentPenalty));
+        }
     }
 
     #[test]
@@ -2141,7 +2219,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(7)]
     #[kani::stub(sqrt_nonneg, stub_sqrt_nonneg)]
     fn verify_compute_opportunity_v3_core_and_gating() {
         let price = if kani::any() { Some(kani::any()) } else { None };
@@ -2182,7 +2260,7 @@ mod kani_proofs {
         });
 
         assert!(res.score.is_finite() && res.score >= 0.0 && res.score <= 100.0);
-        assert!(res.items.len() <= 4);
+        assert!(res.items.len() <= 5);
         assert_eq!(res.class.is_buy_signal(), res.score >= 50.0);
 
         let low_sample = sample_count < MIN_SENTIMENT_POSTS
@@ -2190,11 +2268,15 @@ mod kani_proofs {
             || effective_sample_size < MIN_EFFECTIVE_SAMPLE_SIZE;
         let mut expected_pct_int: i32 = 0;
         let mut saw_near_resistance = false;
+        let mut saw_crowded = false;
         for &item in &res.items {
             expected_pct_int += item.points_v3_pct();
             assert!(item != ChecklistItem::BullishSentimentDivergence);
             if item == ChecklistItem::PriceNearResistance {
                 saw_near_resistance = true;
+            }
+            if item == ChecklistItem::CrowdedSentimentPenalty {
+                saw_crowded = true;
             }
             if low_sample {
                 assert!(item != ChecklistItem::BullishSentimentCrossoverPositiveSma);
@@ -2202,6 +2284,9 @@ mod kani_proofs {
             }
         }
         assert_eq!(res.score, expected_pct_int.clamp(0, 100) as f64);
+        let expect_crowded =
+            sentiment_sma.is_finite() && sentiment_sma > V3_CROWDED_SENTIMENT_SMA_THRESHOLD;
+        assert_eq!(saw_crowded, expect_crowded);
         if res.class == OpportunityClass::CautionOverbought {
             assert!(saw_near_resistance && res.score < 30.0);
         }
