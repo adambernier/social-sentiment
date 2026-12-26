@@ -7,7 +7,6 @@ fn fixture(provider: &str) -> Value {
     let raw = match provider {
         "bluesky" => include_str!("../../../tests/fixtures/providers/bluesky/cases.json"),
         "stocktwits" => include_str!("../../../tests/fixtures/providers/stocktwits/cases.json"),
-        "reddit" => include_str!("../../../tests/fixtures/providers/reddit/cases.json"),
         "finnhub" => include_str!("../../../tests/fixtures/providers/finnhub/cases.json"),
         "alpaca" => include_str!("../../../tests/fixtures/providers/alpaca/cases.json"),
         _ => panic!("unknown fixture"),
@@ -53,13 +52,12 @@ fn posts(items: Vec<social_news_producer::PendingUnit>) -> Vec<Value> {
 #[test]
 fn social_success_fixtures_match_normalized_oracle() {
     let now = Utc.with_ymd_and_hms(2026, 8, 22, 12, 0, 0).unwrap();
-    for provider in ["bluesky", "stocktwits", "reddit", "finnhub", "alpaca"] {
+    for provider in ["bluesky", "stocktwits", "finnhub", "alpaca"] {
         let case = fixture(provider);
         let payload = body(&case, "success");
         let outcome = match provider {
             "bluesky" => adapters::bluesky::parse(&payload, &symbol(), "Apple", None, now),
             "stocktwits" => adapters::stocktwits::parse(&payload, "AAPL", now),
-            "reddit" => adapters::reddit::parse(&payload, &[symbol()], |_| false, now),
             "finnhub" => adapters::finnhub::parse(&payload, &symbol(), |_| false, now),
             "alpaca" => adapters::alpaca::parse(&payload, &symbol(), |_| false, now),
             _ => unreachable!(),
@@ -76,26 +74,26 @@ fn social_success_fixtures_match_normalized_oracle() {
 #[test]
 fn empty_and_malformed_fixtures_have_explicit_outcomes() {
     let now = Utc.with_ymd_and_hms(2026, 8, 22, 12, 0, 0).unwrap();
-    let case = fixture("reddit");
+    let case = fixture("finnhub");
     assert_eq!(
-        adapters::reddit::parse(&body(&case, "empty"), &[symbol()], |_| false, now).status,
+        adapters::finnhub::parse(&body(&case, "empty"), &symbol(), |_| false, now).status,
         ProviderStatus::NoData
     );
     assert_eq!(
-        adapters::reddit::parse(&body(&case, "malformed"), &[symbol()], |_| false, now).status,
-        ProviderStatus::TransientError
+        adapters::finnhub::parse(&body(&case, "malformed"), &symbol(), |_| false, now).status,
+        ProviderStatus::PermanentError
     );
 }
 
 #[test]
 fn cursor_units_retain_publish_before_commit_boundaries() {
     let now = Utc.with_ymd_and_hms(2026, 8, 22, 12, 0, 0).unwrap();
-    let case = fixture("reddit");
-    let outcome = adapters::reddit::parse(&body(&case, "success"), &[symbol()], |_| false, now);
+    let case = fixture("finnhub");
+    let outcome = adapters::finnhub::parse(&body(&case, "success"), &symbol(), |_| false, now);
     assert_eq!(outcome.items.len(), 2);
     assert_eq!(outcome.items[0].posts.len(), 1);
     assert!(outcome.items[1].posts.is_empty());
-    assert_eq!(outcome.items[1].cursor_key, "empty");
+    assert_eq!(outcome.items[1].cursor_key, "finnhub_702");
 }
 
 #[test]

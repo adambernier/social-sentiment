@@ -43,7 +43,6 @@ def test_recorded_fixture_tree_has_all_sanitized_outcomes():
         "bluesky",
         "finnhub",
         "gdelt",
-        "reddit",
         "stocktwits",
         "taiwan-index",
         "yahoo",
@@ -97,27 +96,6 @@ def test_python_social_oracle_matches_rust_shared_expectations():
         }
         for message in reversed(fixture["responses"]["success"]["body"]["messages"])
     ]
-    assert output == fixture["expected"]
-
-    fixture = load("reddit")
-    output = []
-    for child in fixture["responses"]["success"]["body"]["data"]["children"]:
-        comment = child["data"]
-        body = comment.get("body", "")
-        if not body or not ("apple" in body.lower() or "aapl" in body.lower()):
-            continue
-        output.append(
-            {
-                "id": f"rd_{comment['id']}",
-                "symbol": "AAPL",
-                "platform": "reddit",
-                "text": body.strip()[:2000],
-                "timestamp": datetime.fromtimestamp(
-                    comment["created_utc"], tz=timezone.utc
-                ).isoformat().replace("+00:00", "Z"),
-                "engagement": max(1, int(comment.get("score", 1))),
-            }
-        )
     assert output == fixture["expected"]
 
     for provider, prefix, engagement in (

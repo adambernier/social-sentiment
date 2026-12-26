@@ -15,10 +15,6 @@ name = "producer-stocktwits"
 path = "src/bin/stocktwits.rs"
 
 [[bin]]
-name = "producer-reddit"
-path = "src/bin/reddit.rs"
-
-[[bin]]
 name = "producer-finnhub"
 path = "src/bin/finnhub.rs"
 

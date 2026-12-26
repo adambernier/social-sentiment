@@ -6,7 +6,7 @@ model, stores the results in Postgres, and correlates that sentiment against
 real-time market data to drive a stock-performance dashboard.
 
 ```text
-[Bluesky | Reddit | Stocktwits | News]        [Market data (yfinance)]
+[Bluesky | Stocktwits | News]                 [Market data (yfinance)]
         └────────────┬─────────────┘                     │
                (raw-posts)                                │
                      ▼                                     │
@@ -30,7 +30,6 @@ real-time market data to drive a stock-performance dashboard.
 | Service                 | Role                                                                     |
 | ----------------------- | ------------------------------------------------------------------------ |
 | `bluesky-producer`      | Polls public Bluesky search API for keywords, publishes raw posts        |
-| `reddit-producer`       | Polls Reddit API for symbol mentions, publishes raw posts (`reddit` profile) |
 | `stocktwits-producer`   | Polls Stocktwits API (capturing native Bullish/Bearish self-labels)      |
 | `finnhub-producer`      | Polls Finnhub company news per symbol with publisher & URL metadata      |
 | `alpaca-producer`       | Polls Alpaca market news per symbol with publisher & URL metadata        |
@@ -51,8 +50,8 @@ All three transformer models ship as quantized ONNX in `preprocessing-service/mo
 
 ## Architecture notes
 
-- **Rust backend workspace (`crates/`).** All 11 runtime backend services —
-  the 7 ingestion producers, 3 RabbitMQ workers (`preprocessing`, `sentiment`,
+- **Rust backend workspace (`crates/`).** All 10 runtime backend services —
+  the 6 ingestion producers, 3 RabbitMQ workers (`preprocessing`, `sentiment`,
   `storage`), and the HTTP/WebSocket `api-service` — run as native Rust binaries
   built from `Dockerfile.rust` by default in `docker-compose.yml`.
 - **Formally verified math kernel (`crates/social-sentiment-math`).** Pure,
@@ -81,7 +80,7 @@ Inspired by hockey stat cards, the dashboard features a **Divergent Bar Chart** 
 - **Returns (1Y):** Annual return vs. sector ETF performance.
 
 ### 🧠 Sentiment Engine
-- **Dual-model routing:** Scores social chatter (`bluesky`, `stocktwits`, `reddit`) with quantized ONNX **FinTwitBERT** and financial news (`finnhub`, `alpaca`) with quantized ONNX **FinBERT** (`ProsusAI/finbert`) using `0.7 / 0.3` headline-weighted blending.
+- **Dual-model routing:** Scores social chatter (`bluesky`, `stocktwits`) with quantized ONNX **FinTwitBERT** and financial news (`finnhub`, `alpaca`) with quantized ONNX **FinBERT** (`ProsusAI/finbert`) using `0.7 / 0.3` headline-weighted blending.
 - **Ingestion quality gate:** Suppresses cross-platform near-duplicate syndication (canonical URL hash + 64-bit SimHash within 24h), caps per-author hourly influence (`PREPROCESSING_MAX_AUTHOR_POSTS_PER_HOUR`, default `1`) using privacy-safe hashed author IDs, and extracts entity-targeted clauses for multi-ticker posts.
 - **Live calibration telemetry:** Captures Stocktwits native `Bullish`/`Bearish` self-labels and exposes model agreement rates via `GET /api/stats/calibration`.
 - Automatically calculates **Retail vs. Institutional Divergence** by comparing social media chatter against news headlines.

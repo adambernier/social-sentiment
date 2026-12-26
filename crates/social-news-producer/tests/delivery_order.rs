@@ -30,9 +30,9 @@ async fn cursor_does_not_advance_after_partial_publish_failure() {
     let now = Utc::now();
     let post = |symbol: &str| {
         raw_post(
-            "rd-one".into(),
+            "bsky-one".into(),
             symbol,
-            "reddit",
+            "bluesky",
             "shared comment".into(),
             now,
             1,
@@ -62,7 +62,7 @@ async fn cursor_advances_after_all_confirms() {
         posts: vec![raw_post(
             "one".into(),
             "AAPL",
-            "reddit",
+            "bluesky",
             "comment".into(),
             now,
             1,

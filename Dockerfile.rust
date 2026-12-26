@@ -36,7 +36,7 @@ RUN --mount=type=cache,id=social-sentiment-cargo-registry,target=/usr/local/carg
     && cp target/release/signal-eval /usr/src/app/out/
 
 # Producer dependencies intentionally contain no Python runtime or embedded
-# interpreter. All seven candidates share one build cache and are copied into
+# interpreter. All six candidates share one build cache and are copied into
 # separate, independently promotable runtime targets below.
 FROM rust-source AS producer-builder
 ENV CARGO_BUILD_JOBS=1
@@ -46,7 +46,6 @@ RUN --mount=type=cache,id=social-sentiment-cargo-registry,target=/usr/local/carg
     cargo build --locked --release \
         --bin producer-bluesky \
         --bin producer-stocktwits \
-        --bin producer-reddit \
         --bin producer-finnhub \
         --bin producer-alpaca \
         --bin producer-market \
@@ -102,11 +101,6 @@ FROM runtime-base AS rust-stocktwits-producer
 COPY --from=producer-builder /usr/src/app/out/producer-stocktwits /app/producer-stocktwits
 EXPOSE 8006
 CMD ["/app/producer-stocktwits"]
-
-FROM runtime-base AS rust-reddit-producer
-COPY --from=producer-builder /usr/src/app/out/producer-reddit /app/producer-reddit
-EXPOSE 8005
-CMD ["/app/producer-reddit"]
 
 FROM runtime-base AS rust-finnhub-producer
 COPY --from=producer-builder /usr/src/app/out/producer-finnhub /app/producer-finnhub

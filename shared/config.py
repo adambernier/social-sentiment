@@ -70,11 +70,6 @@ RAW_ARCHIVE_CHALLENGE_ABS_SIGNAL = min(
 # and API contracts; the browser panel also has a build-time flag.
 GLOBAL_CONTEXT_ENABLED = get_env_bool("GLOBAL_CONTEXT_ENABLED", False)
 
-# Reddit Config
-REDDIT_USER_AGENT = get_env(
-    "REDDIT_USER_AGENT", "social-sentiment-rss/0.1 (sentiment dashboard)"
-)
-
 # Finnhub Config (news producer) — free API key from https://finnhub.io
 FINNHUB_API_KEY = get_env("FINNHUB_API_KEY", "")
 

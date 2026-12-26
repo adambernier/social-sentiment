@@ -225,36 +225,6 @@ services:
         condition: service_healthy
       schema-migrate:
         condition: service_completed_successfully
-  reddit-producer:
-    <<: *service-defaults
-    # Disabled by default -- Reddit can 403-block unauthenticated .json 
-    # Re-enable with `docker compose --profile reddit up -d`
-    # if we can get OAuth (oauth.reddit.com) is wired up
-    profiles: ["reddit"]
-    build:
-      context: .
-      dockerfile: Dockerfile.rust
-      target: rust-reddit-producer
-    environment:
-    - RABBITMQ_HOST=rabbitmq
-    - RABBITMQ_USER=${RABBITMQ_USER}
-    - RABBITMQ_PASS=${RABBITMQ_PASS}
-    - DATABASE_DSN=postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
-    - RUST_LOG=${RUST_LOG:-info}
-    - PIPELINE_GIT_COMMIT=${PIPELINE_GIT_COMMIT:-unknown}
-    - REDDIT_USER_AGENT=${REDDIT_USER_AGENT:-social-sentiment-bot/1.0 (DigitalOcean; +github.com/adambernier/social-sentiment)}
-    - REDDIT_PROXY_URL=${REDDIT_PROXY_URL}
-    - REDDIT_POLL_INTERVAL=${REDDIT_POLL_INTERVAL:-900}
-    - REDDIT_MAX_BACKOFF=${REDDIT_MAX_BACKOFF:-3600}
-    - REDDIT_TRANSIENT_RETRY_INTERVAL=${REDDIT_TRANSIENT_RETRY_INTERVAL:-60}
-    - REDDIT_TRANSIENT_RETRY_JITTER=${REDDIT_TRANSIENT_RETRY_JITTER:-15}
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-      postgres:
-        condition: service_healthy
-      schema-migrate:
-        condition: service_completed_successfully
   finnhub-producer:
     <<: *service-defaults
     build:
@@ -321,8 +291,6 @@ services:
     - RABBITMQ_USER=${RABBITMQ_USER}
     - RABBITMQ_PASS=${RABBITMQ_PASS}
     - RUST_LOG=${RUST_LOG:-info}
-    - REDDIT_USER_AGENT=${REDDIT_USER_AGENT:-social-sentiment-bot/1.0 (DigitalOcean; +github.com/adambernier/social-sentiment)}
-    - REDDIT_PROXY_URL=${REDDIT_PROXY_URL}
     - FINNHUB_API_KEY=${FINNHUB_API_KEY:-}
     - OPTIONS_IV_ENABLED=${OPTIONS_IV_ENABLED:-true}
     - OPTIONS_IV_POLL_INTERVAL=${OPTIONS_IV_POLL_INTERVAL:-1800}

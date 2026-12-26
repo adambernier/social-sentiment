@@ -84,7 +84,6 @@ export default function Header({ state, setters, computed }: DashboardDataProps)
         >
           <option value="all">All Sources</option>
           <option value="bluesky">Bluesky</option>
-          <option value="reddit">Reddit</option>
           <option value="stocktwits">Stocktwits</option>
           <option value="finnhub">News Article</option>
           <option value="alpaca">Alpaca News</option>

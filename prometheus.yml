@@ -25,10 +25,6 @@ scrape_configs:
     static_configs:
       - targets: ['alpaca-producer:8003']
 
-  - job_name: 'reddit-producer'
-    static_configs:
-      - targets: ['reddit-producer:8005']
-
   - job_name: 'stocktwits-producer'
     static_configs:
       - targets: ['stocktwits-producer:8006']

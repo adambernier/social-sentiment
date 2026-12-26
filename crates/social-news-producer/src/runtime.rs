@@ -25,18 +25,10 @@ use tracing::{error, info, warn};
 
 use crate::{adapters, publish_then_commit, PendingUnit};
 
-const REDDIT_FEED: &str = "https://www.reddit.com/r/wallstreetbets+stocks+investing+SecurityAnalysis+options+StockMarket+semiconductors+Spacestocks/comments.json?limit=100";
-
-/// Reddit feed URL, overridable via `REDDIT_FEED_URL`; defaults to the production feed.
-fn reddit_feed() -> String {
-    env::var("REDDIT_FEED_URL").unwrap_or_else(|_| REDDIT_FEED.to_owned())
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
     Bluesky,
     Stocktwits,
-    Reddit,
     Finnhub,
     Alpaca,
 }
@@ -46,7 +38,6 @@ impl Provider {
         match self {
             Self::Bluesky => "bluesky",
             Self::Stocktwits => "stocktwits",
-            Self::Reddit => "reddit",
             Self::Finnhub => "finnhub",
             Self::Alpaca => "alpaca",
         }
@@ -56,7 +47,6 @@ impl Provider {
         match self {
             Self::Bluesky => "BLUESKY",
             Self::Stocktwits => "STOCKTWITS",
-            Self::Reddit => "REDDIT",
             Self::Finnhub => "FINNHUB",
             Self::Alpaca => "ALPACA",
         }
@@ -67,7 +57,6 @@ impl Provider {
             Self::Bluesky => 8001,
             Self::Finnhub => 8002,
             Self::Alpaca => 8003,
-            Self::Reddit => 8005,
             Self::Stocktwits => 8006,
         }
     }
@@ -76,7 +65,6 @@ impl Provider {
         let default = match self {
             Self::Bluesky => 30,
             Self::Stocktwits => 60,
-            Self::Reddit => 60,
             Self::Finnhub => 55,
             Self::Alpaca => 150,
         };
@@ -130,7 +118,7 @@ pub async fn run(provider: Provider) -> Result<()> {
         )),
         backoff: PerSymbolBackoff::new(poll_interval, maximum_backoff),
     };
-    let client = build_client(provider)?;
+    let client = build_client()?;
     let (extra_tx, mut extra_rx) = tokio::sync::mpsc::channel::<Vec<RawPost>>(256);
     let earnings_task = if provider == Provider::Finnhub {
         Some(spawn_finnhub_earnings_sync(
@@ -152,9 +140,6 @@ pub async fn run(provider: Provider) -> Result<()> {
         None
     };
     drop(extra_tx);
-    if provider == Provider::Reddit {
-        reddit_startup_drain(&client, &mut state.cursor).await;
-    }
 
     info!(provider = provider.name(), "native producer started");
     let shutdown = shutdown_signal();
@@ -821,10 +806,6 @@ async fn run_session(
                 cycle_backoff = (cycle_backoff * 2).min(maximum_backoff);
                 retry_after.unwrap_or(cycle_backoff).min(maximum_backoff)
             }
-            ProviderStatus::TransientError if provider == Provider::Reddit => {
-                Duration::from_secs(env_u64("REDDIT_TRANSIENT_RETRY_INTERVAL", 60))
-                    .min(poll_interval)
-            }
             _ => {
                 cycle_backoff = poll_interval;
                 poll_interval
@@ -955,21 +936,6 @@ async fn poll(
                 outcomes.push(outcome);
             }
         }
-        Provider::Reddit => {
-            state.limiter.acquire().await;
-            let response = client.get(reddit_feed()).send().await?;
-            outcomes.push(
-                parse_response(response, |bytes| {
-                    adapters::reddit::parse(
-                        bytes,
-                        symbols,
-                        |id| state.cursor.contains_key(&id.to_owned()),
-                        Utc::now(),
-                    )
-                })
-                .await?,
-            );
-        }
         Provider::Finnhub => {
             let today = Utc::now().date_naive();
             let from = today
@@ -1076,31 +1042,6 @@ where
     Ok(parser(&body))
 }
 
-async fn reddit_startup_drain(client: &Client, cursor: &mut BoundedCursor<String, String>) {
-    let result = async {
-        let response = client.get(reddit_feed()).send().await?.error_for_status()?;
-        let value: serde_json::Value = response.json().await?;
-        if let Some(children) = value
-            .pointer("/data/children")
-            .and_then(serde_json::Value::as_array)
-        {
-            for child in children {
-                if let Some(id) = child
-                    .pointer("/data/id")
-                    .and_then(serde_json::Value::as_str)
-                {
-                    cursor.commit(id.to_owned(), id.to_owned());
-                }
-            }
-        }
-        Ok::<(), reqwest::Error>(())
-    }
-    .await;
-    if let Err(error) = result {
-        warn!(%error, "Reddit startup drain failed; continuing");
-    }
-}
-
 fn validate_credentials(provider: Provider) -> Result<()> {
     if provider == Provider::Alpaca
         && (env::var("ALPACA_API_KEY").unwrap_or_default().is_empty()
@@ -1111,25 +1052,8 @@ fn validate_credentials(provider: Provider) -> Result<()> {
     Ok(())
 }
 
-fn build_client(provider: Provider) -> Result<Client> {
-    let mut builder =
-        Client::builder().timeout(Duration::from_secs(if provider == Provider::Reddit {
-            15
-        } else {
-            10
-        }));
-    if provider == Provider::Reddit {
-        builder = builder.user_agent(
-            env::var("REDDIT_USER_AGENT")
-                .unwrap_or_else(|_| "social-sentiment-rss/0.1 (sentiment dashboard)".into()),
-        );
-        if let Ok(proxy) = env::var("REDDIT_PROXY_URL") {
-            if !proxy.is_empty() {
-                builder = builder.proxy(reqwest::Proxy::all(proxy)?);
-            }
-        }
-    }
-    Ok(builder.build()?)
+fn build_client() -> Result<Client> {
+    Ok(Client::builder().timeout(Duration::from_secs(10)).build()?)
 }
 
 fn record_outcome(provider: Provider, status: ProviderStatus) {
