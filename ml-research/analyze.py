@@ -59,6 +59,7 @@ FEATURE_COLUMNS: list[str] = [
     "sec_adverse_8k_7d",
     "trailing_lead_r",
     "trailing_lag_abs_r",
+    "et_hour",
 ]
 
 BINARY_FEATURES: set[str] = {
@@ -80,8 +81,8 @@ MISSING_INDICATOR_FEATURES: set[str] = {
     "trailing_lead_r",
 }
 
-LAMBDA_GRID: tuple[float, ...] = (0.5, 2.0, 10.0, 50.0)
-META_LAMBDA_GRID: tuple[float, ...] = (1.0, 5.0, 20.0, 100.0)
+LAMBDA_GRID: tuple[float, ...] = (0.5, 2.0, 10.0, 50.0, 200.0, 500.0)
+META_LAMBDA_GRID: tuple[float, ...] = (1.0, 5.0, 20.0, 100.0, 300.0, 1000.0)
 
 META_FEATURE_COLUMNS: list[str] = [
     "prod_v3_score",
@@ -97,6 +98,7 @@ META_FEATURE_COLUMNS: list[str] = [
     "earnings_post_share",
     "sec_catalyst_8k_3d",
     "trailing_lead_r",
+    "et_hour",
 ]
 
 COMPACT_VOL_FEATURE_NAMES: list[str] = [
@@ -149,6 +151,7 @@ def parse_features_dataset(rows: list[dict[str, str]]) -> dict[str, Any]:
             "feature_names": list(FEATURE_COLUMNS),
             "quality": np.empty(0, dtype=object),
             "realized_ret_pct": np.empty(0, dtype=np.float64),
+            "excess_ret_pct": np.empty(0, dtype=np.float64),
             "realized_range_pct": np.empty(0, dtype=np.float64),
             "range_vol_ratio": np.empty(0, dtype=np.float64),
             "prod_v3_score": np.empty(0, dtype=np.float64),
@@ -167,6 +170,7 @@ def parse_features_dataset(rows: list[dict[str, str]]) -> dict[str, Any]:
     X = np.full((n, len(FEATURE_COLUMNS)), np.nan, dtype=np.float64)
     quality = np.empty(n, dtype=object)
     realized_ret_pct = np.full(n, np.nan, dtype=np.float64)
+    excess_ret_pct = np.full(n, np.nan, dtype=np.float64)
     realized_range_pct = np.full(n, np.nan, dtype=np.float64)
     range_vol_ratio = np.full(n, np.nan, dtype=np.float64)
     prod_v3_score = np.full(n, np.nan, dtype=np.float64)
@@ -183,6 +187,7 @@ def parse_features_dataset(rows: list[dict[str, str]]) -> dict[str, Any]:
             X[out_i, j] = _parse_float(r.get(col, ""))
         quality[out_i] = (r.get("forward_barrier_quality") or "").strip().lower()
         realized_ret_pct[out_i] = _parse_float(r.get("forward_realized_return_pct", ""))
+        excess_ret_pct[out_i] = _parse_float(r.get("forward_excess_return_pct", ""))
         realized_range_pct[out_i] = _parse_float(r.get("forward_realized_range_pct", ""))
         range_vol_ratio[out_i] = _parse_float(r.get("forward_range_vol_ratio", ""))
         prod_v3_score[out_i] = _parse_float(r.get("prod_v3_score", ""))
@@ -200,6 +205,7 @@ def parse_features_dataset(rows: list[dict[str, str]]) -> dict[str, Any]:
         "feature_names": list(FEATURE_COLUMNS),
         "quality": quality,
         "realized_ret_pct": realized_ret_pct,
+        "excess_ret_pct": excess_ret_pct,
         "realized_range_pct": realized_range_pct,
         "range_vol_ratio": range_vol_ratio,
         "prod_v3_score": prod_v3_score,
@@ -663,6 +669,7 @@ def run_direction_analysis(
     embargo_hours: int = 6,
     n_repeats: int = 20,
     seed: int = 42,
+    ebm_n_jobs: int = 4,
 ) -> dict[str, Any]:
     """Target 1: Predict triple-barrier `good` vs `bad` across all resolved open bars."""
     q = dataset["quality"]
@@ -672,9 +679,14 @@ def run_direction_analysis(
     ts_all = dataset["timestamps_s"][mask]
     res_all = dataset["resolved_s"][mask]
     ret_all = dataset["realized_ret_pct"][mask]
+    ex_full = dataset.get("excess_ret_pct")
+    if ex_full is None or len(ex_full) != len(q):
+        ex_full = np.full(len(q), np.nan, dtype=np.float64)
+    ex_all = ex_full[mask]
     rng_all = dataset["realized_range_pct"][mask]
     v3_score = dataset["prod_v3_score"][mask]
     v3_emit = dataset["prod_v3_emitted"][mask]
+    sym_all = dataset["symbols"][mask]
     feature_names: list[str] = dataset["feature_names"]
 
     n = len(y_all)
@@ -727,6 +739,7 @@ def run_direction_analysis(
                 interactions=3,
                 max_bins=32,
                 random_state=seed,
+                n_jobs=ebm_n_jobs,
             )
             ebm.fit(X_tr, y_all[tr_idx])
             ebm_prob_parts.append(ebm.predict_proba(X_te)[:, 1])
@@ -738,6 +751,8 @@ def run_direction_analysis(
     oos_prob = np.concatenate(oos_prob_parts)
     y_oos = y_all[oos_idx]
     ret_oos = ret_all[oos_idx]
+    ex_oos = ex_all[oos_idx]
+    sym_oos = sym_all[oos_idx]
     v3_oos_score = v3_score[oos_idx]
     v3_oos_emit = v3_emit[oos_idx]
 
@@ -809,6 +824,7 @@ def run_direction_analysis(
             interactions=3,
             max_bins=32,
             random_state=seed,
+            n_jobs=ebm_n_jobs,
         )
         full_ebm.fit(full_prep.transform(X_all), y_all)
         ebm_summary = {
@@ -817,6 +833,40 @@ def run_direction_analysis(
             "log_loss": round(log_loss(y_oos, ebm_probs), 5),
             "top_terms": _extract_ebm_top_terms(full_ebm, full_prep.output_names, top_k=12),
         }
+
+    # Per-symbol OOS breakdown
+    per_symbol_oos: list[dict[str, Any]] = []
+    for sym in sorted({str(s) for s in sym_oos if str(s)}):
+        sm = sym_oos == sym
+        s_y = y_oos[sm]
+        s_p = oos_prob[sm]
+        s_auc = roc_auc_score(s_y, s_p)
+        s_v3_em = sm & v3_oos_emit
+        s_v3_ret = s_v3_em & np.isfinite(ret_oos)
+        s_v3_ex = s_v3_em & np.isfinite(ex_oos)
+        per_symbol_oos.append(
+            {
+                "symbol": sym,
+                "n_oos": int(np.sum(sm)),
+                "base_rate": round(float(np.mean(s_y)), 4),
+                "logistic_auc": round(s_auc, 4) if s_auc is not None else None,
+                "logistic_brier": round(brier_score(s_y, s_p), 5),
+                "v3_emitted_count": int(np.sum(s_v3_em)),
+                "v3_emitted_hit_rate": (
+                    round(float(np.mean(y_oos[s_v3_em])), 4) if int(np.sum(s_v3_em)) > 0 else None
+                ),
+                "v3_emitted_avg_ret_pct": (
+                    round(float(np.mean(ret_oos[s_v3_ret])), 4)
+                    if int(np.sum(s_v3_ret)) > 0
+                    else None
+                ),
+                "v3_emitted_avg_excess_ret_pct": (
+                    round(float(np.mean(ex_oos[s_v3_ex])), 4)
+                    if int(np.sum(s_v3_ex)) > 0
+                    else None
+                ),
+            }
+        )
 
     return {
         "status": "ok",
@@ -864,6 +914,7 @@ def run_direction_analysis(
             ),
         },
         "ebm_oos": ebm_summary,
+        "per_symbol_oos": per_symbol_oos,
         "permutation_importance": perm_importance,
         "coefficients": coefs,
         "binned_curves": _compute_binned_curves(X_all, feature_names, y_all, ret_all, rng_all),
@@ -882,6 +933,7 @@ def _evaluate_volatility_target(
     embargo_hours: int,
     n_repeats: int,
     seed: int,
+    ebm_n_jobs: int = 4,
 ) -> dict[str, Any]:
     n = len(y_all)
     if n < 50:
@@ -930,6 +982,7 @@ def _evaluate_volatility_target(
                 interactions=3,
                 max_bins=32,
                 random_state=seed,
+                n_jobs=ebm_n_jobs,
             )
             ebm.fit(X_tr, y_all[tr_idx])
             ebm_pred_parts.append(ebm.predict(X_te))
@@ -980,6 +1033,7 @@ def _evaluate_volatility_target(
             interactions=3,
             max_bins=32,
             random_state=seed,
+            n_jobs=ebm_n_jobs,
         )
         full_ebm.fit(full_prep.transform(X_all), y_all)
         ebm_summary = {
@@ -1014,6 +1068,7 @@ def run_volatility_analysis(
     embargo_hours: int = 6,
     n_repeats: int = 20,
     seed: int = 42,
+    ebm_n_jobs: int = 4,
 ) -> dict[str, Any]:
     """Target 2: Predict absolute 6h realized range and volatility surprise ratio."""
     feature_names: list[str] = dataset["feature_names"]
@@ -1031,6 +1086,7 @@ def run_volatility_analysis(
         embargo_hours,
         n_repeats,
         seed,
+        ebm_n_jobs=ebm_n_jobs,
     )
 
     ratio_raw = dataset["range_vol_ratio"]
@@ -1047,6 +1103,7 @@ def run_volatility_analysis(
         embargo_hours,
         n_repeats,
         seed + 1,
+        ebm_n_jobs=ebm_n_jobs,
     )
     return {
         "realized_range_pct_log1p": abs_range,
@@ -1573,6 +1630,7 @@ def run_meta_labeling_analysis(
     embargo_hours: int = 6,
     n_repeats: int = 20,
     seed: int = 42,
+    ebm_n_jobs: int = 4,
 ) -> dict[str, Any]:
     """Train a compact meta-labeler exclusively on `prod_v3_score >= candidate_threshold` setups."""
     q = dataset["quality"]
@@ -1680,6 +1738,7 @@ def run_meta_labeling_analysis(
                 interactions=4,
                 max_bins=16,
                 random_state=seed,
+                n_jobs=ebm_n_jobs,
             )
             ebm.fit(X_tr, y_all[tr_idx])
             ebm_tr_probs = ebm.predict_proba(X_tr)[:, 1]
@@ -1857,6 +1916,7 @@ def run_meta_labeling_analysis(
             interactions=4,
             max_bins=16,
             random_state=seed,
+            n_jobs=ebm_n_jobs,
         )
         full_ebm.fit(full_prep.transform(X_meta), y_all)
         ebm_summary = {
@@ -1887,6 +1947,586 @@ def run_meta_labeling_analysis(
         "comparisons": comparisons,
         "permutation_importance": perm_importance,
         "coefficients": coefs,
+    }
+
+
+def run_excess_return_analysis(
+    dataset: dict[str, Any],
+    train_days: int = 42,
+    test_days: int = 14,
+    embargo_hours: int = 6,
+    n_repeats: int = 20,
+    seed: int = 42,
+    ebm_n_jobs: int = 4,
+) -> dict[str, Any]:
+    """Target 3: Purged walk-forward alpha modeling on `forward_excess_return_pct` (vs NQ=F)."""
+    ex_full = dataset.get("excess_ret_pct")
+    if ex_full is None or len(ex_full) == 0:
+        return {"status": "insufficient_data", "n_rows": 0}
+    mask = np.isfinite(ex_full)
+    n = int(np.sum(mask))
+    if n < 50:
+        return {"status": "insufficient_data", "n_rows": n}
+
+    X_all = dataset["X"][mask]
+    y_reg = ex_full[mask]
+    y_cls = (y_reg > 0.0).astype(np.float64)
+    ts_all = dataset["timestamps_s"][mask]
+    res_all = dataset["resolved_s"][mask]
+    v3_score = dataset["prod_v3_score"][mask]
+    v3_emit = dataset["prod_v3_emitted"][mask]
+    feature_names: list[str] = dataset["feature_names"]
+
+    if len(np.unique(y_cls)) < 2:
+        return {"status": "insufficient_data", "n_rows": n}
+
+    folds = build_purged_folds(ts_all, res_all, train_days, test_days, embargo_hours)
+    if not folds:
+        split_idx = int(n * 0.7)
+        val_start = ts_all[split_idx]
+        label_end = np.where(np.isfinite(res_all), res_all, ts_all + embargo_hours * 3600.0)
+        tr_idx = np.flatnonzero((np.arange(n) < split_idx) & (label_end < val_start))
+        te_idx = np.flatnonzero(np.arange(n) >= split_idx)
+        if tr_idx.size < 20 or te_idx.size < 5:
+            return {"status": "insufficient_folds", "n_rows": n}
+        folds = [(tr_idx, te_idx)]
+
+    ebm_available = False
+    try:
+        from interpret.glassbox import (  # type: ignore[import-not-found]
+            ExplainableBoostingClassifier,
+            ExplainableBoostingRegressor,
+        )
+
+        ebm_available = True
+    except ImportError:
+        ExplainableBoostingClassifier = None
+        ExplainableBoostingRegressor = None
+
+    oos_idx_parts: list[np.ndarray] = []
+    oos_prob_parts: list[np.ndarray] = []
+    oos_pred_parts: list[np.ndarray] = []
+    ebm_prob_parts: list[np.ndarray] = []
+    ebm_pred_parts: list[np.ndarray] = []
+    cls_fold_models: list[tuple[FeaturePreprocessor, LinearModel, np.ndarray]] = []
+    cls_lambdas: list[float] = []
+    reg_lambdas: list[float] = []
+
+    for tr_idx, te_idx in folds:
+        if len(np.unique(y_cls[tr_idx])) < 2:
+            continue
+        lam_c = _select_lambda_logistic(X_all[tr_idx], y_cls[tr_idx], ts_all[tr_idx], res_all[tr_idx])
+        lam_r = _select_lambda_ridge(X_all[tr_idx], y_reg[tr_idx], ts_all[tr_idx], res_all[tr_idx])
+        cls_lambdas.append(lam_c)
+        reg_lambdas.append(lam_r)
+        prep = FeaturePreprocessor.fit(X_all[tr_idx], feature_names)
+        X_tr = prep.transform(X_all[tr_idx])
+        X_te = prep.transform(X_all[te_idx])
+        cls_model = fit_l2_logistic(X_tr, y_cls[tr_idx], l2_lambda=lam_c)
+        reg_model = fit_ridge(X_tr, y_reg[tr_idx], l2_lambda=lam_r)
+
+        oos_idx_parts.append(te_idx)
+        oos_prob_parts.append(predict_logistic_proba(cls_model, X_te))
+        oos_pred_parts.append(predict_ridge(reg_model, X_te))
+        cls_fold_models.append((prep, cls_model, te_idx))
+
+        if ebm_available and ExplainableBoostingClassifier is not None and ExplainableBoostingRegressor is not None:
+            ebm_c = ExplainableBoostingClassifier(
+                feature_names=prep.output_names,
+                interactions=3,
+                max_bins=32,
+                random_state=seed,
+                n_jobs=ebm_n_jobs,
+            )
+            ebm_c.fit(X_tr, y_cls[tr_idx])
+            ebm_prob_parts.append(ebm_c.predict_proba(X_te)[:, 1])
+
+            ebm_r = ExplainableBoostingRegressor(
+                feature_names=prep.output_names,
+                interactions=3,
+                max_bins=32,
+                random_state=seed,
+                n_jobs=ebm_n_jobs,
+            )
+            ebm_r.fit(X_tr, y_reg[tr_idx])
+            ebm_pred_parts.append(ebm_r.predict(X_te))
+
+    if not oos_idx_parts:
+        return {"status": "insufficient_folds", "n_rows": n}
+
+    oos_idx = np.concatenate(oos_idx_parts)
+    oos_prob = np.concatenate(oos_prob_parts)
+    oos_pred = np.concatenate(oos_pred_parts)
+    y_cls_oos = y_cls[oos_idx]
+    y_reg_oos = y_reg[oos_idx]
+    v3_oos_score = v3_score[oos_idx]
+    v3_oos_emit = v3_emit[oos_idx]
+
+    base_pos_rate = float(np.mean(y_cls_oos))
+    base_brier = brier_score(y_cls_oos, np.full_like(y_cls_oos, base_pos_rate))
+    model_brier = brier_score(y_cls_oos, oos_prob)
+    model_auc = roc_auc_score(y_cls_oos, oos_prob)
+    decile_cut = float(np.quantile(oos_prob, 0.90))
+    top_mask = oos_prob >= decile_cut
+
+    ridge_r2 = r2_score(y_reg_oos, oos_pred)
+    ridge_sp = spearman_corr(y_reg_oos, oos_pred)
+
+    v3_ge50_mask = np.isfinite(v3_oos_score) & (v3_oos_score >= 50.0)
+
+    rng = np.random.default_rng(seed)
+    perm_importance: list[dict[str, Any]] = []
+    for j, name in enumerate(feature_names):
+        delta_briers: list[float] = []
+        delta_aucs: list[float] = []
+        for _ in range(n_repeats):
+            perm_parts: list[np.ndarray] = []
+            for prep, cls_model, te_idx in cls_fold_models:
+                X_perm = X_all[te_idx].copy()
+                rng.shuffle(X_perm[:, j])
+                perm_parts.append(predict_logistic_proba(cls_model, prep.transform(X_perm)))
+            perm_probs = np.concatenate(perm_parts)
+            delta_briers.append(brier_score(y_cls_oos, perm_probs) - model_brier)
+            if model_auc is not None:
+                p_auc = roc_auc_score(y_cls_oos, perm_probs)
+                if p_auc is not None:
+                    delta_aucs.append(model_auc - p_auc)
+        perm_importance.append(
+            {
+                "feature": name,
+                "delta_brier": round(float(np.mean(delta_briers)), 6),
+                "delta_auc": round(float(np.mean(delta_aucs)), 6) if delta_aucs else None,
+            }
+        )
+    perm_importance.sort(key=lambda d: d["delta_brier"], reverse=True)
+
+    median_lam_c = float(np.median(cls_lambdas))
+    median_lam_r = float(np.median(reg_lambdas))
+    full_prep = FeaturePreprocessor.fit(X_all, feature_names)
+    full_cls = fit_l2_logistic(full_prep.transform(X_all), y_cls, l2_lambda=median_lam_c)
+    coefs = [
+        {
+            "feature": fname,
+            "coef": round(float(c), 4),
+            "odds_ratio_1sd": round(math.exp(float(np.clip(c, -10.0, 10.0))), 4),
+        }
+        for fname, c in zip(full_prep.output_names, full_cls.coef)
+    ]
+    coefs.sort(key=lambda d: abs(d["coef"]), reverse=True)
+
+    ebm_cls_summary: dict[str, Any] | None = None
+    ebm_reg_summary: dict[str, Any] | None = None
+    if ebm_available and ExplainableBoostingClassifier is not None and ebm_prob_parts:
+        ebm_probs = np.concatenate(ebm_prob_parts)
+        full_ebm_c = ExplainableBoostingClassifier(
+            feature_names=full_prep.output_names,
+            interactions=3,
+            max_bins=32,
+            random_state=seed,
+            n_jobs=ebm_n_jobs,
+        )
+        full_ebm_c.fit(full_prep.transform(X_all), y_cls)
+        ebm_cls_summary = {
+            "auc": round(roc_auc_score(y_cls_oos, ebm_probs) or 0.0, 4),
+            "brier": round(brier_score(y_cls_oos, ebm_probs), 5),
+            "log_loss": round(log_loss(y_cls_oos, ebm_probs), 5),
+            "top_terms": _extract_ebm_top_terms(full_ebm_c, full_prep.output_names, top_k=12),
+        }
+    if ebm_available and ExplainableBoostingRegressor is not None and ebm_pred_parts:
+        ebm_preds = np.concatenate(ebm_pred_parts)
+        e_r2 = r2_score(y_reg_oos, ebm_preds)
+        e_sp = spearman_corr(y_reg_oos, ebm_preds)
+        full_ebm_r = ExplainableBoostingRegressor(
+            feature_names=full_prep.output_names,
+            interactions=3,
+            max_bins=32,
+            random_state=seed,
+            n_jobs=ebm_n_jobs,
+        )
+        full_ebm_r.fit(full_prep.transform(X_all), y_reg)
+        ebm_reg_summary = {
+            "r2": round(e_r2, 4) if e_r2 is not None else None,
+            "spearman": round(e_sp, 4) if e_sp is not None else None,
+            "mae": round(float(np.mean(np.abs(y_reg_oos - ebm_preds))), 5),
+            "top_terms": _extract_ebm_top_terms(full_ebm_r, full_prep.output_names, top_k=12),
+        }
+
+    return {
+        "status": "ok",
+        "n_rows": n,
+        "n_oos": int(len(oos_idx)),
+        "n_folds": len(cls_fold_models),
+        "median_lambda_cls": median_lam_c,
+        "median_lambda_reg": median_lam_r,
+        "base_pos_rate": round(base_pos_rate, 4),
+        "baseline_brier": round(base_brier, 5),
+        "base_mean_excess_ret_pct": round(float(np.mean(y_reg_oos)), 4),
+        "logistic_oos": {
+            "auc": round(model_auc, 4) if model_auc is not None else None,
+            "brier": round(model_brier, 5),
+            "brier_skill": round(1.0 - model_brier / base_brier, 4) if base_brier > 0 else None,
+            "top_decile_count": int(np.sum(top_mask)),
+            "top_decile_pos_rate": round(float(np.mean(y_cls_oos[top_mask])), 4),
+            "top_decile_mean_excess_ret_pct": round(float(np.mean(y_reg_oos[top_mask])), 4),
+        },
+        "ridge_oos": {
+            "r2": round(ridge_r2, 4) if ridge_r2 is not None else None,
+            "spearman": round(ridge_sp, 4) if ridge_sp is not None else None,
+            "mae": round(float(np.mean(np.abs(y_reg_oos - oos_pred))), 5),
+        },
+        "prod_v3_oos": {
+            "score_ge_50_count": int(np.sum(v3_ge50_mask)),
+            "score_ge_50_pos_rate": (
+                round(float(np.mean(y_cls_oos[v3_ge50_mask])), 4)
+                if int(np.sum(v3_ge50_mask)) > 0
+                else None
+            ),
+            "score_ge_50_mean_excess_ret_pct": (
+                round(float(np.mean(y_reg_oos[v3_ge50_mask])), 4)
+                if int(np.sum(v3_ge50_mask)) > 0
+                else None
+            ),
+            "emitted_count": int(np.sum(v3_oos_emit)),
+            "emitted_pos_rate": (
+                round(float(np.mean(y_cls_oos[v3_oos_emit])), 4)
+                if int(np.sum(v3_oos_emit)) > 0
+                else None
+            ),
+            "emitted_mean_excess_ret_pct": (
+                round(float(np.mean(y_reg_oos[v3_oos_emit])), 4)
+                if int(np.sum(v3_oos_emit)) > 0
+                else None
+            ),
+        },
+        "ebm_cls_oos": ebm_cls_summary,
+        "ebm_reg_oos": ebm_reg_summary,
+        "permutation_importance": perm_importance,
+        "coefficients": coefs,
+    }
+
+
+def run_loso_validation(
+    dataset: dict[str, Any],
+    n_repeats: int = 10,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Leave-One-Symbol-Out (LOSO) CV separating cross-symbol drivers from ticker proxies."""
+    feature_names: list[str] = dataset["feature_names"]
+    symbols = dataset["symbols"]
+    q = dataset["quality"]
+    dir_mask = (q == "good") | (q == "bad")
+
+    dir_syms = sorted(
+        sym
+        for sym in {str(s) for s in symbols[dir_mask] if str(s)}
+        if int(np.sum(dir_mask & (symbols == sym))) >= 20
+    )
+    if len(dir_syms) < 3:
+        return {"status": "insufficient_symbols", "n_symbols": len(dir_syms)}
+
+    # Direction LOSO
+    dir_X = dataset["X"][dir_mask]
+    dir_y = (q[dir_mask] == "good").astype(np.float64)
+    dir_ts = dataset["timestamps_s"][dir_mask]
+    dir_res = dataset["resolved_s"][dir_mask]
+    dir_s = symbols[dir_mask]
+
+    d_oos_idx_parts: list[np.ndarray] = []
+    d_oos_prob_parts: list[np.ndarray] = []
+    d_fold_models: list[tuple[FeaturePreprocessor, LinearModel, np.ndarray]] = []
+    d_lambdas: list[float] = []
+    dir_by_sym: dict[str, dict[str, Any]] = {}
+
+    for sym in dir_syms:
+        te_idx = np.flatnonzero(dir_s == sym)
+        tr_idx = np.flatnonzero(dir_s != sym)
+        if tr_idx.size < 20 or len(np.unique(dir_y[tr_idx])) < 2:
+            continue
+        lam = _select_lambda_logistic(dir_X[tr_idx], dir_y[tr_idx], dir_ts[tr_idx], dir_res[tr_idx])
+        d_lambdas.append(lam)
+        prep = FeaturePreprocessor.fit(dir_X[tr_idx], feature_names)
+        model = fit_l2_logistic(prep.transform(dir_X[tr_idx]), dir_y[tr_idx], l2_lambda=lam)
+        probs = predict_logistic_proba(model, prep.transform(dir_X[te_idx]))
+
+        d_oos_idx_parts.append(te_idx)
+        d_oos_prob_parts.append(probs)
+        d_fold_models.append((prep, model, te_idx))
+        s_auc = roc_auc_score(dir_y[te_idx], probs)
+        dir_by_sym[sym] = {
+            "n": int(te_idx.size),
+            "base_rate": round(float(np.mean(dir_y[te_idx])), 4),
+            "auc": round(s_auc, 4) if s_auc is not None else None,
+            "brier": round(brier_score(dir_y[te_idx], probs), 5),
+        }
+
+    dir_result: dict[str, Any] = {"status": "insufficient_symbols", "n_symbols": len(dir_by_sym)}
+    if d_oos_idx_parts:
+        d_oos_idx = np.concatenate(d_oos_idx_parts)
+        d_oos_prob = np.concatenate(d_oos_prob_parts)
+        d_y_oos = dir_y[d_oos_idx]
+        d_base_rate = float(np.mean(d_y_oos))
+        d_base_brier = brier_score(d_y_oos, np.full_like(d_y_oos, d_base_rate))
+        d_brier = brier_score(d_y_oos, d_oos_prob)
+        d_auc = roc_auc_score(d_y_oos, d_oos_prob)
+
+        rng = np.random.default_rng(seed)
+        d_perm: list[dict[str, Any]] = []
+        for j, name in enumerate(feature_names):
+            delta_briers: list[float] = []
+            delta_aucs: list[float] = []
+            for _ in range(n_repeats):
+                p_parts: list[np.ndarray] = []
+                for prep, model, te_idx in d_fold_models:
+                    X_perm = dir_X[te_idx].copy()
+                    rng.shuffle(X_perm[:, j])
+                    p_parts.append(predict_logistic_proba(model, prep.transform(X_perm)))
+                p_all = np.concatenate(p_parts)
+                delta_briers.append(brier_score(d_y_oos, p_all) - d_brier)
+                if d_auc is not None:
+                    pa = roc_auc_score(d_y_oos, p_all)
+                    if pa is not None:
+                        delta_aucs.append(d_auc - pa)
+            d_perm.append(
+                {
+                    "feature": name,
+                    "delta_brier": round(float(np.mean(delta_briers)), 6),
+                    "delta_auc": round(float(np.mean(delta_aucs)), 6) if delta_aucs else None,
+                }
+            )
+        d_perm.sort(key=lambda d: d["delta_brier"], reverse=True)
+        dir_result = {
+            "status": "ok",
+            "n_symbols": len(d_fold_models),
+            "n_oos": int(len(d_oos_idx)),
+            "median_lambda": float(np.median(d_lambdas)),
+            "base_rate": round(d_base_rate, 4),
+            "baseline_brier": round(d_base_brier, 5),
+            "loso_oos": {
+                "auc": round(d_auc, 4) if d_auc is not None else None,
+                "brier": round(d_brier, 5),
+                "brier_skill": round(1.0 - d_brier / d_base_brier, 4) if d_base_brier > 0 else None,
+            },
+            "permutation_importance": d_perm,
+        }
+
+    # Volatility LOSO (log1p realized range %)
+    range_raw = dataset["realized_range_pct"]
+    vol_mask = np.isfinite(range_raw) & (range_raw >= 0.0)
+    vol_syms = sorted(
+        sym
+        for sym in {str(s) for s in symbols[vol_mask] if str(s)}
+        if int(np.sum(vol_mask & (symbols == sym))) >= 20
+    )
+    vol_by_sym: dict[str, dict[str, Any]] = {}
+    vol_result: dict[str, Any] = {"status": "insufficient_symbols", "n_symbols": len(vol_syms)}
+    if len(vol_syms) >= 3:
+        vol_X = dataset["X"][vol_mask]
+        vol_y = np.log1p(range_raw[vol_mask])
+        vol_ts = dataset["timestamps_s"][vol_mask]
+        vol_res = dataset["resolved_s"][vol_mask]
+        vol_s = symbols[vol_mask]
+
+        v_oos_idx_parts: list[np.ndarray] = []
+        v_oos_pred_parts: list[np.ndarray] = []
+        v_fold_models: list[tuple[FeaturePreprocessor, LinearModel, np.ndarray]] = []
+        v_lambdas: list[float] = []
+
+        for sym in vol_syms:
+            te_idx = np.flatnonzero(vol_s == sym)
+            tr_idx = np.flatnonzero(vol_s != sym)
+            if tr_idx.size < 20:
+                continue
+            lam = _select_lambda_ridge(vol_X[tr_idx], vol_y[tr_idx], vol_ts[tr_idx], vol_res[tr_idx])
+            v_lambdas.append(lam)
+            prep = FeaturePreprocessor.fit(vol_X[tr_idx], feature_names)
+            model = fit_ridge(prep.transform(vol_X[tr_idx]), vol_y[tr_idx], l2_lambda=lam)
+            preds = predict_ridge(model, prep.transform(vol_X[te_idx]))
+
+            v_oos_idx_parts.append(te_idx)
+            v_oos_pred_parts.append(preds)
+            v_fold_models.append((prep, model, te_idx))
+            s_r2 = r2_score(vol_y[te_idx], preds)
+            s_sp = spearman_corr(vol_y[te_idx], preds)
+            vol_by_sym[sym] = {
+                "vol_r2": round(s_r2, 4) if s_r2 is not None else None,
+                "vol_spearman": round(s_sp, 4) if s_sp is not None else None,
+            }
+
+        if v_oos_idx_parts:
+            v_oos_idx = np.concatenate(v_oos_idx_parts)
+            v_oos_pred = np.concatenate(v_oos_pred_parts)
+            v_y_oos = vol_y[v_oos_idx]
+            v_r2 = r2_score(v_y_oos, v_oos_pred)
+            v_mae = float(np.mean(np.abs(v_y_oos - v_oos_pred)))
+            v_sp = spearman_corr(v_y_oos, v_oos_pred)
+
+            rng_v = np.random.default_rng(seed + 1)
+            v_perm: list[dict[str, Any]] = []
+            for j, name in enumerate(feature_names):
+                delta_r2s: list[float] = []
+                for _ in range(n_repeats):
+                    p_parts = []
+                    for prep, model, te_idx in v_fold_models:
+                        X_perm = vol_X[te_idx].copy()
+                        rng_v.shuffle(X_perm[:, j])
+                        p_parts.append(predict_ridge(model, prep.transform(X_perm)))
+                    p_all = np.concatenate(p_parts)
+                    p_r2 = r2_score(v_y_oos, p_all)
+                    if v_r2 is not None and p_r2 is not None:
+                        delta_r2s.append(v_r2 - p_r2)
+                v_perm.append(
+                    {
+                        "feature": name,
+                        "delta_r2": round(float(np.mean(delta_r2s)), 6) if delta_r2s else None,
+                    }
+                )
+            v_perm.sort(
+                key=lambda d: d["delta_r2"] if d["delta_r2"] is not None else -math.inf,
+                reverse=True,
+            )
+            vol_result = {
+                "status": "ok",
+                "n_symbols": len(v_fold_models),
+                "n_oos": int(len(v_oos_idx)),
+                "median_lambda": float(np.median(v_lambdas)),
+                "loso_oos": {
+                    "r2": round(v_r2, 4) if v_r2 is not None else None,
+                    "mae": round(v_mae, 5),
+                    "spearman": round(v_sp, 4) if v_sp is not None else None,
+                },
+                "permutation_importance": v_perm,
+            }
+
+    all_syms = sorted(set(dir_by_sym.keys()) | set(vol_by_sym.keys()))
+    per_symbol: list[dict[str, Any]] = []
+    for sym in all_syms:
+        d_info = dir_by_sym.get(sym, {})
+        v_info = vol_by_sym.get(sym, {})
+        per_symbol.append(
+            {
+                "symbol": sym,
+                "n": d_info.get("n", 0),
+                "base_rate": d_info.get("base_rate"),
+                "auc": d_info.get("auc"),
+                "brier": d_info.get("brier"),
+                "vol_r2": v_info.get("vol_r2"),
+                "vol_spearman": v_info.get("vol_spearman"),
+            }
+        )
+
+    return {
+        "status": "ok",
+        "direction": dir_result,
+        "volatility": vol_result,
+        "per_symbol": per_symbol,
+    }
+
+
+def _summarize_hypothesis_slice(
+    label: str,
+    mask: np.ndarray,
+    y_good: np.ndarray,
+    ret_pct: np.ndarray,
+    ex_pct: np.ndarray,
+    ts_s: np.ndarray,
+    res_s: np.ndarray,
+) -> dict[str, Any]:
+    cnt = int(np.sum(mask))
+    if cnt == 0:
+        return {
+            "slice": label,
+            "count": 0,
+            "hit_rate": None,
+            "avg_return_pct": None,
+            "avg_excess_return_pct": None,
+            "profit_factor": None,
+            "portfolio": simulate_paper_portfolio_py(np.empty(0), np.empty(0), np.empty(0)),
+        }
+    r_sub = ret_pct[mask]
+    r_fin = r_sub[np.isfinite(r_sub)]
+    ex_sub = ex_pct[mask]
+    ex_fin = ex_sub[np.isfinite(ex_sub)]
+    gross_win = float(np.sum(r_fin[r_fin > 0.0]))
+    gross_loss = float(np.sum(-r_fin[r_fin < 0.0]))
+    pf = (gross_win / gross_loss) if gross_loss > 0.0 else None
+    portfolio = simulate_paper_portfolio_py(ts_s[mask], res_s[mask], r_sub)
+    return {
+        "slice": label,
+        "count": cnt,
+        "hit_rate": round(float(np.mean(y_good[mask])), 4),
+        "avg_return_pct": round(float(np.mean(r_fin)), 4) if r_fin.size > 0 else None,
+        "avg_excess_return_pct": round(float(np.mean(ex_fin)), 4) if ex_fin.size > 0 else None,
+        "profit_factor": round(pf, 3) if pf is not None else None,
+        "portfolio": portfolio,
+    }
+
+
+def run_hypothesis_slices(
+    dataset: dict[str, Any], cooldown_bars: int = 4
+) -> dict[str, Any]:
+    """Evaluate crowded-euphoria (`sentiment_sma`) and flat-tape (`|future_ret_3h_pct|`) hypotheses."""
+    q = dataset["quality"]
+    n = len(q)
+    if n == 0:
+        return {"status": "no_data", "pools": {}}
+
+    resolved = (q == "good") | (q == "bad")
+    y_good = (q == "good").astype(np.float64)
+    ret_pct = dataset["realized_ret_pct"]
+    ex_pct = dataset.get("excess_ret_pct")
+    if ex_pct is None or len(ex_pct) != n:
+        ex_pct = np.full(n, np.nan, dtype=np.float64)
+    ts_s = dataset["timestamps_s"]
+    res_s = dataset["resolved_s"]
+    v3_score = dataset["prod_v3_score"]
+    v3_emit = dataset["prod_v3_emitted"]
+    symbols = dataset["symbols"]
+    bidx = dataset.get("symbol_bar_index")
+    if bidx is None or len(bidx) != n:
+        bidx = np.arange(n, dtype=np.int64)
+
+    feat_idx = {name: j for j, name in enumerate(dataset["feature_names"])}
+    sma = dataset["X"][:, feat_idx["sentiment_sma"]]
+    fut3h = dataset["X"][:, feat_idx["future_ret_3h_pct"]]
+
+    sma_fin = np.isfinite(sma)
+    fut_fin = np.isfinite(fut3h)
+    slice_defs: list[tuple[str, np.ndarray]] = [
+        ("ALL", np.ones(n, dtype=bool)),
+        ("sma <= 0.15", sma_fin & (sma <= 0.15)),
+        ("sma > 0.15", sma_fin & (sma > 0.15)),
+        ("sma <= 0.20", sma_fin & (sma <= 0.20)),
+        ("sma > 0.20", sma_fin & (sma > 0.20)),
+        ("|fut3h| >= 0.15%", fut_fin & (np.abs(fut3h) >= 0.15)),
+        ("|fut3h| < 0.15%", fut_fin & (np.abs(fut3h) < 0.15)),
+        ("sma <= 0.15 & |fut3h| >= 0.15%", sma_fin & (sma <= 0.15) & fut_fin & (np.abs(fut3h) >= 0.15)),
+    ]
+
+    v3_ge50_cd = apply_per_symbol_cooldown(
+        symbols, bidx, resolved & np.isfinite(v3_score) & (v3_score >= 50.0), cooldown_bars
+    )
+    v3_ge35_cd = apply_per_symbol_cooldown(
+        symbols, bidx, resolved & np.isfinite(v3_score) & (v3_score >= 35.0), cooldown_bars
+    )
+
+    pools_def = [
+        ("v3>=50 (emitted)", resolved & v3_emit),
+        ("v3>=50 (all, cooldown)", v3_ge50_cd),
+        ("v3>=35 (all, cooldown)", v3_ge35_cd),
+    ]
+    pools: dict[str, list[dict[str, Any]]] = {}
+    for pool_name, pool_mask in pools_def:
+        pools[pool_name] = [
+            _summarize_hypothesis_slice(
+                s_label, pool_mask & s_mask, y_good, ret_pct, ex_pct, ts_s, res_s
+            )
+            for s_label, s_mask in slice_defs
+        ]
+
+    return {
+        "status": "ok",
+        "cooldown_bars": cooldown_bars,
+        "pools": pools,
     }
 
 
@@ -1951,6 +2591,30 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         )
         for item in d["coefficients"][:12]:
             lines.append(f"| `{item['feature']}` | {item['coef']:+.4f} | {item['odds_ratio_1sd']:.3f}× |")
+
+        if d.get("per_symbol_oos"):
+            lines.extend(
+                [
+                    "",
+                    "### Per-Symbol OOS Breakdown",
+                    "",
+                    "| Symbol | n (OOS) | Base Hit | Log AUC | Log Brier | v3 Em (n) | v3 Hit | v3 AvgRet | v3 ExNQ=F |",
+                    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                ]
+            )
+            for row in d["per_symbol_oos"]:
+                auc_s = f"{row['logistic_auc']:.3f}" if row["logistic_auc"] is not None else "—"
+                v3h_s = f"{row['v3_emitted_hit_rate']:.1%}" if row["v3_emitted_hit_rate"] is not None else "—"
+                v3r_s = f"{row['v3_emitted_avg_ret_pct']:+.2f}%" if row["v3_emitted_avg_ret_pct"] is not None else "—"
+                v3e_s = (
+                    f"{row['v3_emitted_avg_excess_ret_pct']:+.2f}%"
+                    if row["v3_emitted_avg_excess_ret_pct"] is not None
+                    else "—"
+                )
+                lines.append(
+                    f"| `{row['symbol']}` | {row['n_oos']} | {row['base_rate']:.1%} | {auc_s} | "
+                    f"{row['logistic_brier']:.4f} | {row['v3_emitted_count']} | {v3h_s} | {v3r_s} | {v3e_s} |"
+                )
 
     lines.extend(["", "## 2. Volatility Models (Purged Walk-Forward Ridge)", ""])
     for key, title in (
@@ -2114,6 +2778,154 @@ def render_markdown_report(report: dict[str, Any]) -> str:
                     lines.append(f"| `{item['term']}` | {item['importance']:.5f} |")
             lines.append("")
 
+    ex = report.get("excess_return")
+    if ex:
+        lines.extend(["## 5. Excess Return Alpha Model (`forward_excess_return_pct` vs `NQ=F`)", ""])
+        if ex.get("status") != "ok":
+            lines.append(f"- Status: `{ex.get('status')}` (rows: {ex.get('n_rows', 0)})")
+        else:
+            elo = ex["logistic_oos"]
+            ero = ex["ridge_oos"]
+            ev3 = ex["prod_v3_oos"]
+            lines.extend(
+                [
+                    f"- Bars: **{ex['n_rows']}** ({ex['n_oos']} OOS across **{ex['n_folds']}** folds, median `lambda_cls={ex['median_lambda_cls']}`, `lambda_reg={ex['median_lambda_reg']}`)",
+                    f"- OOS baseline: positive rate **{ex['base_pos_rate']:.1%}**, mean excess ret `{ex['base_mean_excess_ret_pct']:+.4f}%` (Brier `{ex['baseline_brier']}`)",
+                    f"- L2 Logistic (`>0%`): AUC **{elo['auc']}**, Brier `{elo['brier']}` (skill `{elo['brier_skill']}`), top decile (n={elo['top_decile_count']}) pos `{elo['top_decile_pos_rate']:.1%}`, mean ex `{elo['top_decile_mean_excess_ret_pct']:+.4f}%`",
+                    f"- Ridge Regression: R² **{ero['r2']}**, Spearman `{ero['spearman']}`, MAE `{ero['mae']}`",
+                    f"- Production `v3 >= 50` (n={ev3['score_ge_50_count']}): pos `{ev3['score_ge_50_pos_rate']}`, mean ex `{ev3['score_ge_50_mean_excess_ret_pct']}%` (emitted n={ev3['emitted_count']}: pos `{ev3['emitted_pos_rate']}`, mean ex `{ev3['emitted_mean_excess_ret_pct']}%`)",
+                ]
+            )
+            if ex.get("ebm_cls_oos"):
+                ec = ex["ebm_cls_oos"]
+                lines.append(
+                    f"- EBM Classifier (`>0%`): AUC **{ec['auc']}**, Brier `{ec['brier']}`, Log-Loss `{ec['log_loss']}`"
+                )
+            if ex.get("ebm_reg_oos"):
+                er = ex["ebm_reg_oos"]
+                lines.append(
+                    f"- EBM Regressor: R² **{er['r2']}**, Spearman `{er['spearman']}`, MAE `{er['mae']}`"
+                )
+            lines.extend(
+                [
+                    "",
+                    "### Top Excess-Return Drivers (OOS Permutation Importance)",
+                    "",
+                    "| Feature | ΔBrier | ΔAUC |",
+                    "| --- | ---: | ---: |",
+                ]
+            )
+            for item in ex["permutation_importance"][:12]:
+                dauc = f"{item['delta_auc']:+.6f}" if item["delta_auc"] is not None else "—"
+                lines.append(f"| `{item['feature']}` | {item['delta_brier']:+.6f} | {dauc} |")
+            if ex.get("ebm_cls_oos") and ex["ebm_cls_oos"].get("top_terms"):
+                lines.extend(
+                    [
+                        "",
+                        "### Top Excess-Return EBM Terms / Interactions",
+                        "",
+                        "| Term | Importance |",
+                        "| --- | ---: |",
+                    ]
+                )
+                for item in ex["ebm_cls_oos"]["top_terms"][:10]:
+                    lines.append(f"| `{item['term']}` | {item['importance']:.5f} |")
+        lines.append("")
+
+    loso = report.get("loso")
+    if loso:
+        lines.extend(["## 6. Leave-One-Symbol-Out (LOSO) Generalization", ""])
+        if loso.get("status") != "ok":
+            lines.append(f"- Status: `{loso.get('status')}` (symbols: {loso.get('n_symbols', 0)})")
+        else:
+            ld = loso.get("direction", {})
+            lv = loso.get("volatility", {})
+            if ld.get("status") == "ok":
+                ldo = ld["loso_oos"]
+                lines.append(
+                    f"- Direction LOSO (**{ld['n_symbols']}** symbols, {ld['n_oos']} rows, median `lambda={ld['median_lambda']}`): AUC **{ldo['auc']}**, Brier `{ldo['brier']}` (skill `{ldo['brier_skill']}`, base rate `{ld['base_rate']:.1%}`)"
+                )
+            if lv.get("status") == "ok":
+                lvo = lv["loso_oos"]
+                lines.append(
+                    f"- Volatility LOSO (**{lv['n_symbols']}** symbols, {lv['n_oos']} rows, median `lambda={lv['median_lambda']}`): R² **{lvo['r2']}**, MAE `{lvo['mae']}`, Spearman `{lvo['spearman']}`"
+                )
+            if loso.get("per_symbol"):
+                lines.extend(
+                    [
+                        "",
+                        "### Per-Symbol Held-Out Performance",
+                        "",
+                        "| Symbol | n | Base Hit | Dir AUC | Dir Brier | Vol R² | Vol Spearman |",
+                        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+                    ]
+                )
+                for row in loso["per_symbol"]:
+                    bh = f"{row['base_rate']:.1%}" if row["base_rate"] is not None else "—"
+                    au = f"{row['auc']:.3f}" if row["auc"] is not None else "—"
+                    br = f"{row['brier']:.4f}" if row["brier"] is not None else "—"
+                    vr = f"{row['vol_r2']:.3f}" if row["vol_r2"] is not None else "—"
+                    vs = f"{row['vol_spearman']:.3f}" if row["vol_spearman"] is not None else "—"
+                    lines.append(f"| `{row['symbol']}` | {row['n']} | {bh} | {au} | {br} | {vr} | {vs} |")
+            if ld.get("status") == "ok" and ld.get("permutation_importance"):
+                lines.extend(
+                    [
+                        "",
+                        "### Top Direction LOSO Survivors (Cross-Symbol Permutation Importance)",
+                        "",
+                        "| Feature | ΔBrier | ΔAUC |",
+                        "| --- | ---: | ---: |",
+                    ]
+                )
+                for item in ld["permutation_importance"][:12]:
+                    dauc = f"{item['delta_auc']:+.6f}" if item["delta_auc"] is not None else "—"
+                    lines.append(f"| `{item['feature']}` | {item['delta_brier']:+.6f} | {dauc} |")
+            if lv.get("status") == "ok" and lv.get("permutation_importance"):
+                lines.extend(
+                    [
+                        "",
+                        "### Top Volatility LOSO Survivors",
+                        "",
+                        "| Feature | ΔR² |",
+                        "| --- | ---: |",
+                    ]
+                )
+                for item in lv["permutation_importance"][:10]:
+                    dr2 = f"{item['delta_r2']:+.6f}" if item["delta_r2"] is not None else "—"
+                    lines.append(f"| `{item['feature']}` | {dr2} |")
+        lines.append("")
+
+    hyps = report.get("hypothesis_slices")
+    if hyps and hyps.get("status") == "ok":
+        lines.extend(
+            [
+                f"## 7. Hypothesis Slices (`sentiment_sma` Crowding & `|future_ret_3h_pct|` Flat Tape, cooldown `{hyps.get('cooldown_bars', 4)}h`)",
+                "",
+            ]
+        )
+        for pool_name, slices in hyps.get("pools", {}).items():
+            lines.extend(
+                [
+                    f"### Pool: `{pool_name}`",
+                    "",
+                    "| Slice | n | Hit% | AvgRet | ExNQ=F | PF | Equity | Port Ret | MaxDD | NetPF |",
+                    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                ]
+            )
+            for c in slices:
+                hr = f"{c['hit_rate']:.1%}" if c["hit_rate"] is not None else "—"
+                ar = f"{c['avg_return_pct']:+.2f}%" if c["avg_return_pct"] is not None else "—"
+                ex_s = f"{c['avg_excess_return_pct']:+.2f}%" if c["avg_excess_return_pct"] is not None else "—"
+                pf = f"{c['profit_factor']:.2f}" if c["profit_factor"] is not None else "—"
+                port = c["portfolio"]
+                npf = f"{port['net_profit_factor']:.2f}" if port["net_profit_factor"] is not None else "—"
+                lines.append(
+                    f"| `{c['slice']}` | {c['count']} | {hr} | {ar} | {ex_s} | {pf} | "
+                    f"${port['final_equity']:,.0f} | {port['total_return_pct']:+.2f}% | "
+                    f"{port['max_drawdown_pct']:.2f}% | {npf} |"
+                )
+            lines.append("")
+
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -2129,6 +2941,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--repeats", type=int, default=20, help="Permutation importance repeats (default: 20)")
     parser.add_argument("--meta-threshold", type=float, default=35.0, help="Minimum prod_v3_score for meta-labeling candidate pool (default: 35.0)")
     parser.add_argument("--cooldown-bars", type=int, default=4, help="Per-symbol open-bar cooldown for meta-labeling comparisons (default: 4)")
+    parser.add_argument("--ebm-jobs", type=int, default=4, help="Parallel worker jobs for optional interpret EBM fitting (default: 4)")
     parser.add_argument("--report-out", type=Path, default=None, help="Write Markdown report to this path")
     parser.add_argument("--json-out", type=Path, default=None, help="Write full JSON report to this path")
     parser.add_argument("--export-vol-weights", type=Path, default=None, help="Write compact 8-feature volatility model JSON for Rust api-service")
@@ -2140,6 +2953,10 @@ def main(argv: list[str] | None = None) -> int:
     feature_rows = load_csv_rows(args.features)
     dataset = parse_features_dataset(feature_rows)
 
+    def _log_stage(label: str) -> None:
+        ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
+        print(f"[{ts}Z] Running {label}...", file=sys.stderr, flush=True)
+
     report: dict[str, Any] = {
         "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "config": {
@@ -2149,33 +2966,61 @@ def main(argv: list[str] | None = None) -> int:
             "repeats": args.repeats,
             "meta_threshold": args.meta_threshold,
             "cooldown_bars": args.cooldown_bars,
+            "ebm_jobs": args.ebm_jobs,
         },
-        "direction": run_direction_analysis(
-            dataset,
-            train_days=args.train_days,
-            test_days=args.test_days,
-            embargo_hours=args.embargo_hours,
-            n_repeats=args.repeats,
-        ),
-        "volatility": run_volatility_analysis(
-            dataset,
-            train_days=args.train_days,
-            test_days=args.test_days,
-            embargo_hours=args.embargo_hours,
-            n_repeats=args.repeats,
-        ),
-        "meta_labeling": run_meta_labeling_analysis(
-            dataset,
-            candidate_threshold=args.meta_threshold,
-            cooldown_bars=args.cooldown_bars,
-            train_days=args.train_days,
-            test_days=args.test_days,
-            embargo_hours=args.embargo_hours,
-            n_repeats=args.repeats,
-        ),
-        "nlp_calibration": None,
     }
+
+    _log_stage("direction")
+    report["direction"] = run_direction_analysis(
+        dataset,
+        train_days=args.train_days,
+        test_days=args.test_days,
+        embargo_hours=args.embargo_hours,
+        n_repeats=args.repeats,
+        ebm_n_jobs=args.ebm_jobs,
+    )
+    _log_stage("volatility")
+    report["volatility"] = run_volatility_analysis(
+        dataset,
+        train_days=args.train_days,
+        test_days=args.test_days,
+        embargo_hours=args.embargo_hours,
+        n_repeats=args.repeats,
+        ebm_n_jobs=args.ebm_jobs,
+    )
+    _log_stage("meta_labeling")
+    report["meta_labeling"] = run_meta_labeling_analysis(
+        dataset,
+        candidate_threshold=args.meta_threshold,
+        cooldown_bars=args.cooldown_bars,
+        train_days=args.train_days,
+        test_days=args.test_days,
+        embargo_hours=args.embargo_hours,
+        n_repeats=args.repeats,
+        ebm_n_jobs=args.ebm_jobs,
+    )
+    _log_stage("excess_return")
+    report["excess_return"] = run_excess_return_analysis(
+        dataset,
+        train_days=args.train_days,
+        test_days=args.test_days,
+        embargo_hours=args.embargo_hours,
+        n_repeats=args.repeats,
+        ebm_n_jobs=args.ebm_jobs,
+    )
+    _log_stage("loso")
+    report["loso"] = run_loso_validation(
+        dataset,
+        n_repeats=max(1, min(args.repeats, 10)),
+    )
+    _log_stage("hypothesis_slices")
+    report["hypothesis_slices"] = run_hypothesis_slices(
+        dataset,
+        cooldown_bars=args.cooldown_bars,
+    )
+    report["nlp_calibration"] = None
     if args.calibration is not None:
+        _log_stage("nlp_calibration")
         cal_rows = load_csv_rows(args.calibration)
         report["nlp_calibration"] = run_nlp_calibration(cal_rows)
 

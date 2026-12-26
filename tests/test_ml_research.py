@@ -62,7 +62,9 @@ def _make_synthetic_feature_rows(n: int = 360) -> list[dict[str, str]]:
             "prod_v3_emitted": "1" if sent_z > 0.8 else "0",
         }
         for col in analyze.FEATURE_COLUMNS:
-            if col == "sentiment_z_score":
+            if col == "et_hour":
+                row[col] = str(9 + (i % 7))
+            elif col == "sentiment_z_score":
                 row[col] = f"{sent_z:.6f}"
             elif col == "vix_price":
                 row[col] = f"{vix:.6f}"
@@ -200,6 +202,9 @@ def test_cli_end_to_end_and_notebook_structure(tmp_path: Path):
     assert payload["direction"]["status"] == "ok"
     assert payload["volatility"]["realized_range_pct_log1p"]["status"] == "ok"
     assert "meta_labeling" in payload
+    assert "excess_return" in payload
+    assert "loso" in payload
+    assert "hypothesis_slices" in payload
 
     nb = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
     assert nb["nbformat"] == 4
@@ -270,7 +275,9 @@ def test_meta_labeling_improves_candidate_hit_rate_and_portfolio():
             "prod_v3_emitted": "1" if v3_score >= 50.0 else "0",
         }
         for col in analyze.FEATURE_COLUMNS:
-            if col == "sentiment_z_score":
+            if col == "et_hour":
+                row[col] = str(9 + (i % 7))
+            elif col == "sentiment_z_score":
                 row[col] = f"{sent_z:.6f}"
             elif col == "vix_price":
                 row[col] = f"{vix:.6f}"
@@ -350,3 +357,164 @@ def test_compact_vol_weights_export_schema(tmp_path: Path):
     assert all(s > 0.0 for s in payload["stds"])
     assert math.isfinite(payload["intercept"])
     assert payload["oos_r2"] is not None and payload["oos_r2"] > 0.5
+
+
+def test_excess_return_analysis_recovers_alpha_driver():
+    analyze = _load_analyze()
+    rng = np.random.default_rng(314)
+    start = datetime(2026, 7, 1, 15, 0, tzinfo=timezone.utc)
+    rows: list[dict[str, str]] = []
+    for i in range(320):
+        ts = start + timedelta(hours=i * 4)
+        resolved = ts + timedelta(hours=6)
+        sent_z = float(rng.normal(0.0, 1.0))
+        ex_ret = 1.6 * sent_z + float(rng.normal(0.0, 0.5))
+        row: dict[str, str] = {
+            "timestamp": ts.isoformat(),
+            "symbol": "NVDA" if i % 2 == 0 else "AMD",
+            "et_hour": str(9 + (i % 7)),
+            "price": "120.0",
+            "forward_barrier_quality": "good" if ex_ret > 0 else "bad",
+            "forward_realized_return_pct": f"{ex_ret + 0.2:.4f}",
+            "forward_excess_return_pct": f"{ex_ret:.4f}",
+            "forward_barrier_pct": "2.0",
+            "forward_resolved_at": resolved.isoformat(),
+            "forward_realized_range_pct": "3.5",
+            "forward_range_vol_ratio": "1.0",
+            "prod_v2_score": "40.0",
+            "prod_v3_score": "55.0" if sent_z > 0.9 else "30.0",
+            "prod_v3_emitted": "1" if sent_z > 0.9 else "0",
+        }
+        for col in analyze.FEATURE_COLUMNS:
+            if col == "et_hour":
+                row[col] = str(9 + (i % 7))
+            elif col == "sentiment_z_score":
+                row[col] = f"{sent_z:.6f}"
+            elif col in analyze.BINARY_FEATURES:
+                row[col] = "1" if rng.random() < 0.3 else "0"
+            else:
+                row[col] = f"{float(rng.normal(0.0, 1.0)):.6f}"
+        rows.append(row)
+
+    dataset = analyze.parse_features_dataset(rows)
+    res = analyze.run_excess_return_analysis(
+        dataset, train_days=24, test_days=12, embargo_hours=6, n_repeats=5, seed=9
+    )
+    assert res["status"] == "ok"
+    assert res["logistic_oos"]["auc"] is not None and res["logistic_oos"]["auc"] > 0.72
+    assert res["ridge_oos"]["r2"] is not None and res["ridge_oos"]["r2"] > 0.20
+    assert res["permutation_importance"][0]["feature"] == "sentiment_z_score"
+
+
+def test_loso_validation_separates_shared_driver_from_ticker_proxy():
+    analyze = _load_analyze()
+    rng = np.random.default_rng(42)
+    start = datetime(2026, 7, 1, 15, 0, tzinfo=timezone.utc)
+    symbols = ["NVDA", "AMD", "AVGO", "MU"]
+    rows: list[dict[str, str]] = []
+    for i in range(280):
+        sym = symbols[i % len(symbols)]
+        ts = start + timedelta(hours=i * 3)
+        resolved = ts + timedelta(hours=6)
+        sent_z = float(rng.normal(0.0, 1.0))
+        vix = float(np.clip(20.0 + rng.normal(0.0, 4.0), 11.0, 40.0))
+        p_good = 1.0 / (1.0 + math.exp(-2.2 * sent_z))
+        is_good = float(rng.random()) < p_good
+        range_pct = max(0.2, math.exp(0.10 * (vix - 12.0) + float(rng.normal(0.0, 0.12))) - 0.5)
+        row: dict[str, str] = {
+            "timestamp": ts.isoformat(),
+            "symbol": sym,
+            "et_hour": str(9 + (i % 7)),
+            "price": "100.0",
+            "forward_barrier_quality": "good" if is_good else "bad",
+            "forward_realized_return_pct": f"{2.0 if is_good else -2.0:.4f}",
+            "forward_excess_return_pct": f"{1.5 if is_good else -1.5:.4f}",
+            "forward_barrier_pct": "2.0",
+            "forward_resolved_at": resolved.isoformat(),
+            "forward_realized_range_pct": f"{range_pct:.4f}",
+            "forward_range_vol_ratio": "1.0",
+            "prod_v2_score": "35.0",
+            "prod_v3_score": "35.0",
+            "prod_v3_emitted": "0",
+        }
+        for col in analyze.FEATURE_COLUMNS:
+            if col == "et_hour":
+                row[col] = str(9 + (i % 7))
+            elif col == "sentiment_z_score":
+                row[col] = f"{sent_z:.6f}"
+            elif col == "vix_price":
+                row[col] = f"{vix:.6f}"
+            elif col == "sec_scheduled_sell_14d":
+                # Pure ticker proxy: always 1 for NVDA, 0 otherwise
+                row[col] = "1" if sym == "NVDA" else "0"
+            elif col in analyze.BINARY_FEATURES:
+                row[col] = "1" if rng.random() < 0.3 else "0"
+            else:
+                row[col] = f"{float(rng.normal(0.0, 1.0)):.6f}"
+        rows.append(row)
+
+    dataset = analyze.parse_features_dataset(rows)
+    res = analyze.run_loso_validation(dataset, n_repeats=5, seed=7)
+    assert res["status"] == "ok"
+    assert len(res["per_symbol"]) == 4
+    assert res["direction"]["status"] == "ok"
+    assert res["direction"]["loso_oos"]["auc"] is not None
+    assert res["direction"]["loso_oos"]["auc"] > 0.70
+    assert res["direction"]["permutation_importance"][0]["feature"] == "sentiment_z_score"
+    assert res["volatility"]["status"] == "ok"
+    assert res["volatility"]["loso_oos"]["r2"] > 0.70
+
+
+def test_hypothesis_slices_and_widened_lambda_grids():
+    analyze = _load_analyze()
+    assert analyze.LAMBDA_GRID[-1] >= 500.0
+    assert analyze.META_LAMBDA_GRID[-1] >= 1000.0
+    assert "et_hour" in analyze.FEATURE_COLUMNS
+
+    start = datetime(2026, 7, 1, 15, 0, tzinfo=timezone.utc)
+    rows: list[dict[str, str]] = []
+    specs = [
+        (0.05, 0.30, "good", 2.0, 1.5, 55.0, "1"),
+        (0.10, 0.05, "good", 1.5, 1.0, 52.0, "1"),
+        (0.25, 0.40, "bad", -2.0, -1.5, 58.0, "1"),
+        (0.30, -0.05, "bad", -1.0, -0.8, 40.0, "0"),
+    ]
+    for i, (sma, fut3h, q, ret, ex, v3, emit) in enumerate(specs):
+        ts = start + timedelta(hours=i * 8)
+        row: dict[str, str] = {
+            "timestamp": ts.isoformat(),
+            "symbol": "NVDA",
+            "et_hour": "11",
+            "price": "100.0",
+            "forward_barrier_quality": q,
+            "forward_realized_return_pct": f"{ret:.4f}",
+            "forward_excess_return_pct": f"{ex:.4f}",
+            "forward_barrier_pct": "2.0",
+            "forward_resolved_at": (ts + timedelta(hours=6)).isoformat(),
+            "forward_realized_range_pct": "3.0",
+            "forward_range_vol_ratio": "1.0",
+            "prod_v2_score": f"{v3:.2f}",
+            "prod_v3_score": f"{v3:.2f}",
+            "prod_v3_emitted": emit,
+        }
+        for col in analyze.FEATURE_COLUMNS:
+            if col == "et_hour":
+                row[col] = "11"
+            elif col == "sentiment_sma":
+                row[col] = f"{sma:.4f}"
+            elif col == "future_ret_3h_pct":
+                row[col] = f"{fut3h:.4f}"
+            else:
+                row[col] = "0.0"
+        rows.append(row)
+
+    dataset = analyze.parse_features_dataset(rows)
+    res = analyze.run_hypothesis_slices(dataset, cooldown_bars=1)
+    assert res["status"] == "ok"
+    em_slices = {s["slice"]: s for s in res["pools"]["v3>=50 (emitted)"]}
+    assert em_slices["ALL"]["count"] == 3
+    assert em_slices["sma <= 0.15"]["count"] == 2
+    assert em_slices["sma <= 0.15"]["hit_rate"] == 1.0
+    assert em_slices["sma > 0.15"]["count"] == 1
+    assert em_slices["sma > 0.15"]["hit_rate"] == 0.0
+    assert "final_equity" in em_slices["sma <= 0.15"]["portfolio"]
