@@ -1780,6 +1780,20 @@ async fn stock_metrics_handler(
     })))
 }
 
+const POSTS_QUERY_SQL: &str = r#"
+        SELECT id, symbol, platform, text, timestamp, sentiment, scores, topic_id, topic_label, scored_at, engagement
+        FROM posts
+        WHERE ($1::TEXT IS NULL OR symbol = $1)
+          AND ($2::TEXT IS NULL OR platform = $2)
+          AND ($3::TEXT IS NULL OR sentiment = $3)
+          AND ($4::TEXT IS NULL OR topic_label = $4 OR ($4 = 'General / Outlier' AND topic_label IS NULL))
+          AND ($5::TIMESTAMPTZ IS NULL OR date_trunc('hour', timestamp) = date_trunc('hour', $5))
+          AND ($6::TIMESTAMPTZ IS NULL OR timestamp >= $6)
+          AND ($7::TIMESTAMPTZ IS NULL OR timestamp < $7)
+        ORDER BY timestamp DESC
+        LIMIT $8 OFFSET $9
+    "#;
+
 async fn posts_handler(
     State(state): State<AppState>,
     Query(params): Query<PostsQueryParams>,
@@ -1823,21 +1837,7 @@ async fn posts_handler(
         })?
         .map(|value| value.with_timezone(&Utc));
 
-    let query_str = r#"
-        SELECT id, symbol, platform, text, timestamp, sentiment, scores, topic_id, topic_label, scored_at, engagement
-        FROM posts
-        WHERE ($1::TEXT IS NULL OR symbol = $1)
-          AND ($2::TEXT IS NULL OR platform = $2)
-          AND ($3::TEXT IS NULL OR sentiment = $3)
-          AND ($4::TEXT IS NULL OR topic_label = $4 OR ($4 = 'General / Outlier' AND topic_label IS NULL))
-          AND ($5::TIMESTAMPTZ IS NULL OR date_trunc('hour', timestamp) = date_trunc('hour', $5))
-          AND ($6::TIMESTAMPTZ IS NULL OR timestamp >= $6)
-          AND ($7::TIMESTAMPTZ IS NULL OR timestamp < $7)
-        ORDER BY timestamp DESC
-        LIMIT $8 OFFSET $9
-    "#;
-
-    let rows = sqlx::query(query_str)
+    let rows = sqlx::query(POSTS_QUERY_SQL)
         .bind(params.symbol.as_deref())
         .bind(platform.as_deref())
         .bind(sentiment.as_deref())
@@ -3725,6 +3725,26 @@ async fn main() -> Result<()> {
         signal_ledger::spawn_signal_ledger_loop(state.clone());
     }
 
+    let app = build_app(state);
+
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(8000);
+
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    eprintln!("Listening on http://{}", addr);
+    info!("Listening on http://{}", addr);
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    Ok(())
+}
+
+fn build_app(state: AppState) -> Router {
     let mut app = Router::new()
         .route("/health", get(health_handler))
         .route("/api/health", get(health_handler))
@@ -3758,22 +3778,7 @@ async fn main() -> Result<()> {
     if let Some(cors) = cors_layer_from_env() {
         app = app.layer(cors);
     }
-
-    let port: u16 = std::env::var("PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(8000);
-
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    eprintln!("Listening on http://{}", addr);
-    info!("Listening on http://{}", addr);
-
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
-
-    Ok(())
+    app
 }
 
 #[cfg(test)]
@@ -4339,5 +4344,297 @@ mod tests {
         assert_eq!(macd[0].macd, None);
         assert_eq!(macd[3].macd, None);
         assert!(macd[4].macd.is_some());
+    }
+
+    fn test_state_with_pool(
+        pool: sqlx::PgPool,
+        admin_api_key: &str,
+        global_context_enabled: bool,
+    ) -> super::AppState {
+        let (post_events, _) = tokio::sync::broadcast::channel(16);
+        super::AppState {
+            pool,
+            post_events,
+            vix_symbol: "^VIX".to_string(),
+            admin_api_key: admin_api_key.to_string(),
+            global_context_enabled,
+            leaderboard_cache: TtlCache::new(Duration::from_secs(10)),
+            sources_cache: TtlCache::new(Duration::from_secs(10)),
+            conformal_cache: TtlCache::new(Duration::from_secs(10)),
+            conformal_sentiment_cache: super::conformal_cal::ConformalSentimentCache::new(),
+            ledger_config: super::signal_ledger::SignalLedgerConfig::from_env(),
+            vol_model: social_sentiment_math::volatility::VolatilityModelWeights::default(),
+            vol_model_source: "default",
+            meta_model: Some(social_sentiment_math::meta_model::MetaModelWeights::default()),
+        }
+    }
+
+    fn test_state(admin_api_key: &str, global_context_enabled: bool) -> super::AppState {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(50))
+            .connect_lazy("postgres://127.0.0.1:1/test")
+            .expect("build lazy unreachable pool");
+        test_state_with_pool(pool, admin_api_key, global_context_enabled)
+    }
+
+    async fn oneshot_request(
+        app: axum::Router,
+        req: axum::http::Request<axum::body::Body>,
+    ) -> (axum::http::StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        use tower::ServiceExt;
+        let response = app.oneshot(req).await.expect("execute request");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("read body");
+        (status, headers, bytes.to_vec())
+    }
+
+    #[tokio::test]
+    async fn health_routes_return_503_with_sanitized_body_when_db_unavailable() {
+        for path in ["/health", "/api/health"] {
+            let app = super::build_app(test_state("", false));
+            let req = axum::http::Request::builder()
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let (status, _, body) = oneshot_request(app, req).await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "{path}"
+            );
+            let text = String::from_utf8(body).unwrap();
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                json,
+                serde_json::json!({"status": "unhealthy", "database": "unavailable"})
+            );
+            let lower = text.to_lowercase();
+            assert!(!lower.contains("sqlx"));
+            assert!(!lower.contains("postgres"));
+            assert!(!lower.contains("127.0.0.1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_routes_fail_closed_and_validate_payloads() {
+        // Empty server key fails closed even when an empty header is sent.
+        let req = axum::http::Request::builder()
+            .uri("/api/admin/symbols")
+            .header("x-api-key", "")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, _, _) = oneshot_request(super::build_app(test_state("", false)), req).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+
+        // Missing or wrong key fails with 403 on GET and POST.
+        for (method, uri, body) in [
+            ("GET", "/api/admin/symbols", axum::body::Body::empty()),
+            (
+                "POST",
+                "/api/admin/symbols",
+                axum::body::Body::from(r#"{"symbol":"NVDA"}"#),
+            ),
+        ] {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(body)
+                .unwrap();
+            let (status, _, _) =
+                oneshot_request(super::build_app(test_state("top-secret", false)), req).await;
+            assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        }
+
+        let req = axum::http::Request::builder()
+            .uri("/api/admin/symbols")
+            .header("x-api-key", "wrong-key")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, _, _) =
+            oneshot_request(super::build_app(test_state("top-secret", false)), req).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+
+        // Global context disabled returns 404 after passing auth.
+        let dup_exposures = serde_json::json!({
+            "exposures": [
+                {"instrument_key": "index:spx", "reason": "a", "display_order": 0},
+                {"instrument_key": "index:spx", "reason": "b", "display_order": 1}
+            ]
+        })
+        .to_string();
+        let req = axum::http::Request::builder()
+            .method("PUT")
+            .uri("/api/admin/global-context/NVDA/exposures")
+            .header("x-api-key", "top-secret")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(dup_exposures.clone()))
+            .unwrap();
+        let (status, _, _) =
+            oneshot_request(super::build_app(test_state("top-secret", false)), req).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+
+        // Duplicate exposures return 422 when global context is enabled.
+        let req = axum::http::Request::builder()
+            .method("PUT")
+            .uri("/api/admin/global-context/NVDA/exposures")
+            .header("x-api-key", "top-secret")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(dup_exposures))
+            .unwrap();
+        let (status, _, _) =
+            oneshot_request(super::build_app(test_state("top-secret", true)), req).await;
+        assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Empty match dimensions on event rules return 422 when enabled.
+        let empty_rule = serde_json::json!({
+            "rules": [{"name": "empty", "countries": [], "themes": [], "query_terms": []}]
+        })
+        .to_string();
+        let req = axum::http::Request::builder()
+            .method("PUT")
+            .uri("/api/admin/global-context/NVDA/event-rules")
+            .header("x-api-key", "top-secret")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(empty_rule))
+            .unwrap();
+        let (status, _, _) =
+            oneshot_request(super::build_app(test_state("top-secret", true)), req).await;
+        assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn posts_routes_validate_query_params_and_general_outlier_sql() {
+        for (uri, expected) in [
+            ("/api/posts?limit=0", "limit must be between 1 and 1000"),
+            ("/api/posts?limit=1001", "limit must be between 1 and 1000"),
+            ("/api/stats/posts?offset=-1", "offset must be non-negative"),
+            (
+                "/api/posts?sentiment=bullish",
+                "sentiment must be positive, neutral, or negative",
+            ),
+            (
+                "/api/posts?hour=not-a-timestamp",
+                "hour must be an RFC 3339 timestamp",
+            ),
+        ] {
+            let req = axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let (status, _, body) =
+                oneshot_request(super::build_app(test_state("", false)), req).await;
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{uri}");
+            assert!(
+                String::from_utf8(body).unwrap().contains(expected),
+                "unexpected body for {uri}"
+            );
+        }
+
+        assert!(super::POSTS_QUERY_SQL.contains("$4 = 'General / Outlier' AND topic_label IS NULL"));
+    }
+
+    #[tokio::test]
+    async fn stats_and_global_context_routes_validate_inputs() {
+        for uri in [
+            "/api/stats/sentiment?symbol=NVDA&hours=0",
+            "/api/stats/sentiment?symbol=NVDA&hours=9000",
+        ] {
+            let req = axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let (status, _, _) =
+                oneshot_request(super::build_app(test_state("", false)), req).await;
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{uri}");
+        }
+
+        let req = axum::http::Request::builder()
+            .uri("/api/stats/global-context?symbol=NVDA")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, _, _) = oneshot_request(super::build_app(test_state("", false)), req).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+
+        let req = axum::http::Request::builder()
+            .uri("/api/stats/global-context?symbol=NVDA&horizon_sessions=45")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, _, _) = oneshot_request(super::build_app(test_state("", true)), req).await;
+        assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn metrics_and_docs_routes_respond_without_db() {
+        let req = axum::http::Request::builder()
+            .uri("/metrics")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, _, body) = oneshot_request(super::build_app(test_state("", false)), req).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert!(String::from_utf8(body).unwrap().contains("signal_ledger_"));
+
+        let req = axum::http::Request::builder()
+            .uri("/openapi.json")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, _, body) = oneshot_request(super::build_app(test_state("", false)), req).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let spec: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(spec["openapi"], "3.1.0");
+        assert!(spec["paths"].get("/api/health").is_some());
+        assert!(spec["paths"].get("/api/posts").is_some());
+        assert!(spec["paths"].get("/api/stats/signal-ledger").is_some());
+
+        let req = axum::http::Request::builder()
+            .uri("/docs")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, headers, body) =
+            oneshot_request(super::build_app(test_state("", false)), req).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(
+            headers
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert!(String::from_utf8(body).unwrap().contains("/openapi.json"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_DSN"]
+    async fn live_postgres_health_and_posts_routes() {
+        let dsn = std::env::var("TEST_DATABASE_DSN").expect("TEST_DATABASE_DSN must be set");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&dsn)
+            .await
+            .expect("connect to TEST_DATABASE_DSN");
+        let state = test_state_with_pool(pool, "", false);
+
+        let req = axum::http::Request::builder()
+            .uri("/health")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, _, body) = oneshot_request(super::build_app(state.clone()), req).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"status": "healthy", "database": "connected"})
+        );
+
+        let req = axum::http::Request::builder()
+            .uri("/api/posts?topic=General%20%2F%20Outlier&limit=5")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, _, body) = oneshot_request(super::build_app(state), req).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let posts: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(posts.is_array());
     }
 }

@@ -606,6 +606,131 @@ pub const ROLLUP_AND_PRUNE_QUOTES_SQL: &str = r#"
         (SELECT COUNT(*) FROM deleted_quotes) AS pruned_quotes
 "#;
 
+pub(crate) struct ScoredBatchColumns<'a> {
+    pub ids: Vec<&'a str>,
+    pub symbols: Vec<&'a str>,
+    pub platforms: Vec<&'a str>,
+    pub texts: Vec<String>,
+    pub timestamps: Vec<DateTime<Utc>>,
+    pub sentiments: Vec<&'a str>,
+    pub scores: Vec<serde_json::Value>,
+    pub topic_ids: Vec<i32>,
+    pub topic_labels: Vec<Option<String>>,
+    pub engagements: Vec<i32>,
+    pub ingested_ats: Vec<DateTime<Utc>>,
+    pub cleaned_ats: Vec<DateTime<Utc>>,
+    pub topic_scored_ats: Vec<DateTime<Utc>>,
+    pub sentiment_scored_ats: Vec<DateTime<Utc>>,
+    pub engagement_observed_ats: Vec<DateTime<Utc>>,
+    pub source_schema_versions: Vec<i32>,
+    pub pipeline_git_commits: Vec<&'a str>,
+    pub topic_model_versions: Vec<&'a str>,
+    pub topic_model_hashes: Vec<&'a str>,
+    pub sentiment_model_versions: Vec<&'a str>,
+    pub sentiment_model_hashes: Vec<&'a str>,
+    pub author_hashes: Vec<Option<&'a str>>,
+    pub source_publishers: Vec<Option<String>>,
+    pub source_tiers: Vec<Option<i16>>,
+    pub canonical_url_hashes: Vec<Option<&'a str>>,
+    pub content_simhashes: Vec<Option<i64>>,
+    pub native_sentiments: Vec<Option<&'a str>>,
+}
+
+pub(crate) fn prepare_scored_batch(posts: &[ScoredPost]) -> Result<ScoredBatchColumns<'_>> {
+    let len = posts.len();
+    let mut columns = ScoredBatchColumns {
+        ids: Vec::with_capacity(len),
+        symbols: Vec::with_capacity(len),
+        platforms: Vec::with_capacity(len),
+        texts: Vec::with_capacity(len),
+        timestamps: Vec::with_capacity(len),
+        sentiments: Vec::with_capacity(len),
+        scores: Vec::with_capacity(len),
+        topic_ids: Vec::with_capacity(len),
+        topic_labels: Vec::with_capacity(len),
+        engagements: Vec::with_capacity(len),
+        ingested_ats: Vec::with_capacity(len),
+        cleaned_ats: Vec::with_capacity(len),
+        topic_scored_ats: Vec::with_capacity(len),
+        sentiment_scored_ats: Vec::with_capacity(len),
+        engagement_observed_ats: Vec::with_capacity(len),
+        source_schema_versions: Vec::with_capacity(len),
+        pipeline_git_commits: Vec::with_capacity(len),
+        topic_model_versions: Vec::with_capacity(len),
+        topic_model_hashes: Vec::with_capacity(len),
+        sentiment_model_versions: Vec::with_capacity(len),
+        sentiment_model_hashes: Vec::with_capacity(len),
+        author_hashes: Vec::with_capacity(len),
+        source_publishers: Vec::with_capacity(len),
+        source_tiers: Vec::with_capacity(len),
+        canonical_url_hashes: Vec::with_capacity(len),
+        content_simhashes: Vec::with_capacity(len),
+        native_sentiments: Vec::with_capacity(len),
+    };
+
+    for post in posts {
+        columns.ids.push(post.clean.id.as_str());
+        columns.symbols.push(post.clean.symbol.as_str());
+        columns.platforms.push(post.clean.platform.as_str());
+        columns.texts.push(post.clean.text.replace('\x00', ""));
+        columns.timestamps.push(post.clean.timestamp);
+        columns.sentiments.push(post.sentiment.as_str());
+        columns.scores.push(serde_json::to_value(&post.scores)?);
+        columns.topic_ids.push(post.clean.topic_id.unwrap_or(-2));
+        columns.topic_labels.push(
+            post.clean
+                .topic_label
+                .as_ref()
+                .map(|l| l.replace('\x00', "")),
+        );
+        columns.engagements.push(post.clean.engagement);
+        columns.ingested_ats.push(post.clean.ingested_at);
+        columns.cleaned_ats.push(post.clean.cleaned_at);
+        columns.topic_scored_ats.push(post.clean.topic_scored_at);
+        columns.sentiment_scored_ats.push(post.sentiment_scored_at);
+        columns
+            .engagement_observed_ats
+            .push(post.clean.engagement_observed_at);
+        columns
+            .source_schema_versions
+            .push(post.clean.source_schema_version);
+        columns
+            .pipeline_git_commits
+            .push(post.clean.pipeline_git_commit.as_str());
+        columns
+            .topic_model_versions
+            .push(post.clean.topic_model_version.as_str());
+        columns
+            .topic_model_hashes
+            .push(post.clean.topic_model_hash.as_str());
+        columns
+            .sentiment_model_versions
+            .push(post.sentiment_model_version.as_str());
+        columns
+            .sentiment_model_hashes
+            .push(post.sentiment_model_hash.as_str());
+        columns
+            .author_hashes
+            .push(post.clean.author_hash.as_deref());
+        columns.source_publishers.push(
+            post.clean
+                .source_publisher
+                .as_ref()
+                .map(|s| s.replace('\x00', "")),
+        );
+        columns.source_tiers.push(post.clean.source_tier);
+        columns
+            .canonical_url_hashes
+            .push(post.clean.canonical_url_hash.as_deref());
+        columns.content_simhashes.push(post.clean.content_simhash);
+        columns
+            .native_sentiments
+            .push(post.clean.native_sentiment.as_deref());
+    }
+
+    Ok(columns)
+}
+
 pub struct DatabaseService {
     pool: PgPool,
 }
@@ -634,104 +759,37 @@ impl DatabaseService {
             return Ok(0);
         }
 
-        let len = posts.len();
-        let mut ids = Vec::with_capacity(len);
-        let mut symbols = Vec::with_capacity(len);
-        let mut platforms = Vec::with_capacity(len);
-        let mut texts = Vec::with_capacity(len);
-        let mut timestamps = Vec::with_capacity(len);
-        let mut sentiments = Vec::with_capacity(len);
-        let mut scores = Vec::with_capacity(len);
-        let mut topic_ids = Vec::with_capacity(len);
-        let mut topic_labels = Vec::with_capacity(len);
-        let mut engagements = Vec::with_capacity(len);
-        let mut ingested_ats = Vec::with_capacity(len);
-        let mut cleaned_ats = Vec::with_capacity(len);
-        let mut topic_scored_ats = Vec::with_capacity(len);
-        let mut sentiment_scored_ats = Vec::with_capacity(len);
-        let mut engagement_observed_ats = Vec::with_capacity(len);
-        let mut source_schema_versions = Vec::with_capacity(len);
-        let mut pipeline_git_commits = Vec::with_capacity(len);
-        let mut topic_model_versions = Vec::with_capacity(len);
-        let mut topic_model_hashes = Vec::with_capacity(len);
-        let mut sentiment_model_versions = Vec::with_capacity(len);
-        let mut sentiment_model_hashes = Vec::with_capacity(len);
-        let mut author_hashes: Vec<Option<&str>> = Vec::with_capacity(len);
-        let mut source_publishers: Vec<Option<String>> = Vec::with_capacity(len);
-        let mut source_tiers: Vec<Option<i16>> = Vec::with_capacity(len);
-        let mut canonical_url_hashes: Vec<Option<&str>> = Vec::with_capacity(len);
-        let mut content_simhashes: Vec<Option<i64>> = Vec::with_capacity(len);
-        let mut native_sentiments: Vec<Option<&str>> = Vec::with_capacity(len);
-
-        for post in posts {
-            ids.push(post.clean.id.as_str());
-            symbols.push(post.clean.symbol.as_str());
-            platforms.push(post.clean.platform.as_str());
-            texts.push(post.clean.text.replace('\x00', ""));
-            timestamps.push(post.clean.timestamp);
-            sentiments.push(post.sentiment.as_str());
-            scores.push(serde_json::to_value(&post.scores)?);
-            topic_ids.push(post.clean.topic_id.unwrap_or(-2));
-            topic_labels.push(
-                post.clean
-                    .topic_label
-                    .as_ref()
-                    .map(|l| l.replace('\x00', "")),
-            );
-            engagements.push(post.clean.engagement);
-            ingested_ats.push(post.clean.ingested_at);
-            cleaned_ats.push(post.clean.cleaned_at);
-            topic_scored_ats.push(post.clean.topic_scored_at);
-            sentiment_scored_ats.push(post.sentiment_scored_at);
-            engagement_observed_ats.push(post.clean.engagement_observed_at);
-            source_schema_versions.push(post.clean.source_schema_version);
-            pipeline_git_commits.push(post.clean.pipeline_git_commit.as_str());
-            topic_model_versions.push(post.clean.topic_model_version.as_str());
-            topic_model_hashes.push(post.clean.topic_model_hash.as_str());
-            sentiment_model_versions.push(post.sentiment_model_version.as_str());
-            sentiment_model_hashes.push(post.sentiment_model_hash.as_str());
-            author_hashes.push(post.clean.author_hash.as_deref());
-            source_publishers.push(
-                post.clean
-                    .source_publisher
-                    .as_ref()
-                    .map(|s| s.replace('\x00', "")),
-            );
-            source_tiers.push(post.clean.source_tier);
-            canonical_url_hashes.push(post.clean.canonical_url_hash.as_deref());
-            content_simhashes.push(post.clean.content_simhash);
-            native_sentiments.push(post.clean.native_sentiment.as_deref());
-        }
+        let columns = prepare_scored_batch(posts)?;
 
         let mut tx = self.pool.begin().await?;
         let res = sqlx::query(INSERT_POSTS_BULK_SQL)
-            .bind(&ids)
-            .bind(&symbols)
-            .bind(&platforms)
-            .bind(&texts)
-            .bind(&timestamps)
-            .bind(&sentiments)
-            .bind(&scores)
-            .bind(&topic_ids)
-            .bind(&topic_labels)
-            .bind(&engagements)
-            .bind(&ingested_ats)
-            .bind(&cleaned_ats)
-            .bind(&topic_scored_ats)
-            .bind(&sentiment_scored_ats)
-            .bind(&engagement_observed_ats)
-            .bind(&source_schema_versions)
-            .bind(&pipeline_git_commits)
-            .bind(&topic_model_versions)
-            .bind(&topic_model_hashes)
-            .bind(&sentiment_model_versions)
-            .bind(&sentiment_model_hashes)
-            .bind(&author_hashes)
-            .bind(&source_publishers)
-            .bind(&source_tiers)
-            .bind(&canonical_url_hashes)
-            .bind(&content_simhashes)
-            .bind(&native_sentiments)
+            .bind(&columns.ids)
+            .bind(&columns.symbols)
+            .bind(&columns.platforms)
+            .bind(&columns.texts)
+            .bind(&columns.timestamps)
+            .bind(&columns.sentiments)
+            .bind(&columns.scores)
+            .bind(&columns.topic_ids)
+            .bind(&columns.topic_labels)
+            .bind(&columns.engagements)
+            .bind(&columns.ingested_ats)
+            .bind(&columns.cleaned_ats)
+            .bind(&columns.topic_scored_ats)
+            .bind(&columns.sentiment_scored_ats)
+            .bind(&columns.engagement_observed_ats)
+            .bind(&columns.source_schema_versions)
+            .bind(&columns.pipeline_git_commits)
+            .bind(&columns.topic_model_versions)
+            .bind(&columns.topic_model_hashes)
+            .bind(&columns.sentiment_model_versions)
+            .bind(&columns.sentiment_model_hashes)
+            .bind(&columns.author_hashes)
+            .bind(&columns.source_publishers)
+            .bind(&columns.source_tiers)
+            .bind(&columns.canonical_url_hashes)
+            .bind(&columns.content_simhashes)
+            .bind(&columns.native_sentiments)
             .execute(&mut *tx)
             .await?;
 
@@ -850,5 +908,215 @@ impl DatabaseService {
             res_d.rows_affected(),
             res_e.rows_affected(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use social_sentiment_core::schemas::CleanPost;
+    use std::collections::HashMap;
+
+    fn sample_scored_post(id: &str, symbol: &str, platform: &str, ts: DateTime<Utc>) -> ScoredPost {
+        let mut scores = HashMap::new();
+        scores.insert("positive".to_string(), 0.7);
+        scores.insert("neutral".to_string(), 0.2);
+        scores.insert("negative".to_string(), 0.1);
+        ScoredPost {
+            clean: CleanPost {
+                id: id.to_string(),
+                symbol: symbol.to_string(),
+                platform: platform.to_string(),
+                text: "Apple\x00 beats guidance".to_string(),
+                timestamp: ts,
+                topic_id: None,
+                topic_label: Some("Earnings\x00 & Guidance".to_string()),
+                engagement: 42,
+                ingested_at: ts,
+                engagement_observed_at: ts,
+                source_schema_version: 2,
+                pipeline_git_commit: "abc1234".to_string(),
+                cleaned_at: ts,
+                topic_scored_at: ts,
+                topic_model_version: "zero-shot-onnx-v1".to_string(),
+                topic_model_hash: "a".repeat(64),
+                author_hash: Some("author-hash".to_string()),
+                source_publisher: Some("Reu\x00ters".to_string()),
+                source_tier: Some(1),
+                canonical_url_hash: Some("url-hash".to_string()),
+                content_simhash: Some(123456789),
+                native_sentiment: Some("positive".to_string()),
+                headline: Some("Headline".to_string()),
+                scoring_text: None,
+                matched_symbol_count: 1,
+            },
+            sentiment: "positive".to_string(),
+            scores,
+            sentiment_scored_at: ts,
+            sentiment_model_version: "finbert-news-onnx-v1".to_string(),
+            sentiment_model_hash: "b".repeat(64),
+        }
+    }
+
+    #[test]
+    fn prepare_scored_batch_strips_nul_bytes_defaults_topic_and_maps_all_27_columns() {
+        let ts = Utc.with_ymd_and_hms(2026, 8, 17, 14, 30, 0).unwrap();
+        let p1 = sample_scored_post("p1", "AAPL", "finnhub", ts);
+        let mut p2 = sample_scored_post("p2", "NVDA", "bluesky", ts);
+        p2.clean.topic_id = Some(4);
+        p2.clean.topic_label = None;
+
+        let posts = [p1, p2];
+        let cols = prepare_scored_batch(&posts).expect("prepare batch");
+        assert_eq!(cols.ids, vec!["p1", "p2"]);
+        assert_eq!(cols.symbols, vec!["AAPL", "NVDA"]);
+        assert_eq!(cols.platforms, vec!["finnhub", "bluesky"]);
+        assert_eq!(cols.texts[0], "Apple beats guidance");
+        assert_eq!(cols.topic_ids, vec![-2, 4]);
+        assert_eq!(cols.topic_labels[0].as_deref(), Some("Earnings & Guidance"));
+        assert_eq!(cols.topic_labels[1], None);
+        assert_eq!(cols.source_publishers[0].as_deref(), Some("Reuters"));
+        assert_eq!(cols.source_tiers, vec![Some(1), Some(1)]);
+        assert_eq!(
+            cols.author_hashes,
+            vec![Some("author-hash"), Some("author-hash")]
+        );
+        assert_eq!(
+            cols.canonical_url_hashes,
+            vec![Some("url-hash"), Some("url-hash")]
+        );
+        assert_eq!(
+            cols.content_simhashes,
+            vec![Some(123456789), Some(123456789)]
+        );
+        assert_eq!(
+            cols.native_sentiments,
+            vec![Some("positive"), Some("positive")]
+        );
+        assert_eq!(cols.scores[0]["positive"], 0.7);
+        assert_eq!(cols.topic_model_versions[0], "zero-shot-onnx-v1");
+        assert_eq!(cols.topic_model_hashes[0], "a".repeat(64));
+        assert_eq!(cols.sentiment_model_versions[0], "finbert-news-onnx-v1");
+        assert_eq!(cols.sentiment_model_hashes[0], "b".repeat(64));
+    }
+
+    #[tokio::test]
+    async fn insert_scored_batch_empty_short_circuits_without_db() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/test")
+            .expect("lazy pool");
+        let db = DatabaseService { pool };
+        assert_eq!(db.insert_scored_batch(&[]).await.unwrap(), 0);
+    }
+
+    #[test]
+    fn batch_platform_returns_single_or_mixed() {
+        let ts = Utc.with_ymd_and_hms(2026, 8, 17, 14, 30, 0).unwrap();
+        let finnhub_1 = sample_scored_post("1", "AAPL", "finnhub", ts);
+        let finnhub_2 = sample_scored_post("2", "MSFT", "finnhub", ts);
+        let bluesky = sample_scored_post("3", "AAPL", "bluesky", ts);
+
+        assert_eq!(
+            DatabaseService::batch_platform(&[finnhub_1.clone(), finnhub_2]),
+            "finnhub"
+        );
+        assert_eq!(
+            DatabaseService::batch_platform(&[finnhub_1, bluesky]),
+            "mixed"
+        );
+        assert_eq!(DatabaseService::batch_platform(&[]), "mixed");
+    }
+
+    #[test]
+    fn insert_posts_bulk_sql_binds_all_27_columns_and_ignores_conflicts() {
+        for idx in 1..=27 {
+            let marker = format!("${idx}::");
+            assert!(
+                INSERT_POSTS_BULK_SQL.contains(&marker),
+                "missing placeholder {marker}"
+            );
+        }
+        assert!(INSERT_POSTS_BULK_SQL.contains("FROM UNNEST("));
+        assert!(INSERT_POSTS_BULK_SQL.contains("ON CONFLICT (platform, id, symbol) DO NOTHING"));
+    }
+
+    #[test]
+    fn rollup_and_prune_posts_sql_preserves_tier_weights_and_additive_merges() {
+        assert!(ROLLUP_AND_PRUNE_POSTS_SQL.contains("pg_advisory_xact_lock($1)"));
+        assert!(ROLLUP_AND_PRUNE_POSTS_SQL
+            .contains("('finnhub', 'alpaca', 'press_wire', 'yahoo_rss', 'sec_edgar')"));
+        assert!(ROLLUP_AND_PRUNE_POSTS_SQL.contains("WHEN 1 THEN 3.0"));
+        assert!(ROLLUP_AND_PRUNE_POSTS_SQL.contains("WHEN 2 THEN 1.8"));
+        assert!(ROLLUP_AND_PRUNE_POSTS_SQL.contains("LN(501.0)"));
+        assert!(ROLLUP_AND_PRUNE_POSTS_SQL.contains("DELETE FROM posts"));
+        assert!(ROLLUP_AND_PRUNE_POSTS_SQL.contains("INSERT INTO hourly_sentiment_agg"));
+        assert!(ROLLUP_AND_PRUNE_POSTS_SQL.contains("INSERT INTO hourly_sentiment_facts"));
+        assert!(ROLLUP_AND_PRUNE_POSTS_SQL
+            .contains("weight_sq_sum = hourly_sentiment_facts.weight_sq_sum"));
+        assert!(ROLLUP_AND_PRUNE_POSTS_SQL.contains("INSERT INTO hourly_sentiment_fact_snapshots"));
+    }
+
+    #[test]
+    fn rollup_and_prune_quotes_sql_preserves_ohlc_merge_and_ny_daily_buckets() {
+        assert!(ROLLUP_AND_PRUNE_QUOTES_SQL.contains("pg_advisory_xact_lock($1)"));
+        assert!(ROLLUP_AND_PRUNE_QUOTES_SQL.contains("America/New_York"));
+        assert!(ROLLUP_AND_PRUNE_QUOTES_SQL.contains("INSERT INTO market_hourly_facts"));
+        assert!(ROLLUP_AND_PRUNE_QUOTES_SQL.contains("INSERT INTO market_daily_facts"));
+        assert!(ROLLUP_AND_PRUNE_QUOTES_SQL.contains("EXCLUDED.first_observed_at"));
+        assert!(ROLLUP_AND_PRUNE_QUOTES_SQL.contains("EXCLUDED.last_observed_at"));
+        assert!(ROLLUP_AND_PRUNE_QUOTES_SQL.contains("GREATEST("));
+        assert!(ROLLUP_AND_PRUNE_QUOTES_SQL.contains("LEAST("));
+        assert!(ROLLUP_AND_PRUNE_QUOTES_SQL
+            .contains("market_hourly_facts.providers || EXCLUDED.providers"));
+    }
+
+    #[test]
+    fn upsert_pipeline_quality_sql_accumulates_duplicate_counts() {
+        assert!(UPSERT_PIPELINE_QUALITY_SQL.contains("hourly_pipeline_quality_facts"));
+        assert!(UPSERT_PIPELINE_QUALITY_SQL
+            .contains("count = hourly_pipeline_quality_facts.count + EXCLUDED.count"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_DSN"]
+    async fn live_postgres_insert_dedup_and_rollup_roundtrip() {
+        let dsn = std::env::var("TEST_DATABASE_DSN").expect("TEST_DATABASE_DSN must be set");
+        let db = DatabaseService::connect(&dsn).await.expect("connect db");
+        let suffix = Uuid::new_v4().simple().to_string();
+        let symbol = format!("TST{}", &suffix[..6]).to_uppercase();
+        let post_id = format!("storage-it-{suffix}");
+        let ts = Utc.with_ymd_and_hms(2025, 1, 15, 15, 0, 0).unwrap();
+        let cutoff = Utc.with_ymd_and_hms(2025, 1, 16, 0, 0, 0).unwrap();
+
+        let post = sample_scored_post(&post_id, &symbol, "finnhub", ts);
+        let inserted = db
+            .insert_scored_batch(&[post.clone(), post])
+            .await
+            .expect("insert deduplicated batch");
+        assert_eq!(inserted, 1);
+
+        let (rolled_up, pruned) = db
+            .rollup_and_prune_posts(cutoff, &[], 0.0, 100, 0.8)
+            .await
+            .expect("rollup and prune");
+        assert!(rolled_up >= 1);
+        assert!(pruned >= 1);
+
+        sqlx::query("DELETE FROM hourly_sentiment_fact_snapshots WHERE symbol = $1")
+            .bind(&symbol)
+            .execute(&db.pool)
+            .await
+            .expect("cleanup snapshots");
+        sqlx::query("DELETE FROM hourly_sentiment_facts WHERE symbol = $1")
+            .bind(&symbol)
+            .execute(&db.pool)
+            .await
+            .expect("cleanup facts");
+        sqlx::query("DELETE FROM hourly_sentiment_agg WHERE symbol = $1")
+            .bind(&symbol)
+            .execute(&db.pool)
+            .await
+            .expect("cleanup legacy agg");
     }
 }

@@ -149,16 +149,20 @@ async fn persist_scored_batch(
     }
 }
 
+fn compute_post_retention_cutoff(now: DateTime<Utc>, post_retention_days: i32) -> DateTime<Utc> {
+    (now - Duration::days(i64::from(post_retention_days)))
+        .date_naive()
+        .and_hms_opt(now.time().hour(), 0, 0)
+        .map(|value| DateTime::<Utc>::from_naive_utc_and_offset(value, Utc))
+        .unwrap_or(now - Duration::days(i64::from(post_retention_days)))
+}
+
 async fn run_rollup_scheduler(database: Arc<DatabaseService>, config: Config) {
     tokio::time::sleep(StdDuration::from_secs(60)).await;
 
     loop {
         let now = Utc::now();
-        let post_cutoff = (now - Duration::days(i64::from(config.post_retention_days)))
-            .date_naive()
-            .and_hms_opt(now.time().hour(), 0, 0)
-            .map(|value| DateTime::<Utc>::from_naive_utc_and_offset(value, Utc))
-            .unwrap_or(now - Duration::days(i64::from(config.post_retention_days)));
+        let post_cutoff = compute_post_retention_cutoff(now, config.post_retention_days);
         let quote_cutoff = now - Duration::days(i64::from(config.quote_retention_days));
 
         if let Err(error) = database
@@ -313,14 +317,45 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::db::INSERT_POSTS_BULK_SQL;
-    use super::is_permanent_sqlstate;
+    use super::{compute_post_retention_cutoff, is_permanent_post_error, is_permanent_sqlstate};
+    use chrono::{TimeZone, Utc};
 
     #[test]
     fn sqlstate_data_and_integrity_errors_are_permanent() {
         assert!(is_permanent_sqlstate("22001"));
+        assert!(is_permanent_sqlstate("22P02"));
         assert!(is_permanent_sqlstate("23505"));
+        assert!(is_permanent_sqlstate("23503"));
         assert!(!is_permanent_sqlstate("08006"));
         assert!(!is_permanent_sqlstate("40001"));
+        assert!(!is_permanent_sqlstate("40P01"));
+        assert!(!is_permanent_sqlstate("53300"));
+    }
+
+    #[test]
+    fn is_permanent_post_error_rejects_non_sqlx_errors() {
+        assert!(!is_permanent_post_error(&anyhow::anyhow!(
+            "transient failure"
+        )));
+        assert!(!is_permanent_post_error(&anyhow::Error::new(
+            sqlx::Error::RowNotFound
+        )));
+    }
+
+    #[test]
+    fn compute_post_retention_cutoff_truncates_to_utc_hour() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 26, 16, 47, 53).unwrap();
+        let cutoff = compute_post_retention_cutoff(now, 14);
+        assert_eq!(
+            cutoff,
+            Utc.with_ymd_and_hms(2026, 12, 12, 16, 0, 0).unwrap()
+        );
+
+        let midnight = Utc.with_ymd_and_hms(2026, 1, 2, 0, 15, 9).unwrap();
+        assert_eq!(
+            compute_post_retention_cutoff(midnight, 2),
+            Utc.with_ymd_and_hms(2025, 12, 31, 0, 0, 0).unwrap()
+        );
     }
 
     #[test]
