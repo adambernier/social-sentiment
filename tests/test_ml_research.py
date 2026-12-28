@@ -702,3 +702,27 @@ def test_parse_features_dataset_range_end_s_prefers_explicit_and_falls_back_safe
     # Legacy row lacking forward_range_end_at must purge at least 24h past timestamp.
     assert ds["range_end_s"][1] >= ds["timestamps_s"][1] + 24.0 * 3600.0
 
+
+def test_stocktwits_native_sentiment_not_in_missing_indicator_features():
+    analyze = _load_analyze()
+    assert "stocktwits_native_sentiment" not in analyze.MISSING_INDICATOR_FEATURES
+
+
+def test_paper_portfolio_tie_breaking_is_causal():
+    analyze = _load_analyze()
+    entry = np.array([100.0, 100.0])
+    exit_a = np.array([500.0, 150.0])
+    exit_b = np.array([150.0, 500.0])
+    ret = np.array([-10.0, 20.0])
+
+    s1 = analyze.simulate_paper_portfolio_py(
+        entry, exit_a, ret, initial_equity=10_000.0, max_concurrent=1, cost_bps=0.0
+    )
+    s2 = analyze.simulate_paper_portfolio_py(
+        entry, exit_b, ret, initial_equity=10_000.0, max_concurrent=1, cost_bps=0.0
+    )
+    assert s1["trades_taken"] == 1
+    assert s2["trades_taken"] == 1
+    assert math.isclose(s1["final_equity"], 9_000.0, abs_tol=1e-6)
+    assert math.isclose(s2["final_equity"], 9_000.0, abs_tol=1e-6)
+

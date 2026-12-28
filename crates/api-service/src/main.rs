@@ -7,9 +7,10 @@ mod signal_ledger;
 
 use anyhow::Result;
 use axum::{
-    extract::{ws::Message, ws::WebSocket, Query, State, WebSocketUpgrade},
+    extract::{ws::Message, ws::WebSocket, MatchedPath, Query, Request, State, WebSocketUpgrade},
     http::{HeaderValue, StatusCode},
-    response::IntoResponse,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::get,
     Json, Router,
 };
@@ -744,8 +745,86 @@ fn cors_layer_from_env() -> Option<CorsLayer> {
     })
 }
 
+const HTTP_DURATION_BUCKETS: [f64; 9] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0];
+
+struct HttpDurationHist {
+    buckets: [u64; HTTP_DURATION_BUCKETS.len()],
+    count: u64,
+    sum: f64,
+}
+
+impl Default for HttpDurationHist {
+    fn default() -> Self {
+        Self {
+            buckets: [0; HTTP_DURATION_BUCKETS.len()],
+            count: 0,
+            sum: 0.0,
+        }
+    }
+}
+
+static HTTP_REQUEST_DURATION: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), HttpDurationHist>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+async fn track_http_metrics(req: Request, next: Next) -> Response {
+    let method = req.method().as_str().to_owned();
+    let handler = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|p| p.as_str().to_owned())
+        .unwrap_or_else(|| "unmatched".to_owned());
+    let start = Instant::now();
+    let response = next.run(req).await;
+    // Skip /metrics and WebSocket upgrades so scrape/long-lived sockets don't skew API latency.
+    if !matches!(handler.as_str(), "/metrics" | "/api/stats/stream" | "/ws") {
+        let elapsed = start.elapsed().as_secs_f64();
+        if let Ok(mut map) = HTTP_REQUEST_DURATION.lock() {
+            let entry = map.entry((method, handler)).or_default();
+            for (idx, bound) in HTTP_DURATION_BUCKETS.iter().enumerate() {
+                if elapsed <= *bound {
+                    entry.buckets[idx] += 1;
+                }
+            }
+            entry.count += 1;
+            entry.sum += elapsed;
+        }
+    }
+    response
+}
+
+fn http_duration_metrics_body() -> String {
+    let mut out = String::from(
+        "# HELP http_request_duration_seconds HTTP request duration in seconds.\n\
+         # TYPE http_request_duration_seconds histogram\n",
+    );
+    let Ok(map) = HTTP_REQUEST_DURATION.lock() else {
+        return out;
+    };
+    let mut keys: Vec<_> = map.keys().collect();
+    keys.sort();
+    for key in keys {
+        let hist = &map[key];
+        let (method, handler) = key;
+        for (idx, bound) in HTTP_DURATION_BUCKETS.iter().enumerate() {
+            out.push_str(&format!(
+                "http_request_duration_seconds_bucket{{method=\"{method}\",handler=\"{handler}\",le=\"{bound}\"}} {}\n",
+                hist.buckets[idx]
+            ));
+        }
+        out.push_str(&format!(
+            "http_request_duration_seconds_bucket{{method=\"{method}\",handler=\"{handler}\",le=\"+Inf\"}} {}\n\
+             http_request_duration_seconds_sum{{method=\"{method}\",handler=\"{handler}\"}} {:.6}\n\
+             http_request_duration_seconds_count{{method=\"{method}\",handler=\"{handler}\"}} {}\n",
+            hist.count, hist.sum, hist.count
+        ));
+    }
+    out
+}
+
 async fn prometheus_handler() -> impl IntoResponse {
     let mut body = metrics_body("api");
+    body.push_str(&http_duration_metrics_body());
     body.push_str(&signal_ledger::prometheus_metrics_body());
     (
         [(
@@ -2090,8 +2169,9 @@ fn evaluate_signal_timeline(
         buckets[i].sentiment_sma = slice.iter().sum::<f64>() / slice.len() as f64;
     }
 
+    let decayed_opts: Vec<Option<f64>> = decayed.iter().copied().map(Some).collect();
     let macd_series = compute_sentiment_macd(
-        &raw_sentiment,
+        &decayed_opts,
         SIGNAL_SMA_PERIOD,
         SIGNAL_MACD_SLOW_PERIOD,
         SIGNAL_MACD_SIGNAL_PERIOD,
@@ -2424,6 +2504,7 @@ fn lagged_correlations(buckets: &[CorrelationBucket]) -> (f64, i32, Vec<LagSweep
     (max_r, best_lag, sweeps)
 }
 
+#[cfg(test)]
 const HOT_POSTS_HOURLY_SQL: &str = r#"
     SELECT
         date_trunc('hour', p.timestamp, 'UTC') AS bucket_hour,
@@ -2739,7 +2820,7 @@ async fn correlation_handler(
         Ok::<_, (StatusCode, String)>((primary_future_symbol, hourly_market_rows))
     };
 
-    let agg_fut = async {
+    let sentiment_fut = async {
         sqlx::query(
             r#"
             WITH canonical AS (
@@ -2780,7 +2861,7 @@ async fn correlation_handler(
                 FROM hourly_sentiment_facts
                 WHERE symbol = $1 AND bucket_hour >= $2
                   AND ($3::TEXT IS NULL OR platform = $3)
-                  AND ($4::TEXT IS NULL OR topic_label = $4 OR ($4 = 'General / Outlier' AND topic_label IS NULL))
+                  AND ($4::TEXT IS NULL OR topic_label = $4 OR ($4 = 'General / Outlier' AND (topic_label IS NULL OR topic_label = 'Unassigned')))
                 GROUP BY bucket_hour
             ),
             legacy AS (
@@ -2821,48 +2902,82 @@ async fn correlation_handler(
                       FROM canonical
                       WHERE canonical.bucket_hour = legacy.bucket_hour
                   )
+            ),
+            hot AS (
+                SELECT
+                    date_trunc('hour', p.timestamp, 'UTC') AS bucket_hour,
+                    COUNT(*) FILTER (WHERE p.sentiment = 'positive')::bigint AS positive_count,
+                    COUNT(*) FILTER (WHERE p.sentiment NOT IN ('positive', 'negative'))::bigint AS neutral_count,
+                    COUNT(*) FILTER (WHERE p.sentiment = 'negative')::bigint AS negative_count,
+                    COALESCE(SUM(derived.weight) FILTER (WHERE p.sentiment = 'positive'), 0.0)::double precision AS positive_weighted,
+                    COALESCE(SUM(derived.weight) FILTER (WHERE p.sentiment = 'negative'), 0.0)::double precision AS negative_weighted,
+                    COALESCE(SUM(derived.weight) FILTER (WHERE p.sentiment NOT IN ('positive', 'negative')), 0.0)::double precision AS neutral_weighted,
+                    COALESCE(SUM(derived.weight), 0.0)::double precision AS total_weighted,
+                    COALESCE(SUM(derived.weight * derived.weight), 0.0)::double precision AS total_weight_sq,
+                    COALESCE(SUM(derived.weight * derived.signal), 0.0)::double precision AS weighted_signal_sum,
+                    COALESCE(SUM(derived.signal), 0.0)::double precision AS signal_sum,
+                    COALESCE(SUM(derived.signal * derived.signal), 0.0)::double precision AS signal_sq_sum,
+                    COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('finnhub', 'alpaca', 'press_wire', 'yahoo_rss', 'sec_edgar')), 0.0)::double precision
+                        AS news_total_weighted,
+                    COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('finnhub', 'alpaca', 'press_wire', 'yahoo_rss', 'sec_edgar')), 0.0)::double precision
+                        AS news_weighted_signal,
+                    COALESCE(SUM(derived.weight) FILTER (WHERE p.platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::double precision
+                        AS social_total_weighted,
+                    COALESCE(SUM(derived.weight * derived.signal) FILTER (WHERE p.platform IN ('bluesky', 'stocktwits', 'reddit')), 0.0)::double precision
+                        AS social_weighted_signal,
+                    COALESCE(SUM(CASE WHEN p.topic_label IN ('Earnings & Guidance', 'M&A & Partnerships', 'Management & Insider', 'Product & Tech', 'Macro & Regulation') THEN 1 ELSE 0 END), 0)::bigint
+                        AS catalyst_posts
+                FROM posts AS p
+                CROSS JOIN LATERAL (
+                    SELECT
+                        CASE
+                            WHEN p.platform IN ('finnhub', 'alpaca', 'press_wire', 'yahoo_rss', 'sec_edgar') THEN
+                                CASE p.source_tier
+                                    WHEN 1 THEN 3.0
+                                    WHEN 2 THEN 1.8
+                                    ELSE 1.0
+                                END
+                            ELSE LEAST(LN(GREATEST(COALESCE(p.engagement, 1), 0) + 1.0), LN(501.0))
+                        END AS weight,
+                        COALESCE(
+                            (p.scores ->> 'positive')::double precision,
+                            CASE WHEN p.sentiment = 'positive' THEN 1.0 ELSE 0.0 END
+                        ) - COALESCE(
+                            (p.scores ->> 'negative')::double precision,
+                            CASE WHEN p.sentiment = 'negative' THEN 1.0 ELSE 0.0 END
+                        ) AS signal
+                ) AS derived
+                WHERE p.symbol = $1 AND p.timestamp >= $2
+                  AND ($3::TEXT IS NULL OR p.platform = $3)
+                  AND ($4::TEXT IS NULL OR p.topic_label = $4 OR ($4 = 'General / Outlier' AND p.topic_label IS NULL))
+                GROUP BY date_trunc('hour', p.timestamp, 'UTC')
             )
             SELECT
-                bucket_hour,
-                positive_count,
-                neutral_count,
-                negative_count,
-                positive_weighted,
-                negative_weighted,
-                neutral_weighted,
-                total_weighted,
-                total_weight_sq,
-                weighted_signal_sum,
-                signal_sum,
-                signal_sq_sum,
-                news_total_weighted,
-                news_weighted_signal,
-                social_total_weighted,
-                social_weighted_signal,
-                catalyst_posts,
-                (weighted_signal_sum / NULLIF(total_weighted, 0))::double precision AS sentiment_index
+                bucket_hour, positive_count, neutral_count, negative_count,
+                positive_weighted, negative_weighted, neutral_weighted,
+                total_weighted, total_weight_sq, weighted_signal_sum,
+                signal_sum, signal_sq_sum, news_total_weighted,
+                news_weighted_signal, social_total_weighted,
+                social_weighted_signal, catalyst_posts
             FROM canonical
             UNION ALL
             SELECT
-                bucket_hour,
-                positive_count,
-                neutral_count,
-                negative_count,
-                positive_weighted,
-                negative_weighted,
-                neutral_weighted,
-                total_weighted,
-                total_weight_sq,
-                weighted_signal_sum,
-                signal_sum,
-                signal_sq_sum,
-                news_total_weighted,
-                news_weighted_signal,
-                social_total_weighted,
-                social_weighted_signal,
-                catalyst_posts,
-                (weighted_signal_sum / NULLIF(total_weighted, 0))::double precision AS sentiment_index
+                bucket_hour, positive_count, neutral_count, negative_count,
+                positive_weighted, negative_weighted, neutral_weighted,
+                total_weighted, total_weight_sq, weighted_signal_sum,
+                signal_sum, signal_sq_sum, news_total_weighted,
+                news_weighted_signal, social_total_weighted,
+                social_weighted_signal, catalyst_posts
             FROM legacy
+            UNION ALL
+            SELECT
+                bucket_hour, positive_count, neutral_count, negative_count,
+                positive_weighted, negative_weighted, neutral_weighted,
+                total_weighted, total_weight_sq, weighted_signal_sum,
+                signal_sum, signal_sq_sum, news_total_weighted,
+                news_weighted_signal, social_total_weighted,
+                social_weighted_signal, catalyst_posts
+            FROM hot
             ORDER BY bucket_hour
             "#,
         )
@@ -2874,17 +2989,6 @@ async fn correlation_handler(
         .fetch_all(&state.pool)
         .await
         .map_err(internal_error)
-    };
-
-    let hot_posts_fut = async {
-        sqlx::query(HOT_POSTS_HOURLY_SQL)
-            .bind(&symbol)
-            .bind(warmup_cutoff)
-            .bind(platform.as_deref())
-            .bind(topic.as_deref())
-            .fetch_all(&state.pool)
-            .await
-            .map_err(internal_error)
     };
 
     let latest_session_fut = async {
@@ -2932,26 +3036,27 @@ async fn correlation_handler(
             r#"
             WITH vix_window AS (
                 SELECT
-                    bucket_hour AS observed_at,
-                    close_price AS price
+                    COALESCE(last_observed_at, bucket_hour + INTERVAL '59 minutes') AS observed_at,
+                    close_price AS price,
+                    1 AS source_rank
                 FROM market_hourly_facts
-                WHERE symbol = $1 AND bucket_hour >= $2
+                WHERE symbol = $1 AND bucket_hour >= $2 AND close_price IS NOT NULL AND close_price > 0
 
                 UNION ALL
 
                 SELECT
-                    date_trunc('hour', timestamp, 'UTC') AS observed_at,
-                    (array_agg(price ORDER BY timestamp DESC))[1] AS price
+                    timestamp AS observed_at,
+                    price,
+                    0 AS source_rank
                 FROM stock_quotes
-                WHERE symbol = $1 AND timestamp >= $2
-                GROUP BY date_trunc('hour', timestamp, 'UTC')
+                WHERE symbol = $1 AND timestamp >= $2 AND price IS NOT NULL AND price > 0
 
                 UNION ALL
 
                 (
-                    SELECT timestamp AS observed_at, price
+                    SELECT timestamp AS observed_at, price, 0 AS source_rank
                     FROM stock_quotes
-                    WHERE symbol = $1 AND timestamp < $2
+                    WHERE symbol = $1 AND timestamp < $2 AND price IS NOT NULL AND price > 0
                     ORDER BY timestamp DESC
                     LIMIT 1
                 )
@@ -2959,17 +3064,20 @@ async fn correlation_handler(
                 UNION ALL
 
                 (
-                    SELECT bucket_hour AS observed_at, close_price AS price
+                    SELECT
+                        COALESCE(last_observed_at, bucket_hour + INTERVAL '59 minutes') AS observed_at,
+                        close_price AS price,
+                        1 AS source_rank
                     FROM market_hourly_facts
-                    WHERE symbol = $1 AND bucket_hour < $2
+                    WHERE symbol = $1 AND bucket_hour < $2 AND close_price IS NOT NULL AND close_price > 0
                     ORDER BY bucket_hour DESC
                     LIMIT 1
                 )
             )
-            SELECT observed_at, (array_agg(price ORDER BY observed_at DESC))[1] AS price
+            SELECT DISTINCT ON (observed_at) observed_at, price
             FROM vix_window
-            GROUP BY observed_at
-            ORDER BY observed_at ASC
+            WHERE price IS NOT NULL AND price > 0
+            ORDER BY observed_at ASC, source_rank ASC
             "#,
         )
         .bind(&state.vix_symbol)
@@ -3100,8 +3208,7 @@ async fn correlation_handler(
 
     let (
         (primary_future_symbol, hourly_market_rows),
-        agg_rows,
-        hot_post_rows,
+        sentiment_rows,
         latest_market_session,
         pe_history,
         vix_history,
@@ -3111,8 +3218,7 @@ async fn correlation_handler(
         sec_filing_rows,
     ) = tokio::try_join!(
         market_fut,
-        agg_fut,
-        hot_posts_fut,
+        sentiment_fut,
         latest_session_fut,
         pe_history_fut,
         vix_history_fut,
@@ -3305,8 +3411,8 @@ async fn correlation_handler(
         }
     }
 
-    // 2. Apply canonical facts and legacy aggregates (cold tier)
-    for row in agg_rows {
+    // 2. Apply single-snapshot cold (canonical/legacy) + hot hourly sentiment rows
+    for row in sentiment_rows {
         let b_hour: DateTime<Utc> = row.get("bucket_hour");
         let b_hour_aligned = b_hour
             .with_minute(0)
@@ -3317,48 +3423,22 @@ async fn correlation_handler(
             let pos = row.get::<i64, _>("positive_count");
             let neu = row.get::<i64, _>("neutral_count");
             let neg = row.get::<i64, _>("negative_count");
-            let cold_n = (pos + neu + neg).max(0) as f64;
+            let row_n = (pos + neu + neg).max(0) as f64;
             let tw: f64 = row.get("total_weighted");
             let tw_sq: f64 = row.get("total_weight_sq");
-            let ws: f64 = row.get("weighted_signal_sum");
-            full_buckets[idx].positive = pos;
-            full_buckets[idx].neutral = neu;
-            full_buckets[idx].negative = neg;
-            accum[idx].total_weighted = tw;
+            full_buckets[idx].positive += pos;
+            full_buckets[idx].neutral += neu;
+            full_buckets[idx].negative += neg;
+            accum[idx].total_weighted += tw;
             // Use persisted exact weight_sq_sum when present (migration 0010+),
             // falling back to uniform-weight approximation for legacy pre-0010 rows.
-            accum[idx].total_weight_sq = if tw_sq > 0.0 {
+            accum[idx].total_weight_sq += if tw_sq > 0.0 {
                 tw_sq
-            } else if cold_n > 0.0 {
-                (tw * tw) / cold_n
+            } else if row_n > 0.0 {
+                (tw * tw) / row_n
             } else {
                 0.0
             };
-            accum[idx].weighted_signal = ws;
-            accum[idx].unweighted_signal_sum = row.get("signal_sum");
-            accum[idx].unweighted_signal_sq_sum = row.get("signal_sq_sum");
-            accum[idx].news_total_weighted = row.get("news_total_weighted");
-            accum[idx].news_weighted_signal = row.get("news_weighted_signal");
-            accum[idx].social_total_weighted = row.get("social_total_weighted");
-            accum[idx].social_weighted_signal = row.get("social_weighted_signal");
-            accum[idx].catalyst_posts = row.get("catalyst_posts");
-        }
-    }
-
-    // 3. Overlay with SQL-aggregated hourly live posts (hot tier)
-    for row in hot_post_rows {
-        let b_hour: DateTime<Utc> = row.get("bucket_hour");
-        let b_hour_aligned = b_hour
-            .with_minute(0)
-            .and_then(|v| v.with_second(0))
-            .and_then(|v| v.with_nanosecond(0))
-            .unwrap_or(b_hour);
-        if let Some(&idx) = bucket_indices.get(&b_hour_aligned) {
-            full_buckets[idx].positive += row.get::<i64, _>("positive_count");
-            full_buckets[idx].neutral += row.get::<i64, _>("neutral_count");
-            full_buckets[idx].negative += row.get::<i64, _>("negative_count");
-            accum[idx].total_weighted += row.get::<f64, _>("total_weighted");
-            accum[idx].total_weight_sq += row.get::<f64, _>("total_weight_sq");
             accum[idx].weighted_signal += row.get::<f64, _>("weighted_signal_sum");
             accum[idx].unweighted_signal_sum += row.get::<f64, _>("signal_sum");
             accum[idx].unweighted_signal_sq_sum += row.get::<f64, _>("signal_sq_sum");
@@ -3774,6 +3854,7 @@ fn build_app(state: AppState) -> Router {
         .merge(admin::router())
         .merge(docs::router())
         .merge(global_context::router())
+        .layer(middleware::from_fn(track_http_metrics))
         .with_state(state);
     if let Some(cors) = cors_layer_from_env() {
         app = app.layer(cors);
@@ -4504,6 +4585,18 @@ mod tests {
         let (status, _, _) =
             oneshot_request(super::build_app(test_state("top-secret", true)), req).await;
         assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Blank symbol creation is rejected with 422 after passing auth.
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/admin/symbols")
+            .header("x-api-key", "top-secret")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(r#"{"symbol":"   "}"#))
+            .unwrap();
+        let (status, _, _) =
+            oneshot_request(super::build_app(test_state("top-secret", true)), req).await;
+        assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[tokio::test]
@@ -4570,14 +4663,6 @@ mod tests {
     #[tokio::test]
     async fn metrics_and_docs_routes_respond_without_db() {
         let req = axum::http::Request::builder()
-            .uri("/metrics")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let (status, _, body) = oneshot_request(super::build_app(test_state("", false)), req).await;
-        assert_eq!(status, axum::http::StatusCode::OK);
-        assert!(String::from_utf8(body).unwrap().contains("signal_ledger_"));
-
-        let req = axum::http::Request::builder()
             .uri("/openapi.json")
             .body(axum::body::Body::empty())
             .unwrap();
@@ -4588,6 +4673,18 @@ mod tests {
         assert!(spec["paths"].get("/api/health").is_some());
         assert!(spec["paths"].get("/api/posts").is_some());
         assert!(spec["paths"].get("/api/stats/signal-ledger").is_some());
+
+        let req = axum::http::Request::builder()
+            .uri("/metrics")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, _, body) = oneshot_request(super::build_app(test_state("", false)), req).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let metrics_text = String::from_utf8(body).unwrap();
+        assert!(metrics_text.contains("signal_ledger_"));
+        assert!(metrics_text.contains(
+            "http_request_duration_seconds_count{method=\"GET\",handler=\"/openapi.json\"}"
+        ));
 
         let req = axum::http::Request::builder()
             .uri("/docs")

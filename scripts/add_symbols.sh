@@ -18,11 +18,11 @@ fi
 
 # One JSON object per symbol. Edit freely before running.
 read -r -d '' SYMBOLS <<'JSON' || true
-{"symbol":"AAPL","keywords":["Apple","iPhone","Tim Cook","Vision Pro"],"future":"NQ=F","sector":"Technology","require_uppercase":false,"block_phrases":["apple pie","big apple","apple juice","apple cider","adam's apple"],"is_active":true}
-{"symbol":"INTC","keywords":["Intel","Lip-Bu Tan","Intel Foundry"],"future":"NQ=F","sector":"Semiconductors","require_uppercase":false,"block_phrases":["intel on","got intel","the intel","intelligence"],"is_active":true}
-{"symbol":"IREN","keywords":["Iris Energy","IREN Limited"],"future":"RTY=F","sector":"Crypto Mining","require_uppercase":false,"block_phrases":[],"is_active":true}
-{"symbol":"AVGO","keywords":["Broadcom","Hock Tan","VMware"],"future":"NQ=F","sector":"Semiconductors","require_uppercase":false,"block_phrases":[],"is_active":true}
-{"symbol":"GOOGL","keywords":["Google","Alphabet","Sundar Pichai","Waymo","YouTube"],"future":"NQ=F","sector":"Communication Services","require_uppercase":false,"block_phrases":["google it","googled","just google","google search"],"is_active":true}
+{"symbol":"AAPL","keywords":["Apple","iPhone","Tim Cook","Vision Pro"],"future":"NQ=F","sector":"XLK","require_uppercase":false,"block_phrases":["apple pie","big apple","apple juice","apple cider","adam's apple"],"is_active":true}
+{"symbol":"INTC","keywords":["Intel","Lip-Bu Tan","Intel Foundry"],"future":"NQ=F","sector":"SMH","require_uppercase":false,"block_phrases":["intel on","got intel","the intel","intelligence"],"is_active":true}
+{"symbol":"IREN","keywords":["Iris Energy","IREN Limited"],"future":"RTY=F","sector":"WGMI","require_uppercase":false,"block_phrases":[],"is_active":true}
+{"symbol":"AVGO","keywords":["Broadcom","Hock Tan","VMware"],"future":"NQ=F","sector":"SMH","require_uppercase":false,"block_phrases":[],"is_active":true}
+{"symbol":"GOOGL","keywords":["Google","Alphabet","Sundar Pichai","Waymo","YouTube"],"future":"NQ=F","sector":"XLC","require_uppercase":false,"block_phrases":["google it","googled","just google","google search"],"is_active":true}
 {"symbol":"SWYGX","keywords":[],"future":null,"sector":"AOA","require_uppercase":false,"require_cashtag":true,"block_phrases":[],"is_active":true}
 JSON
 

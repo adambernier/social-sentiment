@@ -178,7 +178,9 @@ pub async fn load_histories(
     let vix_rows = sqlx::query(
         r#"
         WITH vix_window AS (
-            SELECT bucket_hour AS observed_at, close_price AS price
+            SELECT
+                COALESCE(last_observed_at, bucket_hour + INTERVAL '59 minutes') AS observed_at,
+                close_price AS price
             FROM market_hourly_facts
             WHERE symbol = '^VIX' AND bucket_hour >= $1 - INTERVAL '14 days'
             UNION ALL

@@ -208,6 +208,15 @@ async fn create_symbol(
     Json(symbol): Json<TrackedSymbol>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     authorize(&headers, &state)?;
+    let normalized_symbol = symbol.symbol.trim().to_uppercase();
+    if normalized_symbol.is_empty()
+        || normalized_symbol.len() > 20
+        || normalized_symbol.chars().any(char::is_whitespace)
+    {
+        return Err(ApiError::unprocessable(
+            "symbol must be 1 to 20 non-whitespace characters",
+        ));
+    }
     let result = sqlx::query(
         r#"
         INSERT INTO tracked_symbols (
@@ -217,7 +226,7 @@ async fn create_symbol(
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         "#,
     )
-    .bind(&symbol.symbol)
+    .bind(&normalized_symbol)
     .bind(SqlJson(&symbol.keywords))
     .bind(&symbol.future)
     .bind(&symbol.sector)

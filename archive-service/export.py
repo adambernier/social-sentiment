@@ -120,6 +120,7 @@ def _write_parquet(
     cursor,
     output_path: Path,
     time_column: str,
+    exported_keys: list[tuple[str, str, str, str]] | None = None,
 ) -> tuple[int, datetime | date | None, datetime | date | None, list[dict]]:
     arrow_schema = _arrow_schema(cursor.description)
     schema_metadata = [
@@ -133,10 +134,17 @@ def _write_parquet(
     row_count = 0
     min_event = None
     max_event = None
-    event_index = next(
-        index
-        for index, column in enumerate(cursor.description)
-        if column.name == time_column
+    col_indices = {column.name: index for index, column in enumerate(cursor.description)}
+    event_index = col_indices[time_column]
+    key_indices = (
+        (
+            col_indices["platform"],
+            col_indices["source_post_id"],
+            col_indices["symbol"],
+            col_indices["cohort"],
+        )
+        if exported_keys is not None
+        else None
     )
 
     with pq.ParquetWriter(
@@ -146,6 +154,10 @@ def _write_parquet(
         write_statistics=True,
     ) as writer:
         while rows := cursor.fetchmany(BATCH_SIZE):
+            if exported_keys is not None and key_indices is not None:
+                p_i, id_i, s_i, c_i = key_indices
+                for row in rows:
+                    exported_keys.append((row[p_i], row[id_i], row[s_i], row[c_i]))
             arrays = []
             for index, field in enumerate(arrow_schema):
                 values = [
@@ -201,6 +213,9 @@ def export_dataset(
     time_column = DATASETS[dataset]
     stage_cutoff = datetime.now(timezone.utc)
     output_path = workdir / f"{dataset}.parquet"
+    exported_keys: list[tuple[str, str, str, str]] | None = (
+        [] if dataset == "raw_post_archive_staging" else None
+    )
 
     with conn.cursor() as cursor:
         params: list = [start, end]
@@ -211,6 +226,7 @@ def export_dataset(
             cursor,
             output_path,
             time_column,
+            exported_keys=exported_keys,
         )
 
     checksum = _sha256(output_path)
@@ -294,15 +310,25 @@ def export_dataset(
             ],
         )
         manifest_id = cursor.fetchone()[0]
-        if dataset == "raw_post_archive_staging":
+        if dataset == "raw_post_archive_staging" and exported_keys:
+            # Mark only the exact primary-key tuples written to Parquet so
+            # concurrently committed rollup rows (whose transaction-start
+            # staged_at <= stage_cutoff) are never falsely marked archived.
+            platforms, post_ids, symbols, cohorts = map(list, zip(*exported_keys))
             cursor.execute(
                 """
-                UPDATE raw_post_archive_staging
+                UPDATE raw_post_archive_staging AS s
                 SET archived_at = NOW(), manifest_id = %s
-                WHERE event_at >= %s AND event_at < %s
-                  AND archived_at IS NULL AND staged_at <= %s
+                FROM UNNEST(
+                    %s::TEXT[], %s::TEXT[], %s::TEXT[], %s::TEXT[]
+                ) AS exported(platform, source_post_id, symbol, cohort)
+                WHERE s.platform = exported.platform
+                  AND s.source_post_id = exported.source_post_id
+                  AND s.symbol = exported.symbol
+                  AND s.cohort = exported.cohort
+                  AND s.archived_at IS NULL
                 """,
-                [manifest_id, start, end, stage_cutoff],
+                [manifest_id, platforms, post_ids, symbols, cohorts],
             )
 
     return ExportResult(
@@ -344,7 +370,7 @@ def main() -> None:
 
     s3_client = boto3.client(
         "s3",
-        endpoint_url=os.environ.get("SPACES_ENDPOINT"),
+        endpoint_url=os.environ.get("SPACES_ENDPOINT") or None,
         region_name=os.environ.get("SPACES_REGION", "us-east-1"),
     )
     datasets = args.datasets or list(DATASETS)

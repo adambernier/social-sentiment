@@ -235,16 +235,21 @@ fn producer_metrics_body() -> String {
 }
 
 pub fn metrics_body(service: &str) -> String {
-    let mut body = format!(
-        "# HELP messages_processed_total Successfully processed pipeline messages.\n\
-         # TYPE messages_processed_total counter\n\
-         messages_processed_total{{service=\"{service}\"}} {}\n\
-         # HELP message_processing_errors_total Pipeline message processing failures.\n\
-         # TYPE message_processing_errors_total counter\n\
-         message_processing_errors_total{{service=\"{service}\"}} {}\n",
-        MESSAGES_PROCESSED.load(Ordering::Relaxed),
-        PROCESSING_ERRORS.load(Ordering::Relaxed),
-    );
+    let processed = MESSAGES_PROCESSED.load(Ordering::Relaxed);
+    let errors = PROCESSING_ERRORS.load(Ordering::Relaxed);
+    let is_worker = matches!(service, "preprocessing" | "sentiment" | "storage");
+    let mut body = if is_worker || processed > 0 || errors > 0 {
+        format!(
+            "# HELP messages_processed_total Successfully processed pipeline messages.\n\
+             # TYPE messages_processed_total counter\n\
+             messages_processed_total{{service=\"{service}\"}} {processed}\n\
+             # HELP message_processing_errors_total Pipeline message processing failures.\n\
+             # TYPE message_processing_errors_total counter\n\
+             message_processing_errors_total{{service=\"{service}\"}} {errors}\n",
+        )
+    } else {
+        String::new()
+    };
     body.push_str(&producer_metrics_body());
     body
 }
@@ -297,5 +302,8 @@ mod tests {
         assert!(body.contains(
             "sentiment_native_agreement_total{platform=\"stocktwits\",outcome=\"agree\"}"
         ));
+        assert!(!body.contains("messages_processed_total{service=\"test\"}"));
+        let worker_body = metrics_body("preprocessing");
+        assert!(worker_body.contains("messages_processed_total{service=\"preprocessing\"}"));
     }
 }

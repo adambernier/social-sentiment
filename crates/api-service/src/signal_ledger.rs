@@ -197,9 +197,7 @@ fn should_run_snapshot_scan(
     grace_minutes: u32,
 ) -> bool {
     let current_hour = truncate_to_utc_hour(now);
-    let past_grace = now.minute() >= grace_minutes;
-    scan_state.last_scanned_hour != Some(current_hour)
-        || (!scan_state.scanned_after_grace && past_grace)
+    now.minute() >= grace_minutes && scan_state.last_scanned_hour != Some(current_hour)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2226,28 +2224,25 @@ mod tests {
         let grace = DEFAULT_LEDGER_HOUR_CLOSE_GRACE_MINUTES;
         assert_eq!(grace, 16);
 
-        // Startup always runs.
-        assert!(should_run_snapshot_scan(
+        // Before :16 grace window -> wait so closed-hour candidates are never frozen prematurely.
+        assert!(!should_run_snapshot_scan(
             t("2026-12-21T20:00:30Z"),
             state,
             grace
         ));
-        state.last_scanned_hour = Some(truncate_to_utc_hour(t("2026-12-21T20:00:30Z")));
-        state.scanned_after_grace = false;
-
-        // Still before :16 grace window in same hour -> skip.
         assert!(!should_run_snapshot_scan(
-            t("2026-12-21T20:15:30Z"),
+            t("2026-12-21T20:15:59Z"),
             state,
             grace
         ));
 
-        // Once >= :16 in same hour and we only scanned pre-grace -> run one confirmatory scan.
+        // At or after :16 in the hour -> run once.
         assert!(should_run_snapshot_scan(
             t("2026-12-21T20:16:00Z"),
             state,
             grace
         ));
+        state.last_scanned_hour = Some(truncate_to_utc_hour(t("2026-12-21T20:16:00Z")));
         state.scanned_after_grace = true;
 
         // Subsequent ticks in the same hour skip.
@@ -2262,9 +2257,14 @@ mod tests {
             grace
         ));
 
-        // Next UTC hour triggers a fresh scan.
-        assert!(should_run_snapshot_scan(
+        // Next UTC hour waits for grace before firing.
+        assert!(!should_run_snapshot_scan(
             t("2026-12-21T21:00:10Z"),
+            state,
+            grace
+        ));
+        assert!(should_run_snapshot_scan(
+            t("2026-12-21T21:16:00Z"),
             state,
             grace
         ));

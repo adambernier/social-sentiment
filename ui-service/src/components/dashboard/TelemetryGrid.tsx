@@ -78,9 +78,11 @@ export default function TelemetryGrid({ state, computed }: DashboardDataProps) {
       </div>
 
       {/* 2. Bullish Sentiment */}
-      <div className="bg-slate-900/40 backdrop-blur-md border border-emerald-500/20 rounded-2xl p-4 hover:bg-slate-900/60 transition-colors relative flex flex-col justify-between overflow-hidden">
-        <div className="absolute top-0 right-0 p-3 opacity-10 pointer-events-none">
-          <TrendingUp className="w-10 h-10 text-emerald-500" />
+      <div className="bg-slate-900/40 backdrop-blur-md border border-emerald-500/20 rounded-2xl p-4 hover:bg-slate-900/60 transition-colors relative flex flex-col justify-between">
+        <div className="absolute inset-0 overflow-hidden rounded-2xl pointer-events-none">
+          <div className="absolute top-0 right-0 p-3 opacity-10">
+            <TrendingUp className="w-10 h-10 text-emerald-500" />
+          </div>
         </div>
         <div className="flex items-center gap-2 text-emerald-400 mb-1">
           <span className="text-xs font-medium flex items-center">
@@ -102,9 +104,11 @@ export default function TelemetryGrid({ state, computed }: DashboardDataProps) {
       </div>
 
       {/* 3. Bearish Sentiment */}
-      <div className="bg-slate-900/40 backdrop-blur-md border border-rose-500/20 rounded-2xl p-4 hover:bg-slate-900/60 transition-colors relative flex flex-col justify-between overflow-hidden">
-        <div className="absolute top-0 right-0 p-3 opacity-10 pointer-events-none">
-          <TrendingDown className="w-10 h-10 text-rose-500" />
+      <div className="bg-slate-900/40 backdrop-blur-md border border-rose-500/20 rounded-2xl p-4 hover:bg-slate-900/60 transition-colors relative flex flex-col justify-between">
+        <div className="absolute inset-0 overflow-hidden rounded-2xl pointer-events-none">
+          <div className="absolute top-0 right-0 p-3 opacity-10">
+            <TrendingDown className="w-10 h-10 text-rose-500" />
+          </div>
         </div>
         <div className="flex items-center gap-2 text-rose-400 mb-1">
           <span className="text-xs font-medium flex items-center">

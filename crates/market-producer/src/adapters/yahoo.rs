@@ -551,6 +551,13 @@ impl QuoteProvider for YahooProvider {
             return Ok(AdapterOutcome::success(Vec::new()));
         }
         let root = &outcome.items[0];
+        if let Some(result) = root.pointer("/chart/result/0") {
+            if result.get("timestamp").is_none()
+                || result.get("timestamp").is_some_and(|v| v.is_null())
+            {
+                return Ok(AdapterOutcome::success(Vec::new()));
+            }
+        }
         let mut bars = parse_chart(root)?;
         let Some(latest) = bars.pop() else {
             return Ok(AdapterOutcome::success(Vec::new()));

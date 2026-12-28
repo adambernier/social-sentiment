@@ -202,7 +202,19 @@ async fn poll_quotes(
             continue;
         }
         limiter.acquire().await;
-        let outcome = provider.fetch_quote(&symbol, &session).await?;
+        let outcome = match provider.fetch_quote(&symbol, &session).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                warn!(symbol = %symbol, %error, "quote fetch failed; continuing with remaining symbols");
+                record_provider_status(
+                    "market",
+                    provider.provider_name(),
+                    ProviderStatus::TransientError,
+                );
+                backoff.record(&symbol, false, Instant::now());
+                continue;
+            }
+        };
         record_provider_status("market", provider.provider_name(), outcome.status);
         backoff.record(
             &symbol,
@@ -255,9 +267,18 @@ async fn poll_fundamentals(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("SPY");
-        let outcome = provider
-            .fetch_fundamentals(&symbol.symbol, baseline)
-            .await?;
+        let outcome = match provider.fetch_fundamentals(&symbol.symbol, baseline).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                warn!(symbol = %symbol.symbol, baseline = %baseline, %error, "fundamentals fetch failed; continuing");
+                record_provider_status(
+                    "market",
+                    "yahoo-fundamentals",
+                    ProviderStatus::TransientError,
+                );
+                continue;
+            }
+        };
         record_provider_status("market", "yahoo-fundamentals", outcome.status);
         for metrics in outcome.items {
             repository.upsert_metrics(&metrics).await?;
@@ -305,14 +326,37 @@ async fn poll_global_bars(
             } else {
                 TimeDelta::days(10)
             };
-            let outcome = provider
+            let outcome = match provider
                 .fetch_bars(
                     &instrument,
                     interval,
                     now - lookback,
                     now + TimeDelta::days(1),
                 )
-                .await?;
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    warn!(
+                        instrument = %instrument.instrument_key,
+                        interval = %interval,
+                        %error,
+                        "global bar fetch failed; continuing"
+                    );
+                    record_provider_status(
+                        "global-market",
+                        provider_name,
+                        ProviderStatus::TransientError,
+                    );
+                    increment_global_provider_request(
+                        provider_name,
+                        &format!("bars_{interval}"),
+                        status_name(ProviderStatus::TransientError),
+                    );
+                    backoff.record(&request_key, false, Instant::now());
+                    continue;
+                }
+            };
             record_provider_status("global-market", provider_name, outcome.status);
             let data_type = format!("bars_{interval}");
             increment_global_provider_request(

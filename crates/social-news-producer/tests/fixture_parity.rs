@@ -93,7 +93,32 @@ fn cursor_units_retain_publish_before_commit_boundaries() {
     assert_eq!(outcome.items.len(), 2);
     assert_eq!(outcome.items[0].posts.len(), 1);
     assert!(outcome.items[1].posts.is_empty());
-    assert_eq!(outcome.items[1].cursor_key, "finnhub_702");
+    assert_eq!(outcome.items[1].cursor_key, "AAPL:finnhub_702");
+}
+
+#[test]
+fn finnhub_and_alpaca_scope_cursor_keys_by_symbol() {
+    let now = Utc.with_ymd_and_hms(2026, 8, 22, 12, 0, 0).unwrap();
+    let other_sym = SymbolConfig {
+        symbol: "NVDA".into(),
+        keywords: vec!["Nvidia".into()],
+        future: None,
+        sector: Some("SMH".into()),
+        require_uppercase: false,
+        block_phrases: Vec::new(),
+        require_cashtag: false,
+    };
+    let fh_case = fixture("finnhub");
+    let fh_aapl = adapters::finnhub::parse(&body(&fh_case, "success"), &symbol(), |_| false, now);
+    let fh_nvda = adapters::finnhub::parse(&body(&fh_case, "success"), &other_sym, |_| false, now);
+    assert_eq!(fh_aapl.items[0].cursor_key, "AAPL:finnhub_701");
+    assert_eq!(fh_nvda.items[0].cursor_key, "NVDA:finnhub_701");
+
+    let ap_case = fixture("alpaca");
+    let ap_aapl = adapters::alpaca::parse(&body(&ap_case, "success"), &symbol(), |_| false, now);
+    let ap_nvda = adapters::alpaca::parse(&body(&ap_case, "success"), &other_sym, |_| false, now);
+    assert_eq!(ap_aapl.items[0].cursor_key, "AAPL:alpaca_801");
+    assert_eq!(ap_nvda.items[0].cursor_key, "NVDA:alpaca_801");
 }
 
 #[test]

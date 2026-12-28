@@ -52,6 +52,9 @@ pub const TRIPLE_BARRIER_HORIZON_OPEN_BARS: usize = 6;
 /// Default minimum spacing in regular-session hours between emitted buy arrows.
 pub const SIGNAL_COOLDOWN_OPEN_BARS: usize = 4;
 
+/// Minimum magnitude required on both news & social sentiment for cross-channel consensus.
+pub const V3_CONSENSUS_MIN_SENTIMENT: f64 = 0.05;
+
 /// V3 threshold below which negative news penalizes a bullish setup (`news_sentiment < -0.10`).
 pub const V3_NEGATIVE_NEWS_THRESHOLD: f64 = -0.10;
 
@@ -806,11 +809,13 @@ pub fn compute_opportunity_v3(inputs: &OpportunityV3Inputs) -> OpportunityResult
         }
     }
 
-    // 3. Cross-channel News + Social consensus (or active negative-news contradiction)
+    // 3. Cross-channel News + Social consensus (gated on sample size/N_eff + noise floor)
+    //    or active negative-news contradiction (always fires as a downside risk guard).
     let news = inputs.news_sentiment.filter(|v| v.is_finite());
     let social = inputs.social_sentiment.filter(|v| v.is_finite());
     if let (Some(ns), Some(ss)) = (news, social) {
-        if ns > 0.0 && ss > 0.0 {
+        if sentiment_sample_ok && ns > V3_CONSENSUS_MIN_SENTIMENT && ss > V3_CONSENSUS_MIN_SENTIMENT
+        {
             let item = ChecklistItem::NewsSocialConsensus;
             score_pct += item.points_v3_pct();
             items.push(item);
@@ -827,16 +832,18 @@ pub fn compute_opportunity_v3(inputs: &OpportunityV3Inputs) -> OpportunityResult
         }
     }
 
-    // 4. Ticker-relative 28d sentiment shock
-    if let Some(z) = inputs.sentiment_z_score.filter(|v| v.is_finite()) {
-        if z >= V3_STRONG_SENTIMENT_Z {
-            let item = ChecklistItem::StrongSentimentShock;
-            score_pct += item.points_v3_pct();
-            items.push(item);
-        } else if z >= V3_MODERATE_SENTIMENT_Z {
-            let item = ChecklistItem::ModerateSentimentShock;
-            score_pct += item.points_v3_pct();
-            items.push(item);
+    // 4. Ticker-relative 28d sentiment shock (gated on sample size/N_eff)
+    if sentiment_sample_ok {
+        if let Some(z) = inputs.sentiment_z_score.filter(|v| v.is_finite()) {
+            if z >= V3_STRONG_SENTIMENT_Z {
+                let item = ChecklistItem::StrongSentimentShock;
+                score_pct += item.points_v3_pct();
+                items.push(item);
+            } else if z >= V3_MODERATE_SENTIMENT_Z {
+                let item = ChecklistItem::ModerateSentimentShock;
+                score_pct += item.points_v3_pct();
+                items.push(item);
+            }
         }
     }
 
@@ -1487,6 +1494,90 @@ mod tests {
             assert_eq!(res.score, 80.0);
             assert!(!res.items.contains(&ChecklistItem::CrowdedSentimentPenalty));
         }
+    }
+
+    #[test]
+    fn v3_gates_consensus_and_sentiment_shock_on_sample_size_and_noise_floor() {
+        // Low post count / N_eff must NOT trigger NewsSocialConsensus or SentimentShock.
+        let low_sample = compute_opportunity_v3(&OpportunityV3Inputs {
+            price: Some(100.0),
+            support: Some(100.0),
+            resistance: Some(115.0),
+            atr: None,
+            sentiment: 0.5,
+            sentiment_sma: 0.1,
+            sample_count: 2,
+            effective_sample_size: 1.5,
+            sample_variance: Some(0.05),
+            news_sentiment: Some(0.30),
+            social_sentiment: Some(0.40),
+            sentiment_z_score: Some(2.0),
+            rvol: None,
+            vix_price: Some(21.0),
+            pe_relative: None,
+            et_hour: Some(13),
+            days_to_earnings: Some(15),
+            trailing_lead_r: Some(0.18),
+        });
+        assert!(!low_sample
+            .items
+            .contains(&ChecklistItem::NewsSocialConsensus));
+        assert!(!low_sample
+            .items
+            .contains(&ChecklistItem::StrongSentimentShock));
+        assert!(!low_sample
+            .items
+            .contains(&ChecklistItem::ModerateSentimentShock));
+
+        // Even with sufficient sample size, sub-0.05 sentiment noise must NOT award consensus.
+        let tiny_consensus = compute_opportunity_v3(&OpportunityV3Inputs {
+            price: Some(100.0),
+            support: Some(100.0),
+            resistance: Some(115.0),
+            atr: None,
+            sentiment: 0.1,
+            sentiment_sma: 0.1,
+            sample_count: 12,
+            effective_sample_size: 8.0,
+            sample_variance: Some(0.05),
+            news_sentiment: Some(0.02),
+            social_sentiment: Some(0.30),
+            sentiment_z_score: None,
+            rvol: None,
+            vix_price: Some(21.0),
+            pe_relative: None,
+            et_hour: Some(13),
+            days_to_earnings: Some(15),
+            trailing_lead_r: Some(0.18),
+        });
+        assert!(!tiny_consensus
+            .items
+            .contains(&ChecklistItem::NewsSocialConsensus));
+
+        // Negative-news contradiction remains active even on low sample counts as a risk guard.
+        let bear_news_low_sample = compute_opportunity_v3(&OpportunityV3Inputs {
+            price: Some(100.0),
+            support: Some(100.0),
+            resistance: Some(115.0),
+            atr: None,
+            sentiment: -0.3,
+            sentiment_sma: 0.0,
+            sample_count: 2,
+            effective_sample_size: 1.5,
+            sample_variance: None,
+            news_sentiment: Some(-0.4),
+            social_sentiment: None,
+            sentiment_z_score: None,
+            rvol: None,
+            vix_price: Some(21.0),
+            pe_relative: None,
+            et_hour: Some(13),
+            days_to_earnings: Some(15),
+            trailing_lead_r: Some(0.18),
+        });
+        assert!(bear_news_low_sample
+            .items
+            .contains(&ChecklistItem::NegativeNewsContradiction));
     }
 
     #[test]

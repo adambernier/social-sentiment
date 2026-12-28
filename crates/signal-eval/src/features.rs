@@ -22,7 +22,7 @@ use std::collections::{HashMap, VecDeque};
 
 /// Exact constants matching `crates/api-service/src/main.rs`.
 pub const SIGNAL_WARMUP_HOURS: i64 = 120;
-pub const SENTIMENT_HOURLY_DECAY: f64 = 0.85;
+pub use social_sentiment_math::timeseries::SENTIMENT_HOURLY_DECAY;
 pub const SIGNAL_SMA_PERIOD: usize = 12;
 pub const SIGNAL_MACD_SLOW_PERIOD: usize = 26;
 pub const SIGNAL_MACD_SIGNAL_PERIOD: usize = 9;

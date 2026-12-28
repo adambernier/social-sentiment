@@ -41,7 +41,8 @@ pub fn parse(
             continue;
         };
         let post_id = format!("alpaca_{id}");
-        if seen(&post_id) {
+        let cursor_key = format!("{}:{post_id}", symbol.symbol);
+        if seen(&cursor_key) {
             continue;
         }
         let headline = article
@@ -100,7 +101,7 @@ pub fn parse(
         };
         items.push(PendingUnit {
             posts,
-            cursor_key: post_id.clone(),
+            cursor_key,
             cursor_value: post_id,
         });
     }

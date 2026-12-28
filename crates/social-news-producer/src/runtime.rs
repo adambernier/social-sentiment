@@ -371,6 +371,7 @@ fn spawn_press_wire_sync(
         loop {
             let symbols = registry.snapshot().await;
             let mut batch: Vec<RawPost> = Vec::new();
+            let mut pending_cursor_ids: Vec<String> = Vec::new();
             let now = Utc::now();
 
             for url in &general_urls {
@@ -387,7 +388,7 @@ fn spawn_press_wire_sync(
                                 now,
                             );
                             for post in parsed {
-                                cursor.commit(post.id.clone(), post.id.clone());
+                                pending_cursor_ids.push(post.id.clone());
                                 batch.push(post);
                             }
                         }
@@ -419,7 +420,7 @@ fn spawn_press_wire_sync(
                                 now,
                             );
                             for post in parsed {
-                                cursor.commit(post.id.clone(), post.id.clone());
+                                pending_cursor_ids.push(post.id.clone());
                                 batch.push(post);
                             }
                         }
@@ -438,6 +439,9 @@ fn spawn_press_wire_sync(
                 if let Err(error) = extra_tx.send(batch).await {
                     warn!(%error, "press wire channel closed; stopping RSS task");
                     return;
+                }
+                for id in pending_cursor_ids {
+                    cursor.commit(id.clone(), id);
                 }
                 info!(published = count, "queued press wire RSS news items");
             }
@@ -723,7 +727,14 @@ async fn sync_sec_edgar_once(
         }
 
         if !news_posts.is_empty() {
-            let _ = extra_tx.send(news_posts).await;
+            if let Err(error) = extra_tx.send(news_posts).await {
+                warn!(
+                    symbol = %sym_upper,
+                    %error,
+                    "failed to enqueue SEC 8-K news posts; skipping accession upsert so next cycle retries"
+                );
+                continue;
+            }
         }
         match repo.upsert_sec_filings(&filings).await {
             Ok(n) => total_upserted += n,
@@ -885,19 +896,37 @@ async fn poll(
                     if let Some(since) = state.cursor.get(&term) {
                         request = request.query(&[("since", since)]);
                     }
-                    let response = request.send().await?;
-                    outcomes.push(
-                        parse_response(response, |bytes| {
-                            adapters::bluesky::parse(
-                                bytes,
-                                symbol,
-                                &term,
-                                state.cursor.get(&term).map(String::as_str),
-                                Utc::now(),
-                            )
-                        })
-                        .await?,
-                    );
+                    let response = match request.send().await {
+                        Ok(resp) => resp,
+                        Err(error) => {
+                            warn!(provider = "bluesky", term = %term, %error, "poll request failed; continuing");
+                            outcomes.push(AdapterOutcome::failure(
+                                ProviderStatus::TransientError,
+                                None,
+                            ));
+                            continue;
+                        }
+                    };
+                    match parse_response(response, |bytes| {
+                        adapters::bluesky::parse(
+                            bytes,
+                            symbol,
+                            &term,
+                            state.cursor.get(&term).map(String::as_str),
+                            Utc::now(),
+                        )
+                    })
+                    .await
+                    {
+                        Ok(outcome) => outcomes.push(outcome),
+                        Err(error) => {
+                            warn!(provider = "bluesky", term = %term, %error, "failed reading response; continuing");
+                            outcomes.push(AdapterOutcome::failure(
+                                ProviderStatus::TransientError,
+                                None,
+                            ));
+                        }
+                    }
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             }
@@ -922,11 +951,34 @@ async fn poll(
                 {
                     request = request.query(&[("since", since)]);
                 }
-                let response = request.send().await?;
-                let outcome = parse_response(response, |bytes| {
+                let response = match request.send().await {
+                    Ok(resp) => resp,
+                    Err(error) => {
+                        warn!(provider = "stocktwits", symbol = %symbol.symbol, %error, "poll request failed; continuing");
+                        outcomes.push(AdapterOutcome::failure(
+                            ProviderStatus::TransientError,
+                            None,
+                        ));
+                        state.backoff.record_with_retry_after(
+                            &symbol.symbol,
+                            false,
+                            None,
+                            Instant::now(),
+                        );
+                        continue;
+                    }
+                };
+                let outcome = match parse_response(response, |bytes| {
                     adapters::stocktwits::parse(bytes, &symbol.symbol, Utc::now())
                 })
-                .await?;
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        warn!(provider = "stocktwits", symbol = %symbol.symbol, %error, "failed reading response; continuing");
+                        AdapterOutcome::failure(ProviderStatus::TransientError, None)
+                    }
+                };
                 state.backoff.record_with_retry_after(
                     &symbol.symbol,
                     outcome.status == ProviderStatus::RateLimited,
@@ -944,7 +996,7 @@ async fn poll(
             let token = env::var("FINNHUB_API_KEY").unwrap_or_default();
             for symbol in due_symbols(symbols, &state.backoff) {
                 state.limiter.acquire().await;
-                let response = client
+                let response = match client
                     .get("https://finnhub.io/api/v1/company-news")
                     .query(&[
                         ("symbol", symbol.symbol.as_str()),
@@ -953,16 +1005,40 @@ async fn poll(
                         ("token", token.as_str()),
                     ])
                     .send()
-                    .await?;
-                let outcome = parse_response(response, |bytes| {
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(error) => {
+                        warn!(provider = "finnhub", symbol = %symbol.symbol, %error, "poll request failed; continuing");
+                        outcomes.push(AdapterOutcome::failure(
+                            ProviderStatus::TransientError,
+                            None,
+                        ));
+                        state.backoff.record_with_retry_after(
+                            &symbol.symbol,
+                            false,
+                            None,
+                            Instant::now(),
+                        );
+                        continue;
+                    }
+                };
+                let outcome = match parse_response(response, |bytes| {
                     adapters::finnhub::parse(
                         bytes,
                         &symbol,
-                        |id| state.cursor.contains_key(&id.to_owned()),
+                        |key| state.cursor.contains_key(&key.to_owned()),
                         Utc::now(),
                     )
                 })
-                .await?;
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        warn!(provider = "finnhub", symbol = %symbol.symbol, %error, "failed reading response; continuing");
+                        AdapterOutcome::failure(ProviderStatus::TransientError, None)
+                    }
+                };
                 state.backoff.record_with_retry_after(
                     &symbol.symbol,
                     outcome.status == ProviderStatus::RateLimited,
@@ -976,25 +1052,52 @@ async fn poll(
             let key = env::var("ALPACA_API_KEY").unwrap_or_default();
             let secret = env::var("ALPACA_API_SECRET").unwrap_or_default();
             let url = env::var("ALPACA_URL")
-                .unwrap_or_else(|_| "https://data.alpaca.markets/v1beta1/news".into());
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "https://data.alpaca.markets/v1beta1/news".into());
             for symbol in due_symbols(symbols, &state.backoff) {
                 state.limiter.acquire().await;
-                let response = client
+                let response = match client
                     .get(&url)
                     .header("APCA-API-KEY-ID", &key)
                     .header("APCA-API-SECRET-KEY", &secret)
                     .query(&[("symbols", symbol.symbol.as_str()), ("limit", "50")])
                     .send()
-                    .await?;
-                let outcome = parse_response(response, |bytes| {
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(error) => {
+                        warn!(provider = "alpaca", symbol = %symbol.symbol, %error, "poll request failed; continuing");
+                        outcomes.push(AdapterOutcome::failure(
+                            ProviderStatus::TransientError,
+                            None,
+                        ));
+                        state.backoff.record_with_retry_after(
+                            &symbol.symbol,
+                            false,
+                            None,
+                            Instant::now(),
+                        );
+                        continue;
+                    }
+                };
+                let outcome = match parse_response(response, |bytes| {
                     adapters::alpaca::parse(
                         bytes,
                         &symbol,
-                        |id| state.cursor.contains_key(&id.to_owned()),
+                        |key| state.cursor.contains_key(&key.to_owned()),
                         Utc::now(),
                     )
                 })
-                .await?;
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        warn!(provider = "alpaca", symbol = %symbol.symbol, %error, "failed reading response; continuing");
+                        AdapterOutcome::failure(ProviderStatus::TransientError, None)
+                    }
+                };
                 state.backoff.record_with_retry_after(
                     &symbol.symbol,
                     outcome.status == ProviderStatus::RateLimited,

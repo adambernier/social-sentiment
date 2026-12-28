@@ -84,7 +84,6 @@ MISSING_INDICATOR_FEATURES: set[str] = {
     "news_sentiment",
     "primary_disclosure_sentiment",
     "syndicated_news_sentiment",
-    "stocktwits_native_sentiment",
     "rvol",
     "trailing_lead_r",
 }
@@ -1310,6 +1309,35 @@ def fit_compact_volatility_model(
         imp = np.where(np.isfinite(X_in), X_in, means)
         return np.clip((imp - means) / stds, -4.0, 4.0)
 
+    def _select_lambda_compact_meta(
+        X_raw: np.ndarray,
+        y_raw: np.ndarray,
+        ts_raw: np.ndarray,
+        res_raw: np.ndarray,
+    ) -> float:
+        m_n = len(y_raw)
+        if m_n < 40:
+            return 10.0
+        split_idx = int(m_n * 0.7)
+        val_start = ts_raw[split_idx]
+        lbl_end = np.where(np.isfinite(res_raw), res_raw, ts_raw + 6 * 3600.0)
+        in_tr = np.flatnonzero((np.arange(m_n) < split_idx) & (lbl_end < val_start))
+        in_va = np.flatnonzero(np.arange(m_n) >= split_idx)
+        if in_tr.size < 15 or in_va.size < 5 or len(np.unique(y_raw[in_tr])) < 2:
+            return 10.0
+        mu, sd = _fit_std(X_raw[in_tr])
+        X_tr_s = _transform_std(X_raw[in_tr], mu, sd)
+        X_va_s = _transform_std(X_raw[in_va], mu, sd)
+        best_lam = 10.0
+        best_ll = math.inf
+        for lam in META_LAMBDA_GRID:
+            cand = fit_l2_logistic(X_tr_s, y_raw[in_tr], l2_lambda=lam)
+            ll = log_loss(y_raw[in_va], predict_logistic_proba(cand, X_va_s))
+            if ll < best_ll:
+                best_ll = ll
+                best_lam = lam
+        return best_lam
+
     folds = build_purged_folds(ts_c, res_c, train_days, test_days, embargo_hours)
     if not folds:
         split_idx = int(n * 0.7)
@@ -1599,7 +1627,8 @@ def simulate_paper_portfolio_py(
             continue
         net_frac = max(-1.0, (ret - c_bps / 100.0) / 100.0)
         trades.append((en, max(en, ex), idx, net_frac))
-    trades.sort(key=lambda t: (t[0], t[1], t[2]))
+    # Causal tie-breaking only: never peek at future exit_ts when selecting slots.
+    trades.sort(key=lambda t: (t[0], t[2]))
 
     cash = init_eq
     peak_equity = init_eq
@@ -2478,7 +2507,7 @@ def run_loso_validation(
         vol_X = dataset["X"][vol_mask]
         vol_y = np.log1p(range_raw[vol_mask])
         vol_ts = dataset["timestamps_s"][vol_mask]
-        vol_res = dataset["resolved_s"][vol_mask]
+        vol_res = dataset["range_end_s"][vol_mask]
         vol_s = symbols[vol_mask]
 
         v_oos_idx_parts: list[np.ndarray] = []
@@ -3151,6 +3180,35 @@ def fit_compact_meta_model(
         imp = np.where(np.isfinite(X_in), X_in, means)
         return np.clip((imp - means) / stds, -4.0, 4.0)
 
+    def _select_lambda_compact_meta(
+        X_raw: np.ndarray,
+        y_raw: np.ndarray,
+        ts_raw: np.ndarray,
+        res_raw: np.ndarray,
+    ) -> float:
+        m_n = len(y_raw)
+        if m_n < 40:
+            return 10.0
+        split_idx = int(m_n * 0.7)
+        val_start = ts_raw[split_idx]
+        lbl_end = np.where(np.isfinite(res_raw), res_raw, ts_raw + 6 * 3600.0)
+        in_tr = np.flatnonzero((np.arange(m_n) < split_idx) & (lbl_end < val_start))
+        in_va = np.flatnonzero(np.arange(m_n) >= split_idx)
+        if in_tr.size < 15 or in_va.size < 5 or len(np.unique(y_raw[in_tr])) < 2:
+            return 10.0
+        mu, sd = _fit_std(X_raw[in_tr])
+        X_tr_s = _transform_std(X_raw[in_tr], mu, sd)
+        X_va_s = _transform_std(X_raw[in_va], mu, sd)
+        best_lam = 10.0
+        best_ll = math.inf
+        for lam in META_LAMBDA_GRID:
+            cand = fit_l2_logistic(X_tr_s, y_raw[in_tr], l2_lambda=lam)
+            ll = log_loss(y_raw[in_va], predict_logistic_proba(cand, X_va_s))
+            if ll < best_ll:
+                best_ll = ll
+                best_lam = lam
+        return best_lam
+
     folds = build_purged_folds(
         ts_m,
         res_m,
@@ -3178,12 +3236,11 @@ def fit_compact_meta_model(
         fold_lam = (
             float(l2_lambda)
             if l2_lambda is not None
-            else _select_lambda_meta(
+            else _select_lambda_compact_meta(
                 X_m[tr_idx],
                 y_m[tr_idx],
                 ts_m[tr_idx],
                 res_m[tr_idx],
-                COMPACT_META_FEATURE_NAMES,
             )
         )
         chosen_lambdas.append(fold_lam)
@@ -3200,7 +3257,7 @@ def fit_compact_meta_model(
         else (
             float(np.median(chosen_lambdas))
             if chosen_lambdas
-            else _select_lambda_meta(X_m, y_m, ts_m, res_m, COMPACT_META_FEATURE_NAMES)
+            else _select_lambda_compact_meta(X_m, y_m, ts_m, res_m)
         )
     )
 

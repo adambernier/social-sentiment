@@ -10,6 +10,15 @@ groups:
           summary: "Producer metrics target is unreachable"
           description: "Prometheus has been unable to scrape {{ $labels.job }} for five minutes."
 
+      - alert: CoreServiceTargetDown
+        expr: up{job=~"api-service|preprocessing-service|sentiment-service|storage-service"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Core service metrics target is unreachable"
+          description: "Prometheus has been unable to scrape {{ $labels.job }} for five minutes."
+
       - alert: ProducerRateLimitBurst
         expr: sum by (platform) (increase(rate_limits_hit_total[15m])) >= 5
         for: 5m

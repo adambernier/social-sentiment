@@ -447,10 +447,12 @@ impl ConformalSentimentCache {
         end_hour: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<HashMap<String, HashMap<DateTime<Utc>, CalSentimentBar>>, sqlx::Error> {
-        let mut guard = self.inner.lock().await;
-        let plan = plan_sentiment_fetch(guard.as_ref(), symbols, fetch_start, end_hour, now);
+        let plan = {
+            let guard = self.inner.lock().await;
+            plan_sentiment_fetch(guard.as_ref(), symbols, fetch_start, end_hour, now)
+        };
 
-        let cold_sent_fut = sqlx::query(
+        let sent_rows = sqlx::query(
             r#"
             SELECT
                 symbol,
@@ -476,15 +478,9 @@ impl ConformalSentimentCache {
             FROM hourly_sentiment_facts
             WHERE symbol = ANY($1) AND bucket_hour >= $2 AND bucket_hour <= $3
             GROUP BY symbol, bucket_hour
-            "#,
-        )
-        .bind(symbols)
-        .bind(plan.query_start)
-        .bind(end_hour)
-        .fetch_all(pool);
 
-        let hot_sent_fut = sqlx::query(
-            r#"
+            UNION ALL
+
             SELECT
                 p.symbol,
                 date_trunc('hour', p.timestamp, 'UTC') AS bucket_hour,
@@ -530,12 +526,11 @@ impl ConformalSentimentCache {
         .bind(symbols)
         .bind(plan.query_start)
         .bind(end_hour)
-        .fetch_all(pool);
-
-        let (cold_sent_rows, hot_sent_rows) = tokio::try_join!(cold_sent_fut, hot_sent_fut)?;
+        .fetch_all(pool)
+        .await?;
 
         let mut delta: HashMap<String, HashMap<DateTime<Utc>, CalSentimentBar>> = HashMap::new();
-        for r in cold_sent_rows.into_iter().chain(hot_sent_rows.into_iter()) {
+        for r in sent_rows {
             let sym: String = r.get("symbol");
             let hour: DateTime<Utc> = r.get("bucket_hour");
             let bar = CalSentimentBar {
@@ -561,6 +556,7 @@ impl ConformalSentimentCache {
                 .add_assign(&bar);
         }
 
+        let mut guard = self.inner.lock().await;
         Ok(apply_sentiment_fetch(
             &mut guard,
             plan,
@@ -731,7 +727,9 @@ pub async fn build_conformal_snapshot_with_candidates(
     let vix_fut = sqlx::query(
         r#"
         WITH vix_window AS (
-            SELECT bucket_hour AS observed_at, close_price AS price
+            SELECT
+                COALESCE(last_observed_at, bucket_hour + INTERVAL '59 minutes') AS observed_at,
+                close_price AS price
             FROM market_hourly_facts
             WHERE symbol = $1 AND bucket_hour >= $2 - INTERVAL '14 days'
             UNION ALL
@@ -1150,7 +1148,12 @@ fn replay_symbol_v3_events(
         }
         let mut forward_open_prices = Vec::with_capacity(TRIPLE_BARRIER_HORIZON_OPEN_BARS);
         let mut forward_open_times = Vec::with_capacity(TRIPLE_BARRIER_HORIZON_OPEN_BARS);
+        let unclosed_hour = times[n - 1];
         for j in (i + 1)..n {
+            // Exclude the mutable in-progress UTC hour from live conformal resolutions.
+            if times[j] >= unclosed_hour {
+                break;
+            }
             if is_open[j] {
                 if let Some(rp) = prices[j] {
                     forward_open_prices.push(rp);

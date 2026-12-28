@@ -22,6 +22,7 @@ def test_prometheus_scrapes_alpaca_and_loads_producer_alerts():
     }
     assert alert_names == {
         "ProducerMetricsTargetDown",
+        "CoreServiceTargetDown",
         "ProducerRateLimitBurst",
         "SignalLedgerCycleErrors",
         "SignalAlertDeliveryFailures",

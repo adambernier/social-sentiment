@@ -208,7 +208,8 @@ pub fn simulate_paper_portfolio(
             Some((normalized, net_frac))
         })
         .collect();
-    ordered.sort_by_key(|(t, _)| (t.entry_ts, t.exit_ts, t.id));
+    // Causal tie-breaking only: never inspect future `exit_ts` when selecting slots.
+    ordered.sort_by_key(|(t, _)| (t.entry_ts, t.id));
 
     let mut state = PortfolioState {
         cash: initial_equity,
@@ -473,6 +474,50 @@ mod tests {
         // Slot of $2,500 loses 100% max -> $7,500 remaining
         assert!((summary.final_equity - 7_500.0).abs() < 1e-6);
         assert!((summary.max_drawdown_pct - 25.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn capacity_tie_breaking_is_causal_and_ignores_exit_ts() {
+        let cfg = PaperPortfolioConfig {
+            initial_equity: 10_000.0,
+            max_concurrent_positions: 1,
+            round_trip_cost_bps: 0.0,
+        };
+        let early_exit_winner = [
+            PaperTrade {
+                id: 1,
+                entry_ts: 100,
+                exit_ts: 500,
+                realized_return_pct: -10.0,
+            },
+            PaperTrade {
+                id: 2,
+                entry_ts: 100,
+                exit_ts: 150,
+                realized_return_pct: 20.0,
+            },
+        ];
+        let swapped_exit = [
+            PaperTrade {
+                id: 1,
+                entry_ts: 100,
+                exit_ts: 150,
+                realized_return_pct: -10.0,
+            },
+            PaperTrade {
+                id: 2,
+                entry_ts: 100,
+                exit_ts: 500,
+                realized_return_pct: 20.0,
+            },
+        ];
+        let s1 = simulate_paper_portfolio(&early_exit_winner, cfg);
+        let s2 = simulate_paper_portfolio(&swapped_exit, cfg);
+        // Deterministic by (entry_ts, id): trade 1 is always chosen regardless of exit_ts.
+        assert_eq!(s1.trades_taken, 1);
+        assert_eq!(s2.trades_taken, 1);
+        assert!((s1.final_equity - 9_000.0).abs() < 1e-6);
+        assert!((s2.final_equity - 9_000.0).abs() < 1e-6);
     }
 }
 
